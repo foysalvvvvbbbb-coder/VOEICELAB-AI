@@ -133,6 +133,7 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
   const [selectedLanguage, setSelectedLanguage] = useState<CloningLanguageCode>('bn');
   const [text, setText] = useState<string>(BENGALI_TTS_SAMPLE_PRESETS[0].text);
   const [audioQuality, setAudioQuality] = useState<VoiceAudioQualityMode>('studio');
+  const [speakingSpeed, setSpeakingSpeed] = useState<number>(1.0);
   const [showPhoneticPreview, setShowPhoneticPreview] = useState<boolean>(false);
 
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -222,10 +223,15 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
     }
   }, [buildAuthHeaders]);
 
+  // Immediately clear private outputs and reload voices/history whenever the authenticated account changes
   useEffect(() => {
+    setResult(null);
+    setRecentOutputs([]);
+    setUsedVoiceSnapshot(null);
+    setErrorMessage(null);
     void loadCharacterVoices();
     void loadRecentTtsHistory();
-  }, [loadCharacterVoices, loadRecentTtsHistory]);
+  }, [user?.uid, loadCharacterVoices, loadRecentTtsHistory]);
 
   // Recover any in-progress or recently completed TTS job when returning to the TTS tab or refreshing
   useEffect(() => {
@@ -341,6 +347,25 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
     };
   }, [buildAuthHeaders]);
 
+  const publicCharacterVoices = useMemo(
+    () =>
+      characterVoices.filter(
+        (v) => v.visibility === 'PUBLIC_CHARACTER_VOICE' || v.isPublicCharacter
+      ),
+    [characterVoices]
+  );
+
+  const myPrivateCharacterVoices = useMemo(
+    () =>
+      characterVoices.filter(
+        (v) =>
+          v.visibility !== 'PUBLIC_CHARACTER_VOICE' &&
+          !v.isPublicCharacter &&
+          v.isCallerOwned
+      ),
+    [characterVoices]
+  );
+
   const selectedVoice = useMemo(
     () =>
       characterVoices.find((v) => v.voiceId === selectedVoiceId) ||
@@ -401,6 +426,46 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
       window.setTimeout(() => setDefaultVoiceBanner(null), 5000);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to update Default Character Voice.');
+    } finally {
+      setSettingDefaultVoiceId(null);
+    }
+  };
+
+  const handleToggleAdminVoiceVisibility = async (
+    voiceId: string,
+    targetAction: 'publish' | 'unpublish'
+  ) => {
+    if (!canManageDefaultVoice && !isOwner) return;
+    setSettingDefaultVoiceId(voiceId);
+    setDefaultVoiceBanner(null);
+    setErrorMessage(null);
+    try {
+      const authHeaders = await buildAuthHeaders();
+      const res = await fetchApiJson<{
+        ok: boolean;
+        characterVoices: TtsCharacterVoice[];
+        defaultCharacterVoiceId: string;
+      }>(`/api/admin/voices/${encodeURIComponent(voiceId)}/${targetAction}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders
+        }
+      });
+      if (Array.isArray(res.characterVoices)) {
+        setCharacterVoices(res.characterVoices.filter((v) => v.hasConditioningAudio));
+      }
+      if (res.defaultCharacterVoiceId) {
+        setDefaultCharacterVoiceId(res.defaultCharacterVoiceId);
+      }
+      setDefaultVoiceBanner(
+        targetAction === 'publish'
+          ? 'Voice published as a Public Character Voice (PUBLIC_CHARACTER_VOICE) for all users.'
+          : 'Voice unpublished and moved to Private Voices (PRIVATE_USER_VOICE).'
+      );
+      window.setTimeout(() => setDefaultVoiceBanner(null), 5000);
+    } catch (err: any) {
+      setErrorMessage(err?.message || `Failed to ${targetAction} character voice.`);
     } finally {
       setSettingDefaultVoiceId(null);
     }
@@ -532,6 +597,7 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
           language: selectedVoice.language,
           text,
           audioQuality,
+          speakingSpeed,
           preservePitchContour: true,
           preserveSpectralTimbre: true,
           reuseCompletedChunks: true,
@@ -778,102 +844,218 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
               </p>
             </div>
           ) : (
-            <div className="space-y-3">
-              {/* Voice Cards List */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {characterVoices.map((voice) => {
-                  const isSelected = selectedVoice?.voiceId === voice.voiceId;
-                  const isDefault = voice.voiceId === defaultCharacterVoiceId || voice.isDefault;
-                  return (
-                    <div
-                      key={voice.voiceId}
-                      onClick={() => setSelectedVoiceId(voice.voiceId)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelectedVoiceId(voice.voiceId);
-                        }
-                      }}
-                      className={`rounded-xl p-3.5 border transition-all cursor-pointer flex flex-col justify-between gap-3 ${
-                        isSelected
-                          ? 'bg-[#19352A] border-[#42D9A0] shadow-sm'
-                          : 'bg-[#0B1512]/90 border-[#19352A] hover:border-[#16A36A]/60'
-                      }`}
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-sm font-bold text-[#F4F8F5] truncate">
-                                {voice.name}
+            <div className="space-y-4">
+              {/* Group A: Public Character Voices (PUBLIC_CHARACTER_VOICE) */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#42D9A0]">
+                  <span>Public Character Voices ({publicCharacterVoices.length})</span>
+                  <span className="font-mono text-[10px] text-[#A2B5AA]">PUBLIC_CHARACTER_VOICE</span>
+                </div>
+                {publicCharacterVoices.length === 0 ? (
+                  <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3 text-xs text-[#A2B5AA]">
+                    No published Public Character Voices available.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {publicCharacterVoices.map((voice) => {
+                      const isSelected = selectedVoice?.voiceId === voice.voiceId;
+                      const isDefault = voice.voiceId === defaultCharacterVoiceId || voice.isDefault;
+                      return (
+                        <div
+                          key={voice.voiceId}
+                          onClick={() => setSelectedVoiceId(voice.voiceId)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedVoiceId(voice.voiceId);
+                            }
+                          }}
+                          className={`rounded-xl p-3.5 border transition-all cursor-pointer flex flex-col justify-between gap-3 ${
+                            isSelected
+                              ? 'bg-[#19352A] border-[#42D9A0] shadow-sm'
+                              : 'bg-[#0B1512]/90 border-[#19352A] hover:border-[#16A36A]/60'
+                          }`}
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-sm font-bold text-[#F4F8F5] truncate">
+                                    {voice.name}
+                                  </span>
+                                  {isDefault && (
+                                    <span className="px-2 py-0.5 rounded bg-[#16A36A] text-[10px] font-bold uppercase text-[#F4F8F5]">
+                                      Default
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-[#A2B5AA] mt-0.5 flex items-center gap-1.5 flex-wrap">
+                                  <span>{voice.languageName}</span>
+                                  <span>·</span>
+                                  <span className="font-mono text-[#42D9A0]">
+                                    {voice.fundamentalFreqHz} Hz F0
+                                  </span>
+                                  <span>·</span>
+                                  <span className="font-mono">{voice.referenceDurationSec}s ref</span>
+                                </div>
+                              </div>
+                              <div
+                                className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 ${
+                                  isSelected
+                                    ? 'bg-[#16A36A] border-[#42D9A0] text-[#F4F8F5]'
+                                    : 'border-[#19352A] bg-[#0B1512]'
+                                }`}
+                              >
+                                {isSelected && <Check className="w-3 h-3" />}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                              <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#16A36A]/40 text-[#42D9A0] font-medium">
+                                Public Character Voice
                               </span>
-                              {isDefault && (
-                                <span className="px-2 py-0.5 rounded bg-[#16A36A] text-[10px] font-bold uppercase text-[#F4F8F5]">
-                                  Default
-                                </span>
+                              <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#A2B5AA] font-mono truncate max-w-full">
+                                ID: {voice.voiceId.slice(0, 18)}...
+                              </span>
+                            </div>
+                          </div>
+
+                          {(canManageDefaultVoice || isOwner) && voice.isProtectedAdminVoice && (
+                            <div className="flex items-center gap-1.5">
+                              {!isDefault && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleSetDefaultCharacterVoice(voice.voiceId);
+                                  }}
+                                  disabled={settingDefaultVoiceId === voice.voiceId}
+                                  className="flex-1 py-1.5 px-2 rounded-lg bg-[#0B1512] hover:bg-[#16A36A] border border-[#16A36A]/50 text-[10px] font-semibold text-[#42D9A0] hover:text-[#F4F8F5] transition-colors flex items-center justify-center gap-1 cursor-pointer"
+                                >
+                                  <Crown className="w-3 h-3" />
+                                  <span>Set Default</span>
+                                </button>
+                              )}
+                              {!isDefault && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleToggleAdminVoiceVisibility(voice.voiceId, 'unpublish');
+                                  }}
+                                  disabled={settingDefaultVoiceId === voice.voiceId}
+                                  className="py-1.5 px-2 rounded-lg bg-[#0B1512] hover:bg-amber-950/60 border border-[#19352A] hover:border-amber-700/60 text-[10px] font-semibold text-[#A2B5AA] hover:text-amber-200 transition-colors cursor-pointer"
+                                >
+                                  Unpublish
+                                </button>
                               )}
                             </div>
-                            <div className="text-[11px] text-[#A2B5AA] mt-0.5 flex items-center gap-1.5 flex-wrap">
-                              <span>{voice.languageName}</span>
-                              <span>·</span>
-                              <span className="font-mono text-[#42D9A0]">
-                                {voice.fundamentalFreqHz} Hz F0
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Group B: My Private Voices (PRIVATE_USER_VOICE) */}
+              <div className="space-y-2 pt-2 border-t border-[#19352A]">
+                <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#F4F8F5]">
+                  <span className="flex items-center gap-1.5">
+                    <Lock className="w-3 h-3 text-[#42D9A0]" />
+                    <span>My Private Voices ({myPrivateCharacterVoices.length})</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-[#A2B5AA]">PRIVATE_USER_VOICE · Owner Only</span>
+                </div>
+                {myPrivateCharacterVoices.length === 0 ? (
+                  <div className="rounded-xl bg-[#0B1512]/80 border border-[#19352A] p-3 text-xs text-[#A2B5AA]">
+                    {user
+                      ? 'You have no private cloned voices yet. Cloned voices you save in Voice Cloning Studio appear here privately for your account only.'
+                      : 'Sign in with Google to access your private cloned voices.'}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {myPrivateCharacterVoices.map((voice) => {
+                      const isSelected = selectedVoice?.voiceId === voice.voiceId;
+                      return (
+                        <div
+                          key={voice.voiceId}
+                          onClick={() => setSelectedVoiceId(voice.voiceId)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedVoiceId(voice.voiceId);
+                            }
+                          }}
+                          className={`rounded-xl p-3.5 border transition-all cursor-pointer flex flex-col justify-between gap-3 ${
+                            isSelected
+                              ? 'bg-[#19352A] border-[#42D9A0] shadow-sm'
+                              : 'bg-[#0B1512]/90 border-[#19352A] hover:border-[#16A36A]/60'
+                          }`}
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-sm font-bold text-[#F4F8F5] truncate">
+                                    {voice.name}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-[#A2B5AA] mt-0.5 flex items-center gap-1.5 flex-wrap">
+                                  <span>{voice.languageName}</span>
+                                  <span>·</span>
+                                  <span className="font-mono text-[#42D9A0]">
+                                    {voice.fundamentalFreqHz} Hz F0
+                                  </span>
+                                  <span>·</span>
+                                  <span className="font-mono">{voice.referenceDurationSec}s ref</span>
+                                </div>
+                              </div>
+                              <div
+                                className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 ${
+                                  isSelected
+                                    ? 'bg-[#16A36A] border-[#42D9A0] text-[#F4F8F5]'
+                                    : 'border-[#19352A] bg-[#0B1512]'
+                                }`}
+                              >
+                                {isSelected && <Check className="w-3 h-3" />}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                              <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#F4F8F5] font-medium flex items-center gap-1">
+                                <Lock className="w-2.5 h-2.5 text-[#42D9A0]" />
+                                <span>My Private Voice</span>
                               </span>
-                              <span>·</span>
-                              <span className="font-mono">{voice.referenceDurationSec}s ref</span>
+                              <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#A2B5AA] font-mono truncate max-w-full">
+                                ID: {voice.voiceId.slice(0, 18)}...
+                              </span>
                             </div>
                           </div>
-                          <div
-                            className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 ${
-                              isSelected
-                                ? 'bg-[#16A36A] border-[#42D9A0] text-[#F4F8F5]'
-                                : 'border-[#19352A] bg-[#0B1512]'
-                            }`}
-                          >
-                            {isSelected && <Check className="w-3 h-3" />}
-                          </div>
-                        </div>
 
-                        <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
-                          {voice.isProtectedAdminVoice && (
-                            <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#16A36A]/40 text-[#42D9A0] font-medium">
-                              Admin Cloned Voice
-                            </span>
-                          )}
-                          <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#A2B5AA] font-mono truncate max-w-full">
-                            ID: {voice.voiceId.slice(0, 18)}...
-                          </span>
-                        </div>
-                      </div>
-
-                      {(canManageDefaultVoice || isOwner) && voice.isProtectedAdminVoice && !isDefault && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleSetDefaultCharacterVoice(voice.voiceId);
-                          }}
-                          disabled={settingDefaultVoiceId === voice.voiceId}
-                          className="w-full py-1.5 px-2.5 rounded-lg bg-[#0B1512] hover:bg-[#16A36A] border border-[#16A36A]/50 text-[11px] font-semibold text-[#42D9A0] hover:text-[#F4F8F5] transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          {settingDefaultVoiceId === voice.voiceId ? (
-                            <>
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                              <span>Setting Default...</span>
-                            </>
-                          ) : (
-                            <>
+                          {(canManageDefaultVoice || isOwner) && voice.isProtectedAdminVoice && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleToggleAdminVoiceVisibility(voice.voiceId, 'publish');
+                              }}
+                              disabled={settingDefaultVoiceId === voice.voiceId}
+                              className="w-full py-1.5 px-2.5 rounded-lg bg-[#0B1512] hover:bg-[#16A36A] border border-[#16A36A]/50 text-[10px] font-semibold text-[#42D9A0] hover:text-[#F4F8F5] transition-colors flex items-center justify-center gap-1 cursor-pointer"
+                            >
                               <Crown className="w-3 h-3" />
-                              <span>Set as Default Character Voice</span>
-                            </>
+                              <span>Publish as Public Character Voice</span>
+                            </button>
                           )}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Active Character Voice Conditioning Telemetry & Reference Preview Player */}
@@ -894,22 +1076,36 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                     </div>
                   </div>
 
-                  {/* Reference Voice Audio Sample Player */}
-                  <div className="space-y-1">
-                    <div className="text-[11px] text-[#A2B5AA] flex items-center justify-between">
-                      <span>Reference Speaker Audio Sample (10.0s 24kHz Conditioning Prompt):</span>
-                      <span className="font-mono text-[10px] text-[#42D9A0]">
+                  {/* Reference Voice Audio Sample Player (Strictly restricted to Voice Owner / Admin; hidden for public users on PUBLIC_CHARACTER_VOICE) */}
+                  {selectedVoice.canPreviewReferenceAudio && selectedVoice.previewUrl ? (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-[#A2B5AA] flex items-center justify-between">
+                        <span>Reference Speaker Audio Sample (10.0s 24kHz Conditioning Prompt):</span>
+                        <span className="font-mono text-[10px] text-[#42D9A0]">
+                          SHA256: {selectedVoice.speakerConditioningSha256.slice(0, 12)}
+                        </span>
+                      </div>
+                      <audio
+                        key={selectedVoice.voiceId}
+                        controls
+                        preload="metadata"
+                        src={buildAuthenticatedMediaUrl(selectedVoice.previewUrl) || undefined}
+                        className="w-full h-9 rounded-lg"
+                      />
+                    </div>
+                  ) : (
+                    <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-[#A2B5AA]">
+                      <div className="flex items-center gap-2">
+                        <Lock className="w-3.5 h-3.5 text-[#42D9A0] shrink-0" />
+                        <span>
+                          Protected Public Character Voice · Original reference audio &amp; speaker-conditioning files are private and cannot be downloaded.
+                        </span>
+                      </div>
+                      <span className="font-mono text-[10px] text-[#42D9A0] shrink-0">
                         SHA256: {selectedVoice.speakerConditioningSha256.slice(0, 12)}
                       </span>
                     </div>
-                    <audio
-                      key={selectedVoice.voiceId}
-                      controls
-                      preload="metadata"
-                      src={buildAuthenticatedMediaUrl(selectedVoice.previewUrl)}
-                      className="w-full h-9 rounded-lg"
-                    />
-                  </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1004,6 +1200,63 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                     <div className="text-[10px] text-[#A2B5AA] mt-0.5">{q.desc}</div>
                   </button>
                 ))}
+              </div>
+            </div>
+
+            {/* Speaking Speed & Natural Pacing Control */}
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-medium text-[#A2B5AA]">
+                  Speaking Speed &amp; Prosody Pacing
+                </label>
+                <span className="text-xs font-mono font-semibold text-[#42D9A0]">
+                  {speakingSpeed.toFixed(2)}x{' '}
+                  {Math.abs(speakingSpeed - 1.0) <= 0.02
+                    ? '(Natural)'
+                    : speakingSpeed < 1.0
+                    ? '(Calm / Deliberate)'
+                    : '(Brisk / Energetic)'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { speed: 0.88, label: 'Slow · 0.88x', desc: 'Calm Storytelling' },
+                    { speed: 1.0, label: 'Natural · 1.00x', desc: 'Original Cadence' },
+                    { speed: 1.12, label: 'Fast · 1.12x', desc: 'Dynamic Narration' }
+                  ] as const
+                ).map((preset) => {
+                  const isActive = Math.abs(speakingSpeed - preset.speed) < 0.025;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setSpeakingSpeed(preset.speed)}
+                      className={`p-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[#19352A] border-[#42D9A0] text-[#F4F8F5]'
+                          : 'bg-[#0B1512] border-[#19352A] hover:border-[#16A36A]/60 text-[#A2B5AA]'
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold">{preset.label}</div>
+                      <div className="text-[10px] text-[#A2B5AA] mt-0.5">{preset.desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-3 pt-0.5">
+                <span className="text-[10px] font-mono text-[#A2B5AA]">0.80x</span>
+                <input
+                  type="range"
+                  min={0.8}
+                  max={1.25}
+                  step={0.02}
+                  value={speakingSpeed}
+                  onChange={(e) => setSpeakingSpeed(Number(e.target.value))}
+                  aria-label="Speaking Speed"
+                  className="w-full accent-[#42D9A0] cursor-pointer h-1.5 bg-[#19352A] rounded-lg"
+                />
+                <span className="text-[10px] font-mono text-[#A2B5AA]">1.25x</span>
               </div>
             </div>
           </div>
@@ -1289,12 +1542,14 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                   {result.qualityControlReport?.separatedMetrics?.audioSignalQuality?.sampleRateHz || 48000} Hz
                 </span>
               </div>
-              <audio
-                key={result.wavUrl}
-                controls
-                src={buildAuthenticatedMediaUrl(result.wavUrl)}
-                className="w-full h-10 rounded-lg"
-              />
+              {result.wavUrl && (
+                <audio
+                  key={result.wavUrl}
+                  controls
+                  src={buildAuthenticatedMediaUrl(result.wavUrl) || undefined}
+                  className="w-full h-10 rounded-lg"
+                />
+              )}
             </div>
 
             {(usedVoiceSnapshot || selectedVoice) && (
@@ -1307,13 +1562,27 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                     F0 {(usedVoiceSnapshot || selectedVoice)?.fundamentalFreqHz} Hz
                   </span>
                 </div>
-                <audio
-                  key={(usedVoiceSnapshot || selectedVoice)?.previewUrl}
-                  controls
-                  preload="metadata"
-                  src={buildAuthenticatedMediaUrl((usedVoiceSnapshot || selectedVoice)!.previewUrl)}
-                  className="w-full h-10 rounded-lg"
-                />
+                {(usedVoiceSnapshot || selectedVoice)?.canPreviewReferenceAudio &&
+                (usedVoiceSnapshot || selectedVoice)?.previewUrl ? (
+                  <audio
+                    key={(usedVoiceSnapshot || selectedVoice)?.previewUrl}
+                    controls
+                    preload="metadata"
+                    src={
+                      buildAuthenticatedMediaUrl((usedVoiceSnapshot || selectedVoice)!.previewUrl) ||
+                      undefined
+                    }
+                    className="w-full h-10 rounded-lg"
+                  />
+                ) : (
+                  <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-3 py-2.5 flex items-center gap-2 text-[11px] text-[#A2B5AA]">
+                    <Lock className="w-3.5 h-3.5 text-[#42D9A0] shrink-0" />
+                    <span>
+                      Protected Public Character Voice — raw reference &amp; conditioning audio are
+                      private to the voice owner.
+                    </span>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1515,12 +1784,14 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                     </div>
                   </div>
 
-                  <audio
-                    controls
-                    preload="metadata"
-                    src={buildAuthenticatedMediaUrl(item.wavUrl)}
-                    className="w-full h-9 rounded-lg"
-                  />
+                  {item.wavUrl && (
+                    <audio
+                      controls
+                      preload="metadata"
+                      src={buildAuthenticatedMediaUrl(item.wavUrl) || undefined}
+                      className="w-full h-9 rounded-lg"
+                    />
+                  )}
                 </div>
               );
             })}

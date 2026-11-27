@@ -528,7 +528,7 @@ export const ArchitectureAndQaView: React.FC = () => {
                   {test.outputAudioUrl && (
                     <audio
                       controls
-                      src={buildAuthenticatedMediaUrl(test.outputAudioUrl)}
+                      src={buildAuthenticatedMediaUrl(test.outputAudioUrl) || undefined}
                       className="w-full h-8 mt-1"
                     />
                   )}
@@ -641,11 +641,13 @@ export const ArchitectureAndQaView: React.FC = () => {
               <p className="text-xs text-[#F4F8F5] font-bengali">
                 ASR Recognized: &ldquo;{livePronResult.asrBackTranscript}&rdquo;
               </p>
-              <audio
-                controls
-                src={buildAuthenticatedMediaUrl(livePronResult.synthesizedAudioUrl)}
-                className="w-full h-8"
-              />
+              {livePronResult.synthesizedAudioUrl && (
+                <audio
+                  controls
+                  src={buildAuthenticatedMediaUrl(livePronResult.synthesizedAudioUrl) || undefined}
+                  className="w-full h-8"
+                />
+              )}
             </div>
           )}
 

@@ -753,21 +753,24 @@ function shouldPreserveChunkRelativeGain(activeTags: RecognizedEmotionTagName[])
   return activeTags.some((t) => ['whispering', 'softly', 'sad', 'angry', 'shouting'].includes(t));
 }
 
+export function normalizeSpeakingSpeed(rawSpeed?: number): number {
+  if (typeof rawSpeed !== 'number' || !Number.isFinite(rawSpeed)) return 1.0;
+  return Number(Math.max(0.75, Math.min(1.35, rawSpeed)).toFixed(2));
+}
+
 function buildChunkEmotionProsodyFilters(
   activeTags: RecognizedEmotionTagName[],
-  options?: { skipTempoShaping?: boolean }
+  options?: { skipTempoShaping?: boolean; baseSpeakingSpeed?: number }
 ): string[] {
-  if (!activeTags || activeTags.length === 0) return [];
-  if (activeTags.length === 1 && activeTags[0] === 'neutral') return [];
-
-  let tempo = 1.0;
+  const baseSpeed = normalizeSpeakingSpeed(options?.baseSpeakingSpeed);
+  let tagTempo = 1.0;
   let volumeDb = 0.0;
-  const tagSet = new Set(activeTags);
+  const tagSet = new Set(activeTags || []);
 
-  for (const tagName of activeTags) {
+  for (const tagName of activeTags || []) {
     const spec = RECOGNIZED_EMOTION_TAGS[tagName];
     if (spec) {
-      tempo *= spec.tempoMultiplier;
+      tagTempo *= spec.tempoMultiplier;
     }
     const mappedDb = SUBTLE_CHUNK_VOLUME_MAP[tagName] ?? 0;
     if (Math.abs(mappedDb) > Math.abs(volumeDb) || volumeDb === 0) {
@@ -775,12 +778,15 @@ function buildChunkEmotionProsodyFilters(
     }
   }
 
-  tempo = Math.max(0.9, Math.min(1.05, Number(tempo.toFixed(3))));
+  tagTempo = Math.max(0.88, Math.min(1.06, Number(tagTempo.toFixed(3))));
+  const effectiveTempo = options?.skipTempoShaping
+    ? 1.0
+    : Number(Math.max(0.72, Math.min(1.38, baseSpeed * tagTempo)).toFixed(3));
   volumeDb = Math.max(-2.6, Math.min(1.5, Number(volumeDb.toFixed(2))));
 
   const filters: string[] = [];
-  if (!options?.skipTempoShaping && Math.abs(tempo - 1.0) >= 0.025) {
-    filters.push(`atempo=${tempo}`);
+  if (!options?.skipTempoShaping && Math.abs(effectiveTempo - 1.0) >= 0.02) {
+    filters.push(`atempo=${effectiveTempo}`);
   }
 
   // Only subtle gentle intimacy soften for whisper/soft delivery — never harsh EQ shifts that change speaker identity
@@ -829,9 +835,13 @@ function isCanonical24kMonoPcmWavBuffer(wavBuffer: Buffer): boolean {
  */
 async function applyChunkEmotionProsodyShaping(
   wavPath: string,
-  activeTags: RecognizedEmotionTagName[]
+  activeTags: RecognizedEmotionTagName[],
+  baseSpeakingSpeed = 1.0
 ): Promise<void> {
-  const filters = buildChunkEmotionProsodyFilters(activeTags);
+  const filters = buildChunkEmotionProsodyFilters(activeTags, {
+    skipTempoShaping: false,
+    baseSpeakingSpeed
+  });
   if (filters.length === 0) return;
 
   const shapedPath = `${wavPath}.shaped.wav`;
@@ -919,19 +929,21 @@ function computeDeterministicChunkCacheId(options: {
   emotionStyleDirective: string;
   leadingPauseMs: number;
   trailingPauseMs: number;
+  speakingSpeed?: number;
 }): string {
   const hash = crypto
     .createHash('sha256')
     .update(
       JSON.stringify({
-        v: 5,
+        v: 6,
         refSha: options.referenceSha256,
         lang: options.language,
         endpoint: options.endpointOrigin,
         text: options.spokenText,
         style: options.emotionStyleDirective,
         leadPause: options.leadingPauseMs,
-        trailPause: options.trailingPauseMs
+        trailPause: options.trailingPauseMs,
+        speed: normalizeSpeakingSpeed(options.speakingSpeed)
       })
     )
     .digest('hex')
@@ -978,6 +990,7 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
   referencePitchHz: number;
   chunks: EmotionScriptChunk[];
   language: CloningLanguageCode;
+  speakingSpeed: number;
   outputDir: string;
   outputRawWavPath: string;
   reuseCompletedChunks: boolean;
@@ -1000,6 +1013,7 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
     referencePitchHz,
     chunks,
     language,
+    speakingSpeed,
     outputDir,
     outputRawWavPath,
     reuseCompletedChunks,
@@ -1037,7 +1051,8 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
       spokenText: chunk.spokenText,
       emotionStyleDirective: chunk.combinedStyleDirective,
       leadingPauseMs: chunk.leadingPauseMs,
-      trailingPauseMs: chunk.trailingPauseMs
+      trailingPauseMs: chunk.trailingPauseMs,
+      speakingSpeed
     });
     const cachedWavPath = path.join(chunkCacheDir, `${cacheId}.wav`);
     const tagSummary =
@@ -1271,7 +1286,7 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
     backgroundWritePromises.push(
       (async () => {
         await fs.promises.writeFile(cachedWavPath, bytesCopy);
-        await applyChunkEmotionProsodyShaping(cachedWavPath, chunkCopy.activeTags);
+        await applyChunkEmotionProsodyShaping(cachedWavPath, chunkCopy.activeTags, speakingSpeed);
         let chunkDurationSec = 1.0;
         try {
           const stat = await fs.promises.stat(cachedWavPath);
@@ -1312,7 +1327,7 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
   const concatInfo = await concatenateWavChunksWithCrossfade(
     chunkPaths,
     outputRawWavPath,
-    185,
+    145,
     chunkTimings,
     chunkPreserveRelativeGain
   );
@@ -1358,7 +1373,8 @@ interface BuiltinZeroShotSpaceSpec {
     remoteRefPath: string,
     refTranscript: string,
     spokenText: string,
-    activeTags: string[]
+    activeTags: string[],
+    baseSpeakingSpeed: number
   ) => unknown[];
 }
 
@@ -1537,17 +1553,18 @@ async function sleepZeroShotWithAbort(ms: number, signal?: AbortSignal): Promise
   });
 }
 
-function mapTagsToSpeechSpeed(activeTags: string[]): number {
-  if (activeTags.includes('slowly')) return 0.87;
-  if (activeTags.includes('sad')) return 0.92;
-  if (activeTags.some((t) => ['calm', 'softly', 'whispering'].includes(t))) return 0.94;
-  if (activeTags.includes('serious')) return 0.95;
-  if (activeTags.includes('expressive')) return 0.97;
-  if (activeTags.includes('confidently')) return 0.99;
-  if (activeTags.some((t) => ['excited', 'shouting', 'angry'].includes(t))) return 1.03;
-  if (activeTags.includes('happy')) return 1.0;
-  // Slightly relaxed natural conversational pacing (0.96) improves schwa/conjunct clarity on long Bengali prose
-  return 0.96;
+function mapTagsToSpeechSpeed(activeTags: string[], baseSpeakingSpeed = 1.0): number {
+  const safeBase = normalizeSpeakingSpeed(baseSpeakingSpeed);
+  let tagMult = 1.0;
+  if (activeTags.includes('slowly')) tagMult = 0.88;
+  else if (activeTags.includes('sad')) tagMult = 0.93;
+  else if (activeTags.some((t) => ['calm', 'softly', 'whispering'].includes(t))) tagMult = 0.95;
+  else if (activeTags.includes('serious')) tagMult = 0.96;
+  else if (activeTags.includes('expressive')) tagMult = 0.98;
+  else if (activeTags.includes('confidently')) tagMult = 1.0;
+  else if (activeTags.some((t) => ['excited', 'shouting', 'angry'].includes(t))) tagMult = 1.05;
+  else if (activeTags.includes('happy')) tagMult = 1.02;
+  return Number(Math.max(0.72, Math.min(1.38, safeBase * tagMult)).toFixed(2));
 }
 
 function mapTagsToChatterboxExaggeration(activeTags: string[]): number {
@@ -1584,11 +1601,11 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       isZeroGpuShared: true,
       handlesNativeSpeed: true,
       requiresRefTranscript: true,
-      buildPayload: (remoteRefPath, refTranscript, spokenText, activeTags) => [
+      buildPayload: (remoteRefPath, refTranscript, spokenText, activeTags, baseSpeakingSpeed) => [
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
         refTranscript,
         spokenText,
-        mapTagsToSpeechSpeed(activeTags),
+        mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed),
         16
       ]
     },
@@ -1599,15 +1616,15 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       endpointPath: '/gradio_api/call/generate_cross_lingual_audio',
       modelCheckpoint: 'Fun-CosyVoice3 Bengali Zero-Shot (Built-in CPU · 0 Quota)',
       sseTimeoutMs: 360_000,
-      cpuMaxSubChunkChars: 230,
+      cpuMaxSubChunkChars: 260,
       isZeroGpuShared: false,
       handlesNativeSpeed: true,
       requiresRefTranscript: false,
-      buildPayload: (remoteRefPath, _refTranscript, spokenText, activeTags) => [
+      buildPayload: (remoteRefPath, _refTranscript, spokenText, activeTags, baseSpeakingSpeed) => [
         spokenText,
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
         42,
-        mapTagsToSpeechSpeed(activeTags)
+        mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed)
       ]
     }
   ],
@@ -1658,12 +1675,12 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       isZeroGpuShared: false,
       handlesNativeSpeed: true,
       requiresRefTranscript: true,
-      buildPayload: (remoteRefPath, refTranscript, spokenText, activeTags) => [
+      buildPayload: (remoteRefPath, refTranscript, spokenText, activeTags, baseSpeakingSpeed) => [
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
         refTranscript,
         spokenText,
         32,
-        mapTagsToSpeechSpeed(activeTags),
+        mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed),
         'Auto-detect',
         ''
       ]
@@ -2123,6 +2140,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
   referenceTranscript: string;
   chunks: EmotionScriptChunk[];
   language: CloningLanguageCode;
+  speakingSpeed: number;
   outputDir: string;
   outputRawWavPath: string;
   reuseCompletedChunks: boolean;
@@ -2143,6 +2161,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
     referenceTranscript,
     chunks,
     language,
+    speakingSpeed,
     outputDir,
     outputRawWavPath,
     reuseCompletedChunks,
@@ -2177,7 +2196,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
     const spec = specs[specIdx];
     const hasBackupSpec = specIdx < specs.length - 1;
     const isCpuFallback = !spec.isZeroGpuShared && /CPU/i.test(spec.shortLabel);
-    const cpuSubChunkLimit = isCpuFallback ? spec.cpuMaxSubChunkChars || 225 : 0;
+    const cpuSubChunkLimit = isCpuFallback ? spec.cpuMaxSubChunkChars || 250 : 0;
     const specInferenceStartMs = Date.now();
     const specChunkSynthesisMs: number[] = [];
 
@@ -2190,7 +2209,8 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
           spokenText: chunk.spokenText,
           emotionStyleDirective: chunk.combinedStyleDirective,
           leadingPauseMs: chunk.leadingPauseMs,
-          trailingPauseMs: chunk.trailingPauseMs
+          trailingPauseMs: chunk.trailingPauseMs,
+          speakingSpeed
         })
       );
       const chunkCachedFlags = new Array<boolean>(chunks.length).fill(false);
@@ -2257,7 +2277,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
               for (const sp of subPieces) {
                 const subKey = crypto
                   .createHash('sha256')
-                  .update(`v6|${spec.baseUrl}|${referenceSha256}|${language}|${tagJoin}|${sp}`)
+                  .update(`v7|${spec.baseUrl}|${referenceSha256}|${language}|${speakingSpeed}|${tagJoin}|${sp}`)
                   .digest('hex')
                   .slice(0, 16);
                 const subPath = path.join(chunkCacheDir, `sub_${language}_${subKey}.wav`);
@@ -2442,7 +2462,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
 
         const subCacheKey = crypto
           .createHash('sha256')
-          .update(`v6|${spec.baseUrl}|${referenceSha256}|${language}|${activeTags.join(',')}|${spokenPiece}`)
+          .update(`v7|${spec.baseUrl}|${referenceSha256}|${language}|${speakingSpeed}|${activeTags.join(',')}|${spokenPiece}`)
           .digest('hex')
           .slice(0, 16);
         const subCacheWavPath = path.join(chunkCacheDir, `sub_${language}_${subCacheKey}.wav`);
@@ -2506,7 +2526,8 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
               remoteRefPath,
               referenceTranscript || '',
               spokenPiece,
-              activeTags
+              activeTags,
+              speakingSpeed
             );
             let callResp: Response;
             try {
@@ -2836,12 +2857,13 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
                 tempPartPaths.push(partPath);
               }
               sourceRawWavPath = `${cachedWavPath}.joined.wav`;
-              await concatenateWavChunksWithCrossfade(tempPartPaths, sourceRawWavPath, 105);
+              await concatenateWavChunksWithCrossfade(tempPartPaths, sourceRawWavPath, 75);
               combinedBuffer = await fs.promises.readFile(sourceRawWavPath);
             }
 
             const prosodyFilters = buildChunkEmotionProsodyFilters(activeTagsCopy, {
-              skipTempoShaping: Boolean(spec.handlesNativeSpeed)
+              skipTempoShaping: Boolean(spec.handlesNativeSpeed),
+              baseSpeakingSpeed: speakingSpeed
             });
             if (prosodyFilters.length === 0 && isCanonical24kMonoPcmWavBuffer(combinedBuffer)) {
               await fs.promises.writeFile(cachedWavPath, combinedBuffer);
@@ -2910,7 +2932,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
       const concatInfo = await concatenateWavChunksWithCrossfade(
         chunkPaths,
         outputRawWavPath,
-        185,
+        145,
         chunkTimings,
         chunkPreserveRelativeGain
       );
@@ -2989,6 +3011,7 @@ export async function executeSameLanguageVoiceCloning(options: {
   text: string;
   referenceTranscript?: string;
   audioQuality?: VoiceAudioQualityMode;
+  speakingSpeed?: number;
   preservePitchContour: boolean;
   preserveSpectralTimbre: boolean;
   reuseCompletedChunks?: boolean;
@@ -3009,6 +3032,7 @@ export async function executeSameLanguageVoiceCloning(options: {
     text,
     referenceTranscript,
     audioQuality = 'studio',
+    speakingSpeed,
     reuseCompletedChunks = true,
     outputDir,
     localEndpointUrl,
@@ -3021,6 +3045,7 @@ export async function executeSameLanguageVoiceCloning(options: {
   const pipelineStartMs = Date.now();
   const effectiveAudioQuality: VoiceAudioQualityMode =
     audioQuality === 'standard' || audioQuality === 'studio_plus' ? audioQuality : 'studio';
+  const effectiveSpeakingSpeed = normalizeSpeakingSpeed(speakingSpeed);
 
   onProgress?.({
     stageIndex: 0,
@@ -3164,26 +3189,33 @@ export async function executeSameLanguageVoiceCloning(options: {
     referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
   }
 
+  // Full-Sentence Speaker Identity & Transcript Alignment:
+  // When reference.wav (refBytes) is already a clean <= 10.5s reference clip (such as FOYSAL BANGLA's 10.0s
+  // reference.wav or any auto-trimmed 10s voice sample), ALWAYS use the full refBytes as the zero-shot
+  // conditioning prompt so the audio duration and spoken words match referenceTranscript 1:1.
+  // Only fall back to preConditionedPromptPath (prompt_5s.wav) if refBytes exceeds 10.5s and cannot be trimmed.
+  const maxFullReferenceBytes = 44 + 24000 * 2 * 10.5;
   let preConditionedPromptBytes: Buffer | undefined;
   let speakerPromptSha256 = referenceSha256;
-  if (preConditionedPromptPath && fs.existsSync(preConditionedPromptPath)) {
-    try {
-      const cachedPrompt = await loadCachedVaultAudioFile(preConditionedPromptPath);
-      if (cachedPrompt.bytes.length > 1000) {
-        preConditionedPromptBytes = cachedPrompt.bytes;
-        speakerPromptSha256 = cachedPrompt.sha256;
-      }
-    } catch {
-      preConditionedPromptBytes = undefined;
-    }
-  }
 
-  // Only trim reference audio if no pre-conditioned prompt exists AND reference exceeds 9.8s
-  if (!preConditionedPromptBytes && refBytes.length > 44 + 24000 * 2 * 9.8) {
-    refBytes = await trimReferenceAudioForZeroShot(refBytes, outputDir, referenceSha256);
-    referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
-    speakerPromptSha256 = referenceSha256;
-    cachedRefBase64 = null;
+  if (refBytes.length > maxFullReferenceBytes) {
+    if (preConditionedPromptPath && fs.existsSync(preConditionedPromptPath)) {
+      try {
+        const cachedPrompt = await loadCachedVaultAudioFile(preConditionedPromptPath);
+        if (cachedPrompt.bytes.length > 1000) {
+          preConditionedPromptBytes = cachedPrompt.bytes;
+          speakerPromptSha256 = cachedPrompt.sha256;
+        }
+      } catch {
+        preConditionedPromptBytes = undefined;
+      }
+    }
+    if (!preConditionedPromptBytes) {
+      refBytes = await trimReferenceAudioForZeroShot(refBytes, outputDir, referenceSha256);
+      referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
+      speakerPromptSha256 = referenceSha256;
+      cachedRefBase64 = null;
+    }
   }
 
   let resolvedRefTranscript =
@@ -3196,15 +3228,21 @@ export async function executeSameLanguageVoiceCloning(options: {
       (s) => Boolean(s.requiresRefTranscript) && (!s.isZeroGpuShared || !isZeroGpuBackendInCooldown(s.id))
     );
 
-  // Run prompt denoising & ref_text ASR (only when an active backend uses ref_text) in parallel
+  // Run prompt denoising (skipped for verified saved vault voices to preserve 100% vocal harmonics) & ref_text ASR in parallel
   const [promptPrep, parallelAsrTranscript] = await Promise.all([
-    maybeCleanTransientNoisyPrompt({
-      promptBytes: preConditionedPromptBytes || refBytes,
-      referenceAnalysis,
-      audioQuality: effectiveAudioQuality,
-      outputDir,
-      baseSha256: preConditionedPromptBytes ? speakerPromptSha256 : referenceSha256
-    }),
+    savedVoiceId
+      ? Promise.resolve({
+          bytes: preConditionedPromptBytes || refBytes,
+          cacheSha256: preConditionedPromptBytes ? speakerPromptSha256 : referenceSha256,
+          cleaned: false
+        })
+      : maybeCleanTransientNoisyPrompt({
+          promptBytes: preConditionedPromptBytes || refBytes,
+          referenceAnalysis,
+          audioQuality: effectiveAudioQuality,
+          outputDir,
+          baseSha256: preConditionedPromptBytes ? speakerPromptSha256 : referenceSha256
+        }),
     !resolvedRefTranscript && needsRefTranscript && resolveRuntimeGeminiApiKey()
       ? (async () => {
           try {
@@ -3257,6 +3295,7 @@ export async function executeSameLanguageVoiceCloning(options: {
           referencePitchHz: referenceAnalysis.fundamentalFreqHz,
           chunks: scriptChunks,
           language,
+          speakingSpeed: effectiveSpeakingSpeed,
           outputDir,
           outputRawWavPath: rawWavPath,
           reuseCompletedChunks,
@@ -3270,6 +3309,7 @@ export async function executeSameLanguageVoiceCloning(options: {
           referenceTranscript: resolvedRefTranscript,
           chunks: scriptChunks,
           language,
+          speakingSpeed: effectiveSpeakingSpeed,
           outputDir,
           outputRawWavPath: rawWavPath,
           reuseCompletedChunks,
@@ -3417,6 +3457,7 @@ export async function executeSameLanguageVoiceCloning(options: {
       cloningMode: 'local-neural-zero-shot',
       routedModelUsed: `Mode 2 Zero-Shot Neural: ${mode2Outcome.modelCheckpoint}`,
       audioQuality: effectiveAudioQuality,
+      speakingSpeed: effectiveSpeakingSpeed,
       usedSavedVoiceId: savedVoiceId || undefined,
       speakerPromptSha256,
       inputCharCount: parsedScript.rawCharCount,

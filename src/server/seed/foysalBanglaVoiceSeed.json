@@ -5,8 +5,12 @@
   "ownerEmail": "foysalvvvvbbbb@gmail.com",
   "profile": {
     "voiceId": "vp_bn_1794905577684_a81f8b",
+    "resource_id": "vp_bn_1794905577684_a81f8b",
     "ownerUid": "iFnfV0iepKR1OWAzE60nTOAsERl2",
+    "owner_user_id": "iFnfV0iepKR1OWAzE60nTOAsERl2",
     "ownerEmail": "foysalvvvvbbbb@gmail.com",
+    "visibility": "PUBLIC_CHARACTER_VOICE",
+    "isPublicCharacter": true,
     "name": "FOYSAL BANGLA",
     "language": "bn",
     "languageName": "বাংলা (Bengali)",
@@ -30,6 +34,7 @@
     "usageCount": 5,
     "hasConditioningAudio": true,
     "lastUsedAt": "2026-11-27T08:03:01.000Z",
+    "created_at": "2026-11-17T08:52:58.929Z",
     "createdAt": "2026-11-17T08:52:58.929Z",
     "updatedAt": "2026-11-27T08:03:01.000Z",
     "referenceAnalysis": {

@@ -273,8 +273,9 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
     }
     return 'studio';
   });
-  const preservePitchContour = false;
-  const preserveSpectralTimbre = false;
+  const [speakingSpeed, setSpeakingSpeed] = useState<number>(1.0);
+  const preservePitchContour = true;
+  const preserveSpectralTimbre = true;
   const [localEndpointUrl, setLocalEndpointUrl] = useState<string>(() => {
     try {
       return window.localStorage.getItem('voicelab_local_node_url') || '';
@@ -681,6 +682,18 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
 
   const historyStorageKey = `voicelab_clone_history_v2_${user?.uid || 'guest'}`;
   const legacyCloneStorageKey = `voicelab_last_clone_result_v1_${user?.uid || 'guest'}`;
+
+  useEffect(() => {
+    setSelectedSavedVoiceId(null);
+    setReferenceAnalysis(null);
+    setGenerationError(null);
+    setGeneratedHistory([]);
+    if (previewBlobUrl) {
+      URL.revokeObjectURL(previewBlobUrl);
+    }
+    setPreviewBlobUrl(null);
+    setPreviewVoiceId(null);
+  }, [user?.uid]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1453,6 +1466,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
           text: inputText,
           referenceTranscript: referenceTranscript.trim() || undefined,
           audioQuality,
+          speakingSpeed,
           preservePitchContour,
           preserveSpectralTimbre,
           reuseCompletedChunks,
@@ -1606,6 +1620,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                   text: inputText,
                   referenceTranscript: referenceTranscript.trim() || undefined,
                   audioQuality,
+                  speakingSpeed,
                   preservePitchContour,
                   preserveSpectralTimbre,
                   reuseCompletedChunks: true,
@@ -2037,12 +2052,14 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
 
             {/* Audio Player */}
             <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 space-y-2">
-              <audio
-                key={cloneResult.jobId}
-                controls
-                src={buildAuthenticatedMediaUrl(cloneResult.wavUrl)}
-                className="w-full h-9"
-              />
+              {cloneResult.wavUrl && (
+                <audio
+                  key={cloneResult.jobId}
+                  controls
+                  src={buildAuthenticatedMediaUrl(cloneResult.wavUrl) || undefined}
+                  className="w-full h-9"
+                />
+              )}
               {cloneResult.audioEnhancementReport && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#A2B5AA] pt-1 border-t border-[#19352A]/70">
                   <span className="text-[#42D9A0]">
@@ -2365,12 +2382,14 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                   </div>
 
                   <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
-                    <audio
-                      key={item.jobId}
-                      controls
-                      src={buildAuthenticatedMediaUrl(item.wavUrl)}
-                      className="w-full sm:w-56 h-8"
-                    />
+                    {item.wavUrl && (
+                      <audio
+                        key={item.jobId}
+                        controls
+                        src={buildAuthenticatedMediaUrl(item.wavUrl) || undefined}
+                        className="w-full sm:w-56 h-8"
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() =>
@@ -2467,9 +2486,14 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
       <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-0.5">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <UserCheck className="w-4 h-4 text-[#42D9A0]" />
-              <h2 className="text-sm font-semibold text-[#F4F8F5]">My Saved Voices</h2>
+              <h2 className="text-sm font-semibold text-[#F4F8F5]">
+                My Private Voices
+              </h2>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#A2B5AA]">
+                PRIVATE_USER_VOICE
+              </span>
               {user && user.emailVerified && (
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#42D9A0]">
                   {savedVoices.length} saved
@@ -2477,8 +2501,8 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
               )}
             </div>
             <p className="text-[11px] text-[#A2B5AA]">
-              Saved speaker conditioning profiles persist across sessions for your account. Select
-              any saved voice to generate new scripts without re-uploading audio.
+              Strictly isolated to your authenticated account. Your private cloned voices,
+              reference audio, and conditioning files are never visible or downloadable by other users.
             </p>
           </div>
 
@@ -2582,8 +2606,21 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                           )}
                         </div>
                       )}
-                      <div className="text-[10px] font-mono text-[#A2B5AA] truncate">
-                        ID: {voice.voiceId}
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <span className="text-[10px] font-mono text-[#A2B5AA] truncate">
+                          ID: {voice.voiceId}
+                        </span>
+                        <span
+                          className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+                            voice.visibility === 'PUBLIC_CHARACTER_VOICE' || voice.isPublicCharacter
+                              ? 'bg-[#16A36A]/15 border-[#16A36A]/50 text-[#42D9A0]'
+                              : 'bg-[#12231D] border-[#19352A] text-[#A2B5AA]'
+                          }`}
+                        >
+                          {voice.visibility === 'PUBLIC_CHARACTER_VOICE' || voice.isPublicCharacter
+                            ? 'PUBLIC_CHARACTER_VOICE'
+                            : 'PRIVATE_USER_VOICE'}
+                        </span>
                       </div>
                     </div>
 
@@ -2860,11 +2897,13 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                   </span>
                 </div>
 
-                <audio
-                  controls
-                  src={buildAuthenticatedMediaUrl(referenceAnalysis.previewUrl)}
-                  className="w-full h-9 rounded-lg"
-                />
+                {referenceAnalysis.previewUrl && (
+                  <audio
+                    controls
+                    src={buildAuthenticatedMediaUrl(referenceAnalysis.previewUrl) || undefined}
+                    className="w-full h-9 rounded-lg"
+                  />
+                )}
 
                 {typeof referenceAnalysis.autoTrimmedFromSec === 'number' &&
                   referenceAnalysis.autoTrimmedFromSec > 10.05 && (
@@ -3542,6 +3581,68 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Speaking Speed & Natural Pacing Control */}
+              <div className="pt-2 border-t border-[#19352A] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[#F4F8F5]">
+                    Speaking Speed &amp; Pacing
+                  </span>
+                  <span className="text-[11px] font-mono text-[#42D9A0]">
+                    {speakingSpeed.toFixed(2)}x{' '}
+                    {Math.abs(speakingSpeed - 1.0) <= 0.02
+                      ? '· Natural Cadence'
+                      : speakingSpeed < 1.0
+                      ? '· Calm / Deliberate'
+                      : '· Brisk / Dynamic'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { speed: 0.88, title: 'Slow · 0.88x', subtitle: 'Calm Storytelling' },
+                      { speed: 1.0, title: 'Natural · 1.00x', subtitle: 'Original Cadence' },
+                      { speed: 1.12, title: 'Fast · 1.12x', subtitle: 'Dynamic Narration' }
+                    ] as const
+                  ).map((preset) => {
+                    const selected = Math.abs(speakingSpeed - preset.speed) < 0.025;
+                    return (
+                      <button
+                        key={preset.title}
+                        type="button"
+                        onClick={() => setSpeakingSpeed(preset.speed)}
+                        className={`px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-[#19352A] border-[#16A36A] text-[#F4F8F5]'
+                            : 'bg-[#12231D] border-[#19352A] text-[#A2B5AA] hover:text-[#F4F8F5] hover:border-[#42D9A0]/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-xs font-semibold">{preset.title}</span>
+                          {selected && <Check className="w-3 h-3 text-[#42D9A0] shrink-0" />}
+                        </div>
+                        <div className="text-[10px] font-mono text-[#A2B5AA] mt-0.5 truncate">
+                          {preset.subtitle}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center gap-3 pt-0.5">
+                  <span className="text-[10px] font-mono text-[#A2B5AA]">0.80x</span>
+                  <input
+                    type="range"
+                    min={0.8}
+                    max={1.25}
+                    step={0.02}
+                    value={speakingSpeed}
+                    onChange={(e) => setSpeakingSpeed(Number(e.target.value))}
+                    aria-label="Voice Cloning Speaking Speed"
+                    className="w-full accent-[#42D9A0] cursor-pointer h-1.5 bg-[#19352A] rounded-lg"
+                  />
+                  <span className="text-[10px] font-mono text-[#A2B5AA]">1.25x</span>
+                </div>
               </div>
             </div>
 

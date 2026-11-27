@@ -1192,16 +1192,18 @@ export const SrtGeneratorWorkspace: React.FC<SrtGeneratorWorkspaceProps> = ({
                 </div>
               </div>
 
-              <audio
-                key={audioAnalysis.fileId}
-                ref={audioPlayerRef}
-                controls
-                src={localAudioUrl || buildAuthenticatedMediaUrl(audioAnalysis.previewUrl)}
-                onTimeUpdate={(e) =>
-                  setCurrentPlayheadMs(Math.round(e.currentTarget.currentTime * 1000))
-                }
-                className="w-full h-9"
-              />
+              {(localAudioUrl || audioAnalysis.previewUrl) && (
+                <audio
+                  key={audioAnalysis.fileId}
+                  ref={audioPlayerRef}
+                  controls
+                  src={(localAudioUrl || buildAuthenticatedMediaUrl(audioAnalysis.previewUrl)) || undefined}
+                  onTimeUpdate={(e) =>
+                    setCurrentPlayheadMs(Math.round(e.currentTarget.currentTime * 1000))
+                  }
+                  className="w-full h-9"
+                />
+              )}
 
               {/* Compact Synced Caption Monitor */}
               <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 min-h-[64px] flex flex-col items-center justify-center text-center">

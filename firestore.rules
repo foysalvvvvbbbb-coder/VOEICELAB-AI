@@ -284,13 +284,17 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'voiceId', 'ownerUid', 'ownerEmail', 'name', 'language', 'languageName',
-          'conditioningMethod', 'modelCheckpoint', 'speakerConditioningSha256',
+          'visibility', 'conditioningMethod', 'modelCheckpoint', 'speakerConditioningSha256',
           'promptConditioningSha256', 'referenceTranscript', 'referenceDurationSec',
           'promptDurationSec', 'fundamentalFreqHz', 'pitchMinHz', 'pitchMaxHz',
           'spectralWarmthRatio', 'estimatedSnrDb', 'qualityGrade', 'sourceType',
           'sourceFileName', 'storageKey', 'consentConfirmed', 'usageCount',
           'lastUsedAt', 'createdAt', 'updatedAt'
         ]) &&
+        (!('visibility' in data) || (
+          data.visibility in ['PRIVATE_USER_VOICE', 'PUBLIC_CHARACTER_VOICE'] &&
+          (data.visibility == 'PRIVATE_USER_VOICE' || isOwner())
+        )) &&
         isValidId(data.voiceId) &&
         data.voiceId == targetVoiceId &&
         isValidId(data.ownerUid) &&
@@ -609,7 +613,7 @@ service cloud.firestore {
             incoming().estimatedSnrDb == existing().estimatedSnrDb &&
             incoming().qualityGrade == existing().qualityGrade &&
             (
-              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'visibility', 'updatedAt']) ||
               (
                 incoming().diff(existing()).affectedKeys().hasOnly(['usageCount', 'lastUsedAt', 'updatedAt']) &&
                 incoming().usageCount == existing().usageCount + 1 &&
@@ -622,6 +626,7 @@ service cloud.firestore {
             incoming().usageCount == existing().usageCount &&
             incoming().lastUsedAt == existing().lastUsedAt &&
             incoming().diff(existing()).affectedKeys().hasOnly([
+              'visibility',
               'speakerConditioningSha256',
               'promptConditioningSha256',
               'referenceDurationSec',

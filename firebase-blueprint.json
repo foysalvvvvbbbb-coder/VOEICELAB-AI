@@ -311,6 +311,7 @@
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "language": { "type": "string", "enum": ["bn", "hi", "en"] },
         "languageName": { "type": "string", "maxLength": 64 },
+        "visibility": { "type": "string", "enum": ["PRIVATE_USER_VOICE", "PUBLIC_CHARACTER_VOICE"] },
         "conditioningMethod": { "type": "string", "maxLength": 80 },
         "modelCheckpoint": { "type": "string", "maxLength": 160 },
         "speakerConditioningSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },

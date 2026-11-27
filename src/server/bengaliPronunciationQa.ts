@@ -328,7 +328,7 @@ export const SEED_PRONUNCIATION_KNOWLEDGE_ENTRIES: PronunciationKnowledgeEntry[]
   {
     entryId: 'pkb_voicelab_ai_10',
     originalBengali: 'VoiceLab AI v3.3.0',
-    verifiedPronunciation: 'ভয়েসল্যাব এ, আই ভার্সন তিন দশমিক তিন দশমিক শূন্য',
+    verifiedPronunciation: 'ভয়েসল্যাব এ আই ভার্সন তিন দশমিক তিন দশমিক শূন্য',
     phoneticGuideIpaOrBn: 'ভয়েসল্যাব এ আই ভার্সন তিন দশমিক তিন দশমিক শূন্য',
     contextAndVariety: 'বাংলা-ইংরেজি মিশ্র প্রযুক্তিগত বাক্য (Mixed Bengali-English technical text)',
     category: 'loanwords_mixed',
@@ -342,7 +342,7 @@ export const SEED_PRONUNCIATION_KNOWLEDGE_ENTRIES: PronunciationKnowledgeEntry[]
       {
         testId: 'reg_voicelab_1',
         inputSentence: 'VoiceLab AI v3.3.0 এখন বাংলায় স্পষ্টভাবে কথা বলে।',
-        expectedNormalizedFragment: 'ভয়েসল্যাব এ, আই ভার্সন তিন দশমিক তিন দশমিক শূন্য'
+        expectedNormalizedFragment: 'ভয়েসল্যাব এ আই ভার্সন তিন দশমিক তিন দশমিক শূন্য'
       }
     ],
     updatedAt: '2026-11-26T19:40:00Z'
@@ -469,7 +469,7 @@ export const BENGALI_PRONUNCIATION_BENCHMARK_SUITE: PronunciationBenchmarkItem[]
     inputText: 'ইনশাআল্লাহ নতুন রুলস, ফাইলস এবং VoiceLab AI v3.3.0-এর ৪৮kHz অডিও টুলস ১০০% নিখুঁতভাবে কাজ করবে।',
     targetFocusWords: ['ইনশাআল্লাহ', 'রুলস', 'ফাইলস', 'ভয়েসল্যাব', 'কিলোহার্জ', 'টুলস', 'একশো', 'শতাংশ'],
     expectedNormalizedText:
-      'ইনশাআল্লাহ নতুন রুলস, ফাইলস এবং ভয়েসল্যাব এ, আই ভার্সন তিন দশমিক তিন দশমিক শূন্য-এর আটচল্লিশ কিলোহার্জ অডিও টুলস একশো শতাংশ নিখুঁতভাবে কাজ করবে।',
+      'ইনশাআল্লাহ নতুন রুলস, ফাইলস এবং ভয়েসল্যাব এ আই ভার্সন তিন দশমিক তিন দশমিক শূন্য-এর আটচল্লিশ কিলোহার্জ অডিও টুলস একশো শতাংশ নিখুঁতভাবে কাজ করবে।',
     forbiddenDistortions: ['রুল-স', 'ফাইল-স', 'টুল-স', 'ভয়েস-ল্যাব'],
     linguisticNotes: 'Tests Perso-Arabic loanword (ইনশাআল্লাহ), Bengali-script English plurals without hyphen distortion, inline Latin brand/version/unit expansion.'
   },

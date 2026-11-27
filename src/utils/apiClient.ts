@@ -93,6 +93,11 @@ export function getCachedSessionTokenHeader(): string | null {
   return cachedSessionToken;
 }
 
+export function clearCachedSessionToken(): void {
+  updateCachedSessionToken(null);
+  lastSessionVerifiedAtMs = 0;
+}
+
 /**
  * Appends the signed session token (`st=...`) and optional `download=1` query parameter
  * to `/api/audio/...` and `/api/voices/.../preview` URLs so mobile Chrome `<audio>` elements

@@ -103,10 +103,22 @@ function mapDecodedProfile(raw: Record<string, any>): SavedVoiceProfile | null {
   if (!voiceId || !ownerUid || !['bn', 'hi', 'en'].includes(language)) return null;
 
   const nowIso = new Date().toISOString();
+  const rawVis = String(raw.visibility || '').trim();
+  const isFoysalDefault = voiceId === 'vp_bn_1794905577684_a81f8b';
+  const visibility: 'PRIVATE_USER_VOICE' | 'PUBLIC_CHARACTER_VOICE' =
+    rawVis === 'PUBLIC_CHARACTER_VOICE' || isFoysalDefault
+      ? 'PUBLIC_CHARACTER_VOICE'
+      : 'PRIVATE_USER_VOICE';
+  const createdAt = String(raw.createdAt || nowIso);
+
   return {
     voiceId,
+    resource_id: voiceId,
     ownerUid,
+    owner_user_id: ownerUid,
     ownerEmail: String(raw.ownerEmail || ''),
+    visibility,
+    isPublicCharacter: visibility === 'PUBLIC_CHARACTER_VOICE',
     name: String(raw.name || 'Saved Voice'),
     language,
     languageName: String(raw.languageName || language),
@@ -130,7 +142,8 @@ function mapDecodedProfile(raw: Record<string, any>): SavedVoiceProfile | null {
     usageCount: Math.max(0, Math.round(Number(raw.usageCount) || 0)),
     hasConditioningAudio: true,
     lastUsedAt: String(raw.lastUsedAt || nowIso),
-    createdAt: String(raw.createdAt || nowIso),
+    created_at: createdAt,
+    createdAt,
     updatedAt: String(raw.updatedAt || nowIso)
   };
 }
@@ -210,6 +223,11 @@ function buildProfileDocumentFields(profile: SavedVoiceProfile): Record<string, 
     ? profile.sourceType
     : 'reference_upload';
 
+  const visibility =
+    profile.visibility === 'PUBLIC_CHARACTER_VOICE'
+      ? 'PUBLIC_CHARACTER_VOICE'
+      : 'PRIVATE_USER_VOICE';
+
   return {
     voiceId: { stringValue: String(profile.voiceId).slice(0, 128) },
     ownerUid: { stringValue: String(profile.ownerUid).slice(0, 128) },
@@ -217,6 +235,7 @@ function buildProfileDocumentFields(profile: SavedVoiceProfile): Record<string, 
     name: { stringValue: (String(profile.name || 'Saved Voice').trim() || 'Saved Voice').slice(0, 80) },
     language: { stringValue: profile.language },
     languageName: { stringValue: (String(profile.languageName || profile.language).trim() || 'Voice').slice(0, 64) },
+    visibility: { stringValue: visibility },
     conditioningMethod: {
       stringValue: (String(profile.conditioningMethod || 'zero-shot-canonical-wav-v1').trim() || 'zero-shot-canonical-wav-v1').slice(0, 80)
     },

@@ -23,6 +23,7 @@ import {
   OperationType
 } from '../firebase';
 import {
+  clearCachedSessionToken,
   ensureSessionInitialized,
   fetchApiJson,
   getCachedSessionTokenHeader,
@@ -525,6 +526,10 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     try {
       const refDur = Math.max(0.1, Math.min(1800, Number(v.referenceDurationSec) || 1));
       const promptDur = Math.max(0.1, Math.min(60, Number(v.promptDurationSec) || 1));
+      const visibility =
+        v.visibility === 'PUBLIC_CHARACTER_VOICE'
+          ? 'PUBLIC_CHARACTER_VOICE'
+          : 'PRIVATE_USER_VOICE';
       await setDoc(docRef, {
         voiceId: v.voiceId,
         ownerUid: v.ownerUid,
@@ -532,6 +537,7 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         name: (String(v.name || 'Saved Voice').trim() || 'Saved Voice').slice(0, 80),
         language: ['bn', 'hi', 'en'].includes(v.language) ? v.language : 'bn',
         languageName: (String(v.languageName || v.language).trim() || 'Voice').slice(0, 64),
+        visibility,
         conditioningMethod: (String(v.conditioningMethod || 'zero-shot-canonical-wav-v1').trim() || 'zero-shot-canonical-wav-v1').slice(0, 80),
         modelCheckpoint: (String(v.modelCheckpoint || 'Mode 2 Zero-Shot Neural').trim() || 'Mode 2 Zero-Shot Neural').slice(0, 160),
         speakerConditioningSha256: speakerSha,
@@ -596,13 +602,23 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
             return snap.docs.map((d) => {
               const raw = d.data() as any;
               const nowIso = new Date().toISOString();
+              const vis =
+                raw.visibility === 'PUBLIC_CHARACTER_VOICE' ||
+                String(raw.voiceId || d.id) === 'vp_bn_1794905577684_a81f8b'
+                  ? 'PUBLIC_CHARACTER_VOICE'
+                  : 'PRIVATE_USER_VOICE';
+              const createdAtIso = toIso(raw.createdAt, nowIso);
               return {
                 voiceId: String(raw.voiceId || d.id),
+                resource_id: String(raw.voiceId || d.id),
                 ownerUid: String(raw.ownerUid || current.uid),
+                owner_user_id: String(raw.ownerUid || current.uid),
                 ownerEmail: String(raw.ownerEmail || current.email || ''),
                 name: String(raw.name || 'Saved Voice'),
                 language: raw.language as CloningLanguageCode,
                 languageName: String(raw.languageName || raw.language || ''),
+                visibility: vis,
+                isPublicCharacter: vis === 'PUBLIC_CHARACTER_VOICE',
                 conditioningMethod: String(raw.conditioningMethod || 'zero-shot-canonical-wav-v1'),
                 modelCheckpoint: String(raw.modelCheckpoint || ''),
                 speakerConditioningSha256: String(raw.speakerConditioningSha256 || ''),
@@ -623,7 +639,8 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
                 usageCount: Number(raw.usageCount) || 0,
                 hasConditioningAudio: false,
                 lastUsedAt: toIso(raw.lastUsedAt, nowIso),
-                createdAt: toIso(raw.createdAt, nowIso),
+                created_at: createdAtIso,
+                createdAt: createdAtIso,
                 updatedAt: toIso(raw.updatedAt, nowIso)
               } as SavedVoiceProfile;
             });
@@ -801,14 +818,7 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, [refreshSavedVoices, refreshUserAccount]);
 
   const signOutUser = useCallback(async () => {
-    try {
-      await fetchApiJson('/api/auth/logout', { method: 'POST' });
-    } catch {
-      // Ignore network error during session unbind
-    }
-    if (IS_FIREBASE_CONFIGURED && auth) {
-      await signOut(auth).catch(() => {});
-    }
+    // Clear private user state immediately before network round-trip
     setUser(null);
     setRole('guest');
     setIsSuspended(false);
@@ -817,6 +827,15 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     setMyPaymentRequests([]);
     setMyTokenLedger([]);
     setSavedVoices([]);
+    try {
+      await fetchApiJson('/api/auth/logout', { method: 'POST' });
+    } catch {
+      clearCachedSessionToken();
+    }
+    if (IS_FIREBASE_CONFIGURED && auth) {
+      await signOut(auth).catch(() => {});
+    }
+    await ensureSessionInitialized(true).catch(() => {});
   }, []);
 
   const saveVoiceProfile = useCallback(

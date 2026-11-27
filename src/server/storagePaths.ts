@@ -13,6 +13,8 @@ export interface VoiceLabStoragePaths {
   srtJobsDir: string;
   srtChunkCacheDir: string;
   voiceCloneCacheDir: string;
+  userProjectsDir: string;
+  userSettingsDir: string;
   savedVoicesIndexFile: string;
   generatedHistoryIndexFile: string;
   governanceStateFile: string;
@@ -79,6 +81,8 @@ export function resolveVoiceLabStoragePaths(forceRefresh = false): VoiceLabStora
     srtJobsDir: path.join(activeRoot, 'srt_jobs'),
     srtChunkCacheDir: path.join(activeRoot, 'srt_chunk_cache'),
     voiceCloneCacheDir: path.join(activeRoot, 'voice_clone_cache'),
+    userProjectsDir: path.join(activeRoot, 'user_projects'),
+    userSettingsDir: path.join(activeRoot, 'user_settings'),
     savedVoicesIndexFile: path.join(activeRoot, 'saved_voices_index.json'),
     generatedHistoryIndexFile: path.join(activeRoot, 'generated_history.json'),
     governanceStateFile: path.join(activeRoot, 'server_governance_state.json'),
@@ -100,7 +104,9 @@ export function ensureVoiceLabStorageDirs(paths: VoiceLabStoragePaths): void {
     paths.voiceCloneJobsDir,
     paths.srtJobsDir,
     paths.srtChunkCacheDir,
-    paths.voiceCloneCacheDir
+    paths.voiceCloneCacheDir,
+    paths.userProjectsDir,
+    paths.userSettingsDir
   ];
   for (const dir of dirs) {
     fs.mkdirSync(dir, { recursive: true });

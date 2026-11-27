@@ -744,7 +744,25 @@ function AppContent() {
                 </button>
               )}
 
-              {!user && (
+              {user ? (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] text-xs text-[#F4F8F5] max-w-[160px]">
+                    <span className="w-2 h-2 rounded-full bg-[#42D9A0] shrink-0" />
+                    <span className="truncate font-medium">
+                      {user.displayName || user.email?.split('@')[0] || 'Account'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void signOutUser()}
+                    title={`Signed in as ${user.email || ''} — Tap to Sign Out`}
+                    className="px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-red-200 hover:text-white bg-red-950/60 hover:bg-red-900/80 border border-red-700/50 rounded-lg transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5 text-red-300 shrink-0" />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
                   onClick={handleGoogleSignIn}

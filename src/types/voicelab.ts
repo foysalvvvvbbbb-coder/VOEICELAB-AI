@@ -99,10 +99,16 @@ export type SavedVoiceSourceType =
   | 'microphone'
   | 'studio_sample';
 
+export type VoiceVisibility = 'PRIVATE_USER_VOICE' | 'PUBLIC_CHARACTER_VOICE';
+
 export interface SavedVoiceProfile {
   voiceId: string;
+  resource_id?: string;
   ownerUid: string;
+  owner_user_id?: string;
   ownerEmail: string;
+  visibility?: VoiceVisibility;
+  isPublicCharacter?: boolean;
   name: string;
   language: CloningLanguageCode;
   languageName: string;
@@ -126,12 +132,18 @@ export interface SavedVoiceProfile {
   usageCount: number;
   hasConditioningAudio: boolean;
   lastUsedAt: string;
+  created_at?: string;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface TtsCharacterVoice {
   voiceId: string;
+  resource_id?: string;
+  owner_user_id?: string;
+  visibility: VoiceVisibility;
+  isPublicCharacter: boolean;
+  canPreviewReferenceAudio: boolean;
   name: string;
   language: CloningLanguageCode;
   languageName: string;
@@ -156,7 +168,49 @@ export interface TtsCharacterVoice {
   usageCount: number;
   hasConditioningAudio: boolean;
   previewUrl: string;
+  created_at?: string;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface SavedUserProject {
+  projectId: string;
+  resource_id: string;
+  owner_user_id: string;
+  ownerUid?: string;
+  ownerEmail?: string;
+  visibility: 'PRIVATE';
+  title: string;
+  type?: 'tts' | 'voice_clone' | 'srt' | 'srt_subtitle';
+  workspace?: 'tts' | 'voice-cloning' | 'srt';
+  language: CloningLanguageCode | string;
+  scriptText?: string;
+  voiceId?: string;
+  audioUrl?: string;
+  generatedAudioUrl?: string;
+  srtSegments?: SrtSegment[];
+  srtContent?: string;
+  rawSrtContent?: string;
+  created_at: string;
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export interface UserPrivateSettings {
+  resource_id: string;
+  owner_user_id: string;
+  ownerUid?: string;
+  visibility: 'PRIVATE';
+  defaultLanguage?: CloningLanguageCode;
+  defaultAudioQuality?: VoiceAudioQualityMode;
+  preferredLanguage?: CloningLanguageCode;
+  preferredAudioQuality?: VoiceAudioQualityMode;
+  defaultVoiceId?: string;
+  preservePitchContour?: boolean;
+  preserveSpectralTimbre?: boolean;
+  localEndpointUrl?: string;
+  created_at: string;
+  createdAt?: string;
   updatedAt: string;
 }
 
@@ -189,6 +243,7 @@ export interface VoiceCloneRequest {
   language: CloningLanguageCode;
   text: string;
   audioQuality?: VoiceAudioQualityMode;
+  speakingSpeed?: number;
   preservePitchContour: boolean;
   preserveSpectralTimbre: boolean;
   reuseCompletedChunks?: boolean;
@@ -215,6 +270,7 @@ export interface VoiceCloneResult {
   cloningMode: 'local-neural-zero-shot' | 'cloud-persona-conditioned-tts';
   routedModelUsed: string;
   audioQuality?: VoiceAudioQualityMode;
+  speakingSpeed?: number;
   usedSavedVoiceId?: string;
   speakerPromptSha256?: string;
   inputCharCount: number;

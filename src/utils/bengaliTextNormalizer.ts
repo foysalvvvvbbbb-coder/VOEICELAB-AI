@@ -202,7 +202,8 @@ export const NATIVE_BENGALI_SYLLABLE_WHITELIST = new Set<string>([
   'পলাশ', 'তুলসী', 'আভাস', 'আশ', 'পাশ', 'লাশ', 'নাশ', 'চাষ', 'দাস',
   'বেলাস', 'লালস', 'উৎস', 'বৎস', 'কুৎস', 'কংস', 'বংশ', 'মাংস', 'ধ্বংস', 'হংস',
   'মৎস', 'বয়স', 'বয়স', 'পয়স', 'পয়স', 'নীরস', 'ক্ষুধার্স', 'আসলে', 'তাহলে',
-  'হলো', 'হইলো', 'অধ্যাপক', 'ব্যবহার', 'অবিচ্ছেদ্য', 'সংবেদনশীলতা', 'প্রযুক্তিগত'
+  'হলো', 'হইলো', 'অধ্যাপক', 'ব্যবহার', 'অবিচ্ছেদ্য', 'সংবেদনশীলতা', 'প্রযুক্তিগত',
+  'সামান্য', 'গুরুত্বপূর্ণ', 'পরিস্থিতি', 'মানুষের', 'রুলস', 'টুলস', 'ফাইলস'
 ]);
 
 /**
@@ -211,7 +212,7 @@ export const NATIVE_BENGALI_SYLLABLE_WHITELIST = new Set<string>([
  * Bengali phonetic orthography without disruptive internal hyphens.
  */
 const ENGLISH_WORD_TO_BENGALI_PHONETIC: Record<string, string> = {
-  ai: 'এ, আই',
+  ai: 'এ আই',
   api: 'এ পি আই',
   apis: 'এ পি আইগুলো',
   tts: 'টি টি এস',

@@ -12,13 +12,16 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import type {
   AudioSignalAnalysis,
   CloningLanguageCode,
+  SavedUserProject,
   SavedVoiceProfile,
   SavedVoiceSourceType,
   SrtSegment,
   SrtTranscriptionResult,
   TtsCharacterVoice,
+  UserPrivateSettings,
   VoiceAudioQualityMode,
-  VoiceCloneResult
+  VoiceCloneResult,
+  VoiceVisibility
 } from './src/types/voicelab.ts';
 import {
   extractAuto10SecVoiceCloneReference,
@@ -31,6 +34,7 @@ import {
   executeSameLanguageVoiceCloning,
   extractQuotaExhaustedInfo,
   getOrCreateAuthorizedSampleAudio,
+  normalizeSpeakingSpeed,
   prepareCanonicalSpeakerPromptWav,
   QuotaExhaustedError,
   resolveRuntimeGeminiApiKey
@@ -162,6 +166,8 @@ const VOICE_VAULT_DIR = STORAGE_PATHS.voiceVaultDir;
 const VOICE_CLONE_JOBS_DIR = STORAGE_PATHS.voiceCloneJobsDir;
 const SRT_JOBS_DIR = STORAGE_PATHS.srtJobsDir;
 const SRT_CHUNK_CACHE_DIR = STORAGE_PATHS.srtChunkCacheDir;
+const USER_PROJECTS_DIR = STORAGE_PATHS.userProjectsDir;
+const USER_SETTINGS_DIR = STORAGE_PATHS.userSettingsDir;
 const SAVED_VOICES_INDEX_FILE = STORAGE_PATHS.savedVoicesIndexFile;
 const GENERATED_HISTORY_INDEX_FILE = STORAGE_PATHS.generatedHistoryIndexFile;
 const TEMP_MEDIA_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours auto-expiry for temporary uploads & generated audio
@@ -642,19 +648,33 @@ const upload = multer({
 });
 
 function isCallerAuthorizedForMedia(
-  owner: { ownerSessionId?: string | null; ownerUid?: string | null } | null | undefined,
+  owner:
+    | {
+        ownerSessionId?: string | null;
+        ownerUid?: string | null;
+        owner_user_id?: string | null;
+      }
+    | null
+    | undefined,
   sess: VerifiedSessionState | undefined,
   fbIdentity: { uid?: string; role?: string } | null | undefined,
   allowUnownedPublic = false
 ): boolean {
-  if (fbIdentity?.role === 'owner') return true;
-  const hasRecordedOwner = Boolean(owner?.ownerUid || owner?.ownerSessionId);
+  const effectiveOwnerUid = owner?.ownerUid || owner?.owner_user_id || null;
+  const effectiveOwnerSessionId = owner?.ownerSessionId || null;
+  const hasRecordedOwner = Boolean(effectiveOwnerUid || effectiveOwnerSessionId);
   if (!hasRecordedOwner) return allowUnownedPublic;
-  if (owner?.ownerUid && fbIdentity?.uid && owner.ownerUid === fbIdentity.uid) {
-    return true;
+
+  // Strict multi-user isolation: if a private resource is owned by a registered user UID,
+  // ONLY that exact verified user UID may access it — never fall back to browser sessionId
+  // and never grant cross-user access to private user media.
+  if (effectiveOwnerUid) {
+    return Boolean(fbIdentity?.uid && effectiveOwnerUid === fbIdentity.uid);
   }
-  if (owner?.ownerSessionId && sess?.sessionId && owner.ownerSessionId === sess.sessionId) {
-    return true;
+
+  // Anonymous session-scoped media (before login) is accessible only when not logged in as a different user
+  if (!fbIdentity?.uid && effectiveOwnerSessionId && sess?.sessionId) {
+    return effectiveOwnerSessionId === sess.sessionId;
   }
   return false;
 }
@@ -703,8 +723,12 @@ async function resolveGeneratedFileOwnership(
 
 interface GeneratedHistoryEntry {
   jobId: string;
+  resource_id?: string;
   ownerUid: string | null;
+  owner_user_id?: string | null;
   ownerSessionId: string | null;
+  visibility?: 'PRIVATE';
+  created_at?: string;
   createdAtMs: number;
   expiresAtMs: number;
   spokenTextPreview: string;
@@ -715,9 +739,11 @@ let generatedHistoryWriteChain: Promise<void> = Promise.resolve();
 
 function getGeneratedHistoryOwnerKey(entry: {
   ownerUid: string | null;
+  owner_user_id?: string | null;
   ownerSessionId: string | null;
 }): string {
-  if (entry.ownerUid) return `uid:${entry.ownerUid}`;
+  const uid = entry.ownerUid || entry.owner_user_id || null;
+  if (uid) return `uid:${uid}`;
   if (entry.ownerSessionId) return `sid:${entry.ownerSessionId}`;
   return 'unowned';
 }
@@ -727,10 +753,12 @@ function doesGeneratedHistoryBelongToCaller(
   sess: VerifiedSessionState | undefined,
   fbIdentity: { uid?: string; role?: string } | null | undefined
 ): boolean {
-  if (fbIdentity?.role === 'owner') return true;
-  if (fbIdentity?.uid && entry.ownerUid && entry.ownerUid === fbIdentity.uid) return true;
-  if (sess?.sessionId && entry.ownerSessionId && entry.ownerSessionId === sess.sessionId) {
-    return true;
+  const effectiveOwnerUid = entry.ownerUid || entry.owner_user_id || null;
+  if (effectiveOwnerUid) {
+    return Boolean(fbIdentity?.uid && effectiveOwnerUid === fbIdentity.uid);
+  }
+  if (!fbIdentity?.uid && sess?.sessionId && entry.ownerSessionId) {
+    return entry.ownerSessionId === sess.sessionId;
   }
   return false;
 }
@@ -881,8 +909,12 @@ async function recordGeneratedVoiceOutput(params: {
     const existing = await loadRawGeneratedHistoryEntries();
     const newEntry: GeneratedHistoryEntry = {
       jobId: enrichedResult.jobId,
+      resource_id: enrichedResult.jobId,
       ownerUid: params.ownerUid || null,
+      owner_user_id: params.ownerUid || null,
       ownerSessionId: params.ownerSessionId || null,
+      visibility: 'PRIVATE',
+      created_at: new Date(createdAtMs).toISOString(),
       createdAtMs,
       expiresAtMs,
       spokenTextPreview: cleanPreview,
@@ -918,7 +950,17 @@ async function saveUploadedFileEntry(
     await fs.promises
       .writeFile(
         metaPath,
-        JSON.stringify({ filePath, analysis, createdAtMs, ownerSessionId, ownerUid }),
+        JSON.stringify({
+          resource_id: safeId,
+          owner_user_id: ownerUid,
+          visibility: safeId.startsWith('sample_ref_') ? 'PUBLIC_SAMPLE' : 'PRIVATE',
+          created_at: new Date(createdAtMs).toISOString(),
+          filePath,
+          analysis,
+          createdAtMs,
+          ownerSessionId,
+          ownerUid
+        }),
         'utf8'
       )
       .catch(() => {});
@@ -1744,17 +1786,36 @@ async function startServer() {
     return fs.existsSync(paths.refWavPath) && fs.existsSync(paths.promptWavPath);
   }
 
+  function resolveVoiceVisibility(rec: {
+    voiceId?: string;
+    visibility?: VoiceVisibility;
+    isPublicCharacter?: boolean;
+  }): VoiceVisibility {
+    if (rec.visibility === 'PUBLIC_CHARACTER_VOICE' || rec.visibility === 'PRIVATE_USER_VOICE') {
+      return rec.visibility;
+    }
+    if (rec.isPublicCharacter === true || rec.voiceId === 'vp_bn_1794905577684_a81f8b') {
+      return 'PUBLIC_CHARACTER_VOICE';
+    }
+    return 'PRIVATE_USER_VOICE';
+  }
+
   function serializeSavedVoiceProfile(
     rec: ServerSavedVoiceRecord,
     overrideHasConditioningAudio?: boolean
   ): SavedVoiceProfile {
+    const visibility = resolveVoiceVisibility(rec);
     return {
       voiceId: rec.voiceId,
+      resource_id: rec.voiceId,
       ownerUid: rec.ownerUid,
+      owner_user_id: rec.ownerUid,
       ownerEmail: rec.ownerEmail,
       name: rec.name,
       language: rec.language,
       languageName: rec.languageName,
+      visibility,
+      isPublicCharacter: visibility === 'PUBLIC_CHARACTER_VOICE',
       conditioningMethod: rec.conditioningMethod,
       modelCheckpoint: rec.modelCheckpoint,
       speakerConditioningSha256: rec.speakerConditioningSha256,
@@ -1778,6 +1839,7 @@ async function startServer() {
           ? overrideHasConditioningAudio
           : hasVaultConditioningAudio(rec),
       lastUsedAt: rec.lastUsedAt,
+      created_at: rec.createdAt,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt
     };
@@ -1898,7 +1960,15 @@ async function startServer() {
         if (Array.isArray(parsed?.voices)) {
           for (const rec of parsed.voices) {
             if (rec?.voiceId && rec?.ownerUid && rec?.referenceAnalysis) {
-              savedVoicesRegistry.set(rec.voiceId, rec as ServerSavedVoiceRecord);
+              const vis = resolveVoiceVisibility(rec);
+              savedVoicesRegistry.set(rec.voiceId, {
+                ...rec,
+                resource_id: rec.voiceId,
+                owner_user_id: rec.ownerUid,
+                visibility: vis,
+                isPublicCharacter: vis === 'PUBLIC_CHARACTER_VOICE',
+                created_at: rec.createdAt
+              } as ServerSavedVoiceRecord);
             }
           }
         }
@@ -1917,9 +1987,18 @@ async function startServer() {
               const rec = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
               if (rec?.voiceId === vEntry.name && rec?.ownerUid === uidEntry.name) {
                 const existing = savedVoicesRegistry.get(rec.voiceId);
-                savedVoicesRegistry.set(rec.voiceId, {
+                const mergedRaw = {
                   ...(existing || {}),
-                  ...rec,
+                  ...rec
+                };
+                const vis = resolveVoiceVisibility(mergedRaw);
+                savedVoicesRegistry.set(rec.voiceId, {
+                  ...mergedRaw,
+                  resource_id: rec.voiceId,
+                  owner_user_id: rec.ownerUid,
+                  visibility: vis,
+                  isPublicCharacter: vis === 'PUBLIC_CHARACTER_VOICE',
+                  created_at: rec.createdAt || existing?.createdAt,
                   referenceAnalysis:
                     rec.referenceAnalysis ||
                     existing?.referenceAnalysis ||
@@ -2304,15 +2383,36 @@ async function startServer() {
               emailVerified: true,
               role
             };
-            // Bind verified identity to the caller's cryptographic HMAC session for seamless refresh persistence
+            // Bind verified identity to the caller's cryptographic HMAC session for seamless refresh persistence.
+            // If the session was previously bound to a DIFFERENT user UID, rotate to a fresh sessionId so no session artifacts bleed across account switches.
             if (sess?.valid && sess.sessionId) {
               const prev = sessionBoundIdentities.get(sess.sessionId);
-              sessionBoundIdentities.set(sess.sessionId, {
-                identity: verifiedIdentity,
-                boundAtMs: Date.now()
-              });
-              if (!prev || prev.identity.uid !== verifiedIdentity.uid) {
+              if (prev && prev.identity.uid !== verifiedIdentity.uid) {
+                sessionBoundIdentities.delete(sess.sessionId);
+                const rotatedSessionId = `sess_${crypto.randomBytes(12).toString('hex')}`;
+                const rotatedIssuedAtMs = Date.now();
+                const rotatedSignedToken = signSessionToken(rotatedSessionId, rotatedIssuedAtMs);
+                (req as any).voicelabSession = {
+                  valid: true,
+                  expired: false,
+                  explicitlyInvalid: false,
+                  sessionId: rotatedSessionId,
+                  issuedAtMs: rotatedIssuedAtMs,
+                  signedToken: rotatedSignedToken
+                };
+                sessionBoundIdentities.set(rotatedSessionId, {
+                  identity: verifiedIdentity,
+                  boundAtMs: rotatedIssuedAtMs
+                });
                 persistSessionBoundIdentities();
+              } else {
+                sessionBoundIdentities.set(sess.sessionId, {
+                  identity: verifiedIdentity,
+                  boundAtMs: Date.now()
+                });
+                if (!prev) {
+                  persistSessionBoundIdentities();
+                }
               }
             }
             (req as any)._verifiedFirebaseIdentity = verifiedIdentity;
@@ -3072,6 +3172,7 @@ async function startServer() {
     text: string;
     referenceTranscript?: string;
     audioQuality: VoiceAudioQualityMode;
+    speakingSpeed?: number;
     preservePitchContour: boolean;
     preserveSpectralTimbre: boolean;
     localEndpointUrl?: string;
@@ -3215,10 +3316,11 @@ async function startServer() {
     sess: VerifiedSessionState | undefined,
     fbIdentity: { uid?: string; role?: string } | null | undefined
   ): boolean {
-    if (fbIdentity?.role === 'owner') return true;
-    if (fbIdentity?.uid && job.uid && fbIdentity.uid === job.uid) return true;
-    if (sess?.sessionId && job.sessionId && sess.sessionId === job.sessionId) {
-      return true;
+    if (job.uid) {
+      return Boolean(fbIdentity?.uid && fbIdentity.uid === job.uid);
+    }
+    if (!fbIdentity?.uid && sess?.sessionId && job.sessionId) {
+      return sess.sessionId === job.sessionId;
     }
     return false;
   }
@@ -3238,6 +3340,7 @@ async function startServer() {
       spokenTextPreview,
       savedVoiceId: job.launchParams?.savedVoiceId || null,
       audioQuality: job.launchParams?.audioQuality || 'studio',
+      speakingSpeed: job.launchParams?.speakingSpeed || job.result?.speakingSpeed || 1.0,
       createdAtMs: job.createdAtMs,
       updatedAtMs: job.updatedAtMs,
       operation: job.latestProgress || null,
@@ -3271,6 +3374,7 @@ async function startServer() {
           text: params.text,
           referenceTranscript: params.referenceTranscript,
           audioQuality: params.audioQuality,
+          speakingSpeed: params.speakingSpeed,
           preservePitchContour: params.preservePitchContour,
           preserveSpectralTimbre: params.preserveSpectralTimbre,
           reuseCompletedChunks,
@@ -3474,6 +3578,7 @@ async function startServer() {
           text,
           referenceTranscript,
           audioQuality = 'studio',
+          speakingSpeed = 1.0,
           preservePitchContour = true,
           preserveSpectralTimbre = true,
           reuseCompletedChunks = true,
@@ -3486,6 +3591,7 @@ async function startServer() {
 
         const validatedAudioQuality: VoiceAudioQualityMode =
           audioQuality === 'standard' || audioQuality === 'studio_plus' ? audioQuality : 'studio';
+        const validatedSpeakingSpeed = normalizeSpeakingSpeed(speakingSpeed);
 
         if (!consentConfirmed) {
           res.status(400).type('application/json').json({
@@ -3700,6 +3806,7 @@ async function startServer() {
             text: String(text || ''),
             referenceTranscript: effectiveReferenceTranscript,
             audioQuality: validatedAudioQuality,
+            speakingSpeed: validatedSpeakingSpeed,
             preservePitchContour: Boolean(preservePitchContour),
             preserveSpectralTimbre: Boolean(preserveSpectralTimbre),
             localEndpointUrl: typeof localEndpointUrl === 'string' ? localEndpointUrl : undefined,
@@ -3758,6 +3865,7 @@ async function startServer() {
           text: String(text || ''),
           referenceTranscript: effectiveReferenceTranscript,
           audioQuality: validatedAudioQuality,
+          speakingSpeed: validatedSpeakingSpeed,
           preservePitchContour: Boolean(preservePitchContour),
           preserveSpectralTimbre: Boolean(preserveSpectralTimbre),
           reuseCompletedChunks: Boolean(reuseCompletedChunks),
@@ -3977,11 +4085,11 @@ async function startServer() {
     }
     const sess = (req as any).voicelabSession as VerifiedSessionState | undefined;
     const fbIdentity = await extractVerifiedFirebaseIdentity(req);
-    const ownsBySession = Boolean(sess?.sessionId && job.sessionId && sess.sessionId === job.sessionId);
-    const ownsByUid = Boolean(fbIdentity?.uid && job.uid && fbIdentity.uid === job.uid);
-    const isOwnerAdmin = fbIdentity?.role === 'owner';
-    if (!ownsBySession && !ownsByUid && !isOwnerAdmin) {
-      res.status(403).type('application/json').json({ error: 'Access denied for this voice cloning job.' });
+    if (!doesVoiceCloneJobBelongToCaller(job, sess, fbIdentity)) {
+      res.status(403).type('application/json').json({
+        error: 'Access denied for this voice cloning job.',
+        code: 'JOB_FORBIDDEN'
+      });
       return;
     }
 
@@ -4165,10 +4273,11 @@ async function startServer() {
     sess: VerifiedSessionState | undefined,
     fbIdentity: { uid?: string; role?: string } | null | undefined
   ): boolean {
-    if (fbIdentity?.role === 'owner') return true;
-    if (fbIdentity?.uid && job.uid && fbIdentity.uid === job.uid) return true;
-    if (sess?.sessionId && job.sessionId && sess.sessionId === job.sessionId) {
-      if (!job.uid || (fbIdentity?.uid && fbIdentity.uid === job.uid)) return true;
+    if (job.uid) {
+      return Boolean(fbIdentity?.uid && fbIdentity.uid === job.uid);
+    }
+    if (!fbIdentity?.uid && sess?.sessionId && job.sessionId) {
+      return sess.sessionId === job.sessionId;
     }
     return false;
   }
@@ -4506,6 +4615,28 @@ async function startServer() {
           status: 'succeeded'
         });
 
+        const srtSessSync = (req as any).voicelabSession as VerifiedSessionState | undefined;
+        const srtFbSync = (req as any).firebaseIdentity as VerifiedFirebaseIdentity | null;
+        const completedSyncJob: SrtJobRecord = {
+          jobId,
+          operationId,
+          sessionId: srtSessSync?.sessionId || '',
+          uid: srtFbSync?.uid || null,
+          status: 'succeeded',
+          fileName: targetFileName,
+          requestedLanguage,
+          durationSeconds: targetDurationSeconds,
+          result,
+          deductedTokens: tokenTransfer?.deductedTokens || 0,
+          deductedUser: tokenTransfer?.deductedUser || null,
+          refunded: false,
+          abortController: new AbortController(),
+          createdAtMs: Date.now(),
+          updatedAtMs: Date.now()
+        };
+        srtJobsRegistry.set(jobId, completedSyncJob);
+        await persistSrtJobToDisk(completedSyncJob);
+
         if (!res.headersSent && !res.writableEnded) {
           res.status(200).type('application/json').json({ result, analysis: targetAnalysis });
         }
@@ -4716,6 +4847,84 @@ async function startServer() {
       });
     }
     res.status(200).type('application/json').json({ status: job.status, jobId: job.jobId });
+  });
+
+  // 8b. List Caller's Private SRT Jobs, Download SRT File, and Delete Private SRT Job
+  app.get('/api/srt/jobs', requireAuthenticatedSession, async (req, res) => {
+    const sess = (req as any).voicelabSession as VerifiedSessionState | undefined;
+    const fbIdentity = await extractVerifiedFirebaseIdentity(req);
+    const files = await fs.promises.readdir(SRT_JOBS_DIR).catch(() => []);
+    for (const f of files) {
+      if (!f.endsWith('.json') || f.endsWith('.tmp')) continue;
+      const jid = f.slice(0, -'.json'.length);
+      if (!SAFE_IDENTIFIER_REGEX.test(jid) || srtJobsRegistry.has(jid)) continue;
+      const diskJob = await loadSrtJobFromDisk(jid);
+      if (diskJob) srtJobsRegistry.set(jid, diskJob);
+    }
+    const matching = Array.from(srtJobsRegistry.values())
+      .filter((job) => doesSrtJobBelongToCaller(job, sess, fbIdentity))
+      .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+      .slice(0, 20);
+    res.status(200).type('application/json').json({
+      jobs: matching.map(serializeSrtJobForClient)
+    });
+  });
+
+  app.get('/api/srt/jobs/:jobId/download', requireAuthenticatedSession, async (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!SAFE_IDENTIFIER_REGEX.test(jobId)) {
+      res.status(400).type('application/json').json({ error: 'Invalid SRT job identifier.' });
+      return;
+    }
+    const job = srtJobsRegistry.get(jobId) || (await loadSrtJobFromDisk(jobId));
+    if (!job || !job.result?.rawSrtContent) {
+      res.status(404).type('application/json').json({
+        error: 'SRT subtitle file not found.',
+        code: 'SRT_NOT_FOUND'
+      });
+      return;
+    }
+    const sess = (req as any).voicelabSession as VerifiedSessionState | undefined;
+    const fbIdentity = await extractVerifiedFirebaseIdentity(req);
+    if (!doesSrtJobBelongToCaller(job, sess, fbIdentity)) {
+      res.status(403).type('application/json').json({
+        error: 'Access denied: You do not have permission to download this SRT file.',
+        code: 'SRT_FORBIDDEN'
+      });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${jobId}.srt"`);
+    res.status(200).send(job.result.rawSrtContent);
+  });
+
+  app.delete('/api/srt/jobs/:jobId', requireAuthenticatedSession, async (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!SAFE_IDENTIFIER_REGEX.test(jobId)) {
+      res.status(400).type('application/json').json({ error: 'Invalid SRT job identifier.' });
+      return;
+    }
+    const job = srtJobsRegistry.get(jobId) || (await loadSrtJobFromDisk(jobId));
+    if (!job) {
+      res.status(404).type('application/json').json({ error: 'SRT job not found.' });
+      return;
+    }
+    const sess = (req as any).voicelabSession as VerifiedSessionState | undefined;
+    const fbIdentity = await extractVerifiedFirebaseIdentity(req);
+    if (!doesSrtJobBelongToCaller(job, sess, fbIdentity)) {
+      res.status(403).type('application/json').json({
+        error: 'Access denied: You cannot delete another user\'s SRT project.',
+        code: 'SRT_FORBIDDEN'
+      });
+      return;
+    }
+    srtJobsRegistry.delete(jobId);
+    const jobFile = resolveSafeChildPath(SRT_JOBS_DIR, `${jobId}.json`);
+    if (jobFile && fs.existsSync(jobFile)) {
+      await fs.promises.unlink(jobFile).catch(() => {});
+    }
+    res.status(200).type('application/json').json({ ok: true, deletedJobId: jobId });
   });
 
   // 9. Ephemeral Storage Manual Purge Endpoint (Strictly scoped to the caller's own session/account files)
@@ -5147,11 +5356,15 @@ async function startServer() {
       const nowIso = new Date().toISOString();
       const record: ServerSavedVoiceRecord = {
         voiceId,
+        resource_id: voiceId,
         ownerUid: identity.uid,
+        owner_user_id: identity.uid,
         ownerEmail: identity.email,
         name: finalName,
         language: language as CloningLanguageCode,
         languageName: langLabels[language as CloningLanguageCode],
+        visibility: 'PRIVATE_USER_VOICE',
+        isPublicCharacter: false,
         conditioningMethod: 'zero-shot-canonical-wav-v1',
         modelCheckpoint:
           String(modelCheckpoint || defaultModelCheckpoint).trim().slice(0, 160) ||
@@ -5174,6 +5387,7 @@ async function startServer() {
         usageCount: 0,
         hasConditioningAudio: true,
         lastUsedAt: nowIso,
+        created_at: nowIso,
         createdAt: nowIso,
         updatedAt: nowIso,
         referenceAnalysis: {
@@ -5551,22 +5765,29 @@ async function startServer() {
     return false;
   }
 
+  function isPublicCharacterVoiceRecord(
+    rec: ServerSavedVoiceRecord | SavedVoiceProfile
+  ): boolean {
+    const vis = resolveVoiceVisibility(rec);
+    return vis === 'PUBLIC_CHARACTER_VOICE' && isProtectedAdminVoiceRecord(rec);
+  }
+
   function resolveEffectiveDefaultCharacterVoiceId(): string {
     const configuredId = String(serverGovernancePolicy.defaultCharacterVoiceId || '').trim();
     if (configuredId && SAFE_IDENTIFIER_REGEX.test(configuredId)) {
       const configuredRec = savedVoicesRegistry.get(configuredId);
       if (
         configuredRec &&
-        isProtectedAdminVoiceRecord(configuredRec) &&
+        isPublicCharacterVoiceRecord(configuredRec) &&
         hasVaultConditioningAudio(configuredRec)
       ) {
         return configuredRec.voiceId;
       }
     }
 
-    // Fallback: pick FOYSAL BANGLA (vp_bn_1794905577684_a81f8b) or the most recently used Admin cloned voice that has verified conditioning audio on disk
+    // Fallback: pick FOYSAL BANGLA (vp_bn_1794905577684_a81f8b) or the most recently used published Admin character voice that has verified conditioning audio on disk
     const adminVoicesWithAudio = Array.from(savedVoicesRegistry.values())
-      .filter((rec) => isProtectedAdminVoiceRecord(rec) && hasVaultConditioningAudio(rec))
+      .filter((rec) => isPublicCharacterVoiceRecord(rec) && hasVaultConditioningAudio(rec))
       .sort((a, b) => {
         const aIsFoysal = a.voiceId === 'vp_bn_1794905577684_a81f8b' || a.name === 'FOYSAL BANGLA';
         const bIsFoysal = b.voiceId === 'vp_bn_1794905577684_a81f8b' || b.name === 'FOYSAL BANGLA';
@@ -5588,21 +5809,30 @@ async function startServer() {
   function serializeTtsCharacterVoice(
     rec: ServerSavedVoiceRecord,
     defaultVoiceId: string,
-    callerUid: string | null
+    callerUid: string | null,
+    callerIsAdmin = false
   ): TtsCharacterVoice {
+    const visibility = resolveVoiceVisibility(rec);
+    const isCallerOwned = Boolean(callerUid && rec.ownerUid === callerUid);
+    const canPreviewReferenceAudio = Boolean(isCallerOwned || callerIsAdmin);
     return {
       voiceId: rec.voiceId,
+      resource_id: rec.voiceId,
+      owner_user_id: rec.ownerUid,
       name: rec.name,
       language: rec.language,
       languageName: rec.languageName,
+      visibility,
+      isPublicCharacter: visibility === 'PUBLIC_CHARACTER_VOICE',
       isDefault: rec.voiceId === defaultVoiceId,
       isProtectedAdminVoice: isProtectedAdminVoiceRecord(rec),
-      isCallerOwned: Boolean(callerUid && rec.ownerUid === callerUid),
+      isCallerOwned,
+      canPreviewReferenceAudio,
       conditioningMethod: rec.conditioningMethod,
       modelCheckpoint: rec.modelCheckpoint,
       speakerConditioningSha256: rec.speakerConditioningSha256,
       promptConditioningSha256: rec.promptConditioningSha256,
-      referenceTranscript: rec.referenceTranscript,
+      referenceTranscript: canPreviewReferenceAudio ? rec.referenceTranscript : '',
       referenceDurationSec: rec.referenceDurationSec,
       promptDurationSec: rec.promptDurationSec,
       fundamentalFreqHz: rec.fundamentalFreqHz,
@@ -5612,10 +5842,13 @@ async function startServer() {
       estimatedSnrDb: rec.estimatedSnrDb,
       qualityGrade: rec.qualityGrade,
       sourceType: rec.sourceType,
-      sourceFileName: rec.sourceFileName,
+      sourceFileName: canPreviewReferenceAudio ? rec.sourceFileName : 'protected_admin_character',
       usageCount: rec.usageCount,
       hasConditioningAudio: true,
-      previewUrl: `/api/tts/character-voices/${encodeURIComponent(rec.voiceId)}/preview`,
+      previewUrl: canPreviewReferenceAudio
+        ? `/api/tts/character-voices/${encodeURIComponent(rec.voiceId)}/preview`
+        : '',
+      created_at: rec.createdAt,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt
     };
@@ -5627,24 +5860,27 @@ async function startServer() {
     loadSavedVoicesFromVaultDisk();
     const defaultVoiceId = resolveEffectiveDefaultCharacterVoiceId();
     const callerUid = fbIdentity?.uid || null;
+    const callerIsAdmin = fbIdentity?.role === 'owner';
 
-    // Strictly filter to voices that are genuinely connected to the speech-generation model (hasVaultConditioningAudio === true)
+    // Strictly filter to:
+    // 1. PUBLIC_CHARACTER_VOICE approved by Admin (visible to all users for TTS synthesis)
+    // 2. PRIVATE_USER_VOICE owned strictly by the currently authenticated user (callerUid === rec.ownerUid)
     const connectedRecords = Array.from(savedVoicesRegistry.values()).filter((rec) => {
       if (!rec.consentConfirmed || !hasVaultConditioningAudio(rec)) {
         return false;
       }
-      const isAdminVoice = isProtectedAdminVoiceRecord(rec);
+      const isPublicChar = isPublicCharacterVoiceRecord(rec);
       const isUserOwnVoice = Boolean(callerUid && rec.ownerUid === callerUid);
-      return isAdminVoice || isUserOwnVoice;
+      return isPublicChar || isUserOwnVoice;
     });
 
     const serialized = connectedRecords
-      .map((rec) => serializeTtsCharacterVoice(rec, defaultVoiceId, callerUid))
+      .map((rec) => serializeTtsCharacterVoice(rec, defaultVoiceId, callerUid, callerIsAdmin))
       .sort((a, b) => {
         if (a.isDefault && !b.isDefault) return -1;
         if (b.isDefault && !a.isDefault) return 1;
-        if (a.isProtectedAdminVoice && !b.isProtectedAdminVoice) return -1;
-        if (b.isProtectedAdminVoice && !a.isProtectedAdminVoice) return 1;
+        if (a.isPublicCharacter && !b.isPublicCharacter) return -1;
+        if (b.isPublicCharacter && !a.isPublicCharacter) return 1;
         if (a.language === 'bn' && b.language !== 'bn') return -1;
         if (b.language === 'bn' && a.language !== 'bn') return 1;
         return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
@@ -5690,14 +5926,22 @@ async function startServer() {
       }
 
       const fbIdentity = await extractVerifiedFirebaseIdentity(req);
-      const isAllowed =
-        isProtectedAdminVoiceRecord(rec) ||
-        Boolean(fbIdentity?.uid && rec.ownerUid === fbIdentity.uid);
+      const isOwnerOfVoice = Boolean(fbIdentity?.uid && rec.ownerUid === fbIdentity.uid);
+      const isAdminOwner = fbIdentity?.role === 'owner';
 
-      if (!isAllowed) {
+      // Raw reference audio (reference.wav) and private speaker-conditioning files (prompt_5s.wav)
+      // are strictly protected: public users can synthesize TTS with PUBLIC_CHARACTER_VOICE,
+      // but CANNOT download or stream the original reference audio or speaker-conditioning files!
+      if (!isOwnerOfVoice && !isAdminOwner) {
+        recordServerSecurityEvent(
+          'BLOCKED_PUBLIC_CHARACTER_RAW_AUDIO_DOWNLOAD',
+          fbIdentity?.email || 'public-user',
+          `Blocked direct reference/conditioning audio access on voiceId=${voiceId}`
+        );
         res.status(403).type('application/json').json({
-          error: 'Access denied: You do not have permission to preview this voice profile.',
-          code: 'VOICE_FORBIDDEN'
+          error:
+            'Access denied: Original reference audio and speaker-conditioning files for Public Character Voices are protected and cannot be downloaded or accessed by non-owner users.',
+          code: 'RAW_REFERENCE_PROTECTED'
         });
         return;
       }
@@ -5722,6 +5966,149 @@ async function startServer() {
         return;
       }
       fs.createReadStream(targetPath).pipe(res);
+    }
+  );
+
+  // Admin-only endpoints to publish, unpublish, or update Public Character Voices
+  app.post(
+    '/api/admin/voices/:voiceId/publish',
+    requireAuthenticatedSession,
+    requirePrimaryOwner,
+    async (req, res) => {
+      const owner = (req as any).firebaseAdmin as VerifiedFirebaseIdentity;
+      const voiceId = String(req.params.voiceId || '').trim();
+      if (!voiceId || !SAFE_IDENTIFIER_REGEX.test(voiceId)) {
+        res.status(400).type('application/json').json({ error: 'Invalid voiceId.' });
+        return;
+      }
+      loadSavedVoicesFromVaultDisk();
+      const rec = savedVoicesRegistry.get(voiceId);
+      if (!rec) {
+        res.status(404).type('application/json').json({ error: 'Voice profile not found.' });
+        return;
+      }
+      if (!isProtectedAdminVoiceRecord(rec)) {
+        res.status(403).type('application/json').json({
+          error: 'Only Admin-owned voice profiles can be published as Public Character Voices.',
+          code: 'ADMIN_VOICE_REQUIRED'
+        });
+        return;
+      }
+      rec.visibility = 'PUBLIC_CHARACTER_VOICE';
+      rec.isPublicCharacter = true;
+      rec.updatedAt = new Date().toISOString();
+      await persistSavedVoiceProfileRecord(rec);
+      recordServerAuditLog(
+        owner.uid,
+        owner.email,
+        'PUBLISH_CHARACTER_VOICE',
+        rec.voiceId,
+        `Published "${rec.name}" as PUBLIC_CHARACTER_VOICE`
+      );
+      const { characterVoices, defaultCharacterVoiceId } =
+        getAvailableCharacterVoicesForCaller(owner);
+      res.status(200).type('application/json').json({
+        ok: true,
+        voice: serializeSavedVoiceProfile(rec),
+        characterVoices,
+        defaultCharacterVoiceId
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/voices/:voiceId/unpublish',
+    requireAuthenticatedSession,
+    requirePrimaryOwner,
+    async (req, res) => {
+      const owner = (req as any).firebaseAdmin as VerifiedFirebaseIdentity;
+      const voiceId = String(req.params.voiceId || '').trim();
+      if (!voiceId || !SAFE_IDENTIFIER_REGEX.test(voiceId)) {
+        res.status(400).type('application/json').json({ error: 'Invalid voiceId.' });
+        return;
+      }
+      loadSavedVoicesFromVaultDisk();
+      const rec = savedVoicesRegistry.get(voiceId);
+      if (!rec) {
+        res.status(404).type('application/json').json({ error: 'Voice profile not found.' });
+        return;
+      }
+      rec.visibility = 'PRIVATE_USER_VOICE';
+      rec.isPublicCharacter = false;
+      rec.updatedAt = new Date().toISOString();
+      await persistSavedVoiceProfileRecord(rec);
+      recordServerAuditLog(
+        owner.uid,
+        owner.email,
+        'UNPUBLISH_CHARACTER_VOICE',
+        rec.voiceId,
+        `Unpublished "${rec.name}" to PRIVATE_USER_VOICE`
+      );
+      const { characterVoices, defaultCharacterVoiceId } =
+        getAvailableCharacterVoicesForCaller(owner);
+      res.status(200).type('application/json').json({
+        ok: true,
+        voice: serializeSavedVoiceProfile(rec),
+        characterVoices,
+        defaultCharacterVoiceId
+      });
+    }
+  );
+
+  app.patch(
+    '/api/admin/voices/:voiceId',
+    requireAuthenticatedSession,
+    requirePrimaryOwner,
+    async (req, res) => {
+      const owner = (req as any).firebaseAdmin as VerifiedFirebaseIdentity;
+      const voiceId = String(req.params.voiceId || '').trim();
+      if (!voiceId || !SAFE_IDENTIFIER_REGEX.test(voiceId)) {
+        res.status(400).type('application/json').json({ error: 'Invalid voiceId.' });
+        return;
+      }
+      loadSavedVoicesFromVaultDisk();
+      const rec = savedVoicesRegistry.get(voiceId);
+      if (!rec) {
+        res.status(404).type('application/json').json({ error: 'Voice profile not found.' });
+        return;
+      }
+      if (!isProtectedAdminVoiceRecord(rec)) {
+        res.status(403).type('application/json').json({
+          error: 'Only Admin-owned voice profiles can be modified via Admin Character Management.',
+          code: 'ADMIN_VOICE_REQUIRED'
+        });
+        return;
+      }
+      if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+        rec.name = req.body.name.trim().slice(0, 80);
+      }
+      if (typeof req.body?.referenceTranscript === 'string') {
+        rec.referenceTranscript = req.body.referenceTranscript.trim().slice(0, 1000);
+      }
+      if (
+        req.body?.visibility === 'PUBLIC_CHARACTER_VOICE' ||
+        req.body?.visibility === 'PRIVATE_USER_VOICE'
+      ) {
+        rec.visibility = req.body.visibility;
+        rec.isPublicCharacter = req.body.visibility === 'PUBLIC_CHARACTER_VOICE';
+      }
+      rec.updatedAt = new Date().toISOString();
+      await persistSavedVoiceProfileRecord(rec);
+      recordServerAuditLog(
+        owner.uid,
+        owner.email,
+        'UPDATE_CHARACTER_VOICE_METADATA',
+        rec.voiceId,
+        `Updated metadata for "${rec.name}" (visibility=${rec.visibility})`
+      );
+      const { characterVoices, defaultCharacterVoiceId } =
+        getAvailableCharacterVoicesForCaller(owner);
+      res.status(200).type('application/json').json({
+        ok: true,
+        voice: serializeSavedVoiceProfile(rec),
+        characterVoices,
+        defaultCharacterVoiceId
+      });
     }
   );
 
@@ -5763,6 +6150,10 @@ async function startServer() {
         });
         return;
       }
+
+      rec.visibility = 'PUBLIC_CHARACTER_VOICE';
+      rec.isPublicCharacter = true;
+      await persistSavedVoiceProfileRecord(rec);
 
       serverGovernancePolicy.defaultCharacterVoiceId = rec.voiceId;
       await persistGovernanceState();
@@ -5819,6 +6210,7 @@ async function startServer() {
           language: rawLanguage,
           text,
           audioQuality = 'studio',
+          speakingSpeed = 1.0,
           preservePitchContour = true,
           preserveSpectralTimbre = true,
           reuseCompletedChunks = true,
@@ -5830,6 +6222,7 @@ async function startServer() {
 
         const validatedAudioQuality: VoiceAudioQualityMode =
           audioQuality === 'standard' || audioQuality === 'studio_plus' ? audioQuality : 'studio';
+        const validatedSpeakingSpeed = normalizeSpeakingSpeed(speakingSpeed);
 
         loadSavedVoicesFromVaultDisk();
         const defaultVoiceId = resolveEffectiveDefaultCharacterVoiceId();
@@ -5856,7 +6249,7 @@ async function startServer() {
         }
 
         const isAllowedVoice =
-          isProtectedAdminVoiceRecord(voiceRec) ||
+          isPublicCharacterVoiceRecord(voiceRec) ||
           Boolean(fbIdentity?.uid && voiceRec.ownerUid === fbIdentity.uid);
 
         if (!isAllowedVoice) {
@@ -5867,7 +6260,7 @@ async function startServer() {
           );
           res.status(403).type('application/json').json({
             error:
-              'Access denied: You can only use the configured Admin Character Voices or your own saved voices.',
+              'Access denied: You can only use published Public Character Voices or your own private voices.',
             code: 'VOICE_FORBIDDEN'
           });
           return;
@@ -6010,6 +6403,7 @@ async function startServer() {
             text: rawScript,
             referenceTranscript: voiceRec.referenceTranscript || undefined,
             audioQuality: validatedAudioQuality,
+            speakingSpeed: validatedSpeakingSpeed,
             preservePitchContour: Boolean(preservePitchContour),
             preserveSpectralTimbre: Boolean(preserveSpectralTimbre),
             localEndpointUrl: typeof localEndpointUrl === 'string' ? localEndpointUrl : undefined,
@@ -6043,7 +6437,8 @@ async function startServer() {
             characterVoiceUsed: serializeTtsCharacterVoice(
               voiceRec,
               defaultVoiceId,
-              fbIdentity?.uid || null
+              fbIdentity?.uid || null,
+              isOwnerActor
             )
           });
 
@@ -6072,6 +6467,7 @@ async function startServer() {
           text: rawScript,
           referenceTranscript: voiceRec.referenceTranscript || undefined,
           audioQuality: validatedAudioQuality,
+          speakingSpeed: validatedSpeakingSpeed,
           preservePitchContour: Boolean(preservePitchContour),
           preserveSpectralTimbre: Boolean(preserveSpectralTimbre),
           reuseCompletedChunks: Boolean(reuseCompletedChunks),
@@ -6128,7 +6524,8 @@ async function startServer() {
             characterVoiceUsed: serializeTtsCharacterVoice(
               voiceRec,
               defaultVoiceId,
-              fbIdentity?.uid || null
+              fbIdentity?.uid || null,
+              isOwnerActor
             )
           });
         }
@@ -6218,10 +6615,332 @@ async function startServer() {
       persistSessionBoundIdentities();
     }
     (req as any)._verifiedFirebaseIdentity = null;
+
+    // Issue a brand-new cryptographic session ID so zero session-scoped state carries over after logout
+    const newSessionId = `sess_${crypto.randomBytes(12).toString('hex')}`;
+    const issuedAtMs = Date.now();
+    const signedToken = signSessionToken(newSessionId, issuedAtMs);
+    const isHttps = isHttpsPublicRequest(req);
+    (req as any).voicelabSession = {
+      valid: true,
+      expired: false,
+      explicitlyInvalid: false,
+      sessionId: newSessionId,
+      issuedAtMs,
+      signedToken
+    };
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(signedToken, isHttps));
+    res.setHeader('X-VoiceLab-Session-Token', signedToken);
+
     res.status(200).type('application/json').json({
       ok: true,
-      authenticated: false
+      authenticated: false,
+      sessionId: newSessionId,
+      sessionToken: signedToken
     });
+  });
+
+  // 10a. Private User Saved Projects Endpoints (Strictly Owner-Isolated by Verified UID)
+  const userProjectsRegistry = new Map<string, SavedUserProject>();
+
+  function loadUserProjectsFromDisk(): void {
+    try {
+      const files = fs.readdirSync(USER_PROJECTS_DIR);
+      for (const f of files) {
+        if (!f.endsWith('.json') || f.endsWith('.tmp')) continue;
+        const fullPath = resolveSafeChildPath(USER_PROJECTS_DIR, f);
+        if (!fullPath) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as SavedUserProject;
+          if (parsed?.projectId && parsed?.ownerUid) {
+            userProjectsRegistry.set(parsed.projectId, {
+              ...parsed,
+              resource_id: parsed.projectId,
+              owner_user_id: parsed.ownerUid,
+              visibility: 'PRIVATE',
+              created_at: parsed.created_at || parsed.createdAt || new Date().toISOString()
+            });
+          }
+        } catch {
+          // Ignore corrupt project file
+        }
+      }
+    } catch {
+      // Ignore if empty
+    }
+  }
+  loadUserProjectsFromDisk();
+
+  async function persistUserProjectToDisk(project: SavedUserProject): Promise<void> {
+    if (!SAFE_IDENTIFIER_REGEX.test(project.projectId)) return;
+    const targetPath = resolveSafeChildPath(USER_PROJECTS_DIR, `${project.projectId}.json`);
+    if (!targetPath) return;
+    const tmpPath = `${targetPath}.tmp`;
+    await fs.promises.writeFile(tmpPath, JSON.stringify(project, null, 2), 'utf8');
+    await fs.promises.rename(tmpPath, targetPath);
+    userProjectsRegistry.set(project.projectId, project);
+  }
+
+  app.get('/api/projects', requireAuthenticatedSession, requireVerifiedUser, async (req, res) => {
+    const identity = (req as any).firebaseIdentity as VerifiedFirebaseIdentity;
+    loadUserProjectsFromDisk();
+    const myProjects = Array.from(userProjectsRegistry.values())
+      .filter((p) => p.ownerUid === identity.uid && p.owner_user_id === identity.uid)
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    res.status(200).type('application/json').json({ projects: myProjects });
+  });
+
+  app.post('/api/projects', requireAuthenticatedSession, requireVerifiedUser, async (req, res) => {
+    const identity = (req as any).firebaseIdentity as VerifiedFirebaseIdentity;
+    const {
+      title,
+      type = 'tts',
+      language = 'bn',
+      scriptText = '',
+      srtContent = '',
+      voiceId = '',
+      generatedAudioUrl = ''
+    } = req.body || {};
+
+    const cleanTitle = String(title || '').trim().slice(0, 120);
+    if (!cleanTitle) {
+      res.status(400).type('application/json').json({ error: 'Project title is required.' });
+      return;
+    }
+    const validType =
+      type === 'voice_clone' || type === 'srt_subtitle' || type === 'tts' ? type : 'tts';
+    const validLang: CloningLanguageCode = ['bn', 'hi', 'en'].includes(language) ? language : 'bn';
+    const nowIso = new Date().toISOString();
+    const projectId = `proj_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    const project: SavedUserProject = {
+      projectId,
+      resource_id: projectId,
+      ownerUid: identity.uid,
+      owner_user_id: identity.uid,
+      ownerEmail: identity.email,
+      title: cleanTitle,
+      type: validType,
+      language: validLang,
+      scriptText: String(scriptText || '').slice(0, 20000),
+      srtContent: String(srtContent || '').slice(0, 50000),
+      voiceId: typeof voiceId === 'string' && SAFE_IDENTIFIER_REGEX.test(voiceId.trim()) ? voiceId.trim() : undefined,
+      generatedAudioUrl: typeof generatedAudioUrl === 'string' ? generatedAudioUrl.slice(0, 300) : undefined,
+      visibility: 'PRIVATE',
+      created_at: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+
+    await persistUserProjectToDisk(project);
+    res.status(201).type('application/json').json({ project });
+  });
+
+  app.get('/api/projects/:projectId', requireAuthenticatedSession, requireVerifiedUser, async (req, res) => {
+    const identity = (req as any).firebaseIdentity as VerifiedFirebaseIdentity;
+    const projectId = String(req.params.projectId || '').trim();
+    if (!SAFE_IDENTIFIER_REGEX.test(projectId)) {
+      res.status(400).type('application/json').json({ error: 'Invalid project identifier.' });
+      return;
+    }
+    loadUserProjectsFromDisk();
+    const project = userProjectsRegistry.get(projectId);
+    if (!project) {
+      res.status(404).type('application/json').json({ error: 'Project not found.' });
+      return;
+    }
+    if (project.ownerUid !== identity.uid) {
+      recordServerSecurityEvent(
+        'UNAUTHORIZED_PROJECT_READ',
+        identity.email,
+        `Blocked access to projectId=${projectId} owned by another user`
+      );
+      res.status(403).type('application/json').json({
+        error: 'Access denied: This project belongs to another user\'s private workspace.',
+        code: 'PROJECT_FORBIDDEN'
+      });
+      return;
+    }
+    res.status(200).type('application/json').json({ project });
+  });
+
+  app.patch('/api/projects/:projectId', requireAuthenticatedSession, requireVerifiedUser, async (req, res) => {
+    const identity = (req as any).firebaseIdentity as VerifiedFirebaseIdentity;
+    const projectId = String(req.params.projectId || '').trim();
+    if (!SAFE_IDENTIFIER_REGEX.test(projectId)) {
+      res.status(400).type('application/json').json({ error: 'Invalid project identifier.' });
+      return;
+    }
+    loadUserProjectsFromDisk();
+    const project = userProjectsRegistry.get(projectId);
+    if (!project) {
+      res.status(404).type('application/json').json({ error: 'Project not found.' });
+      return;
+    }
+    if (project.ownerUid !== identity.uid) {
+      recordServerSecurityEvent(
+        'UNAUTHORIZED_PROJECT_UPDATE',
+        identity.email,
+        `Blocked update on projectId=${projectId} owned by another user`
+      );
+      res.status(403).type('application/json').json({
+        error: 'Access denied: You cannot modify another user\'s private project.',
+        code: 'PROJECT_FORBIDDEN'
+      });
+      return;
+    }
+    if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+      project.title = req.body.title.trim().slice(0, 120);
+    }
+    if (typeof req.body?.scriptText === 'string') {
+      project.scriptText = req.body.scriptText.slice(0, 20000);
+    }
+    if (typeof req.body?.srtContent === 'string') {
+      project.srtContent = req.body.srtContent.slice(0, 50000);
+    }
+    project.updatedAt = new Date().toISOString();
+    await persistUserProjectToDisk(project);
+    res.status(200).type('application/json').json({ project });
+  });
+
+  app.delete('/api/projects/:projectId', requireAuthenticatedSession, requireVerifiedUser, async (req, res) => {
+    const identity = (req as any).firebaseIdentity as VerifiedFirebaseIdentity;
+    const projectId = String(req.params.projectId || '').trim();
+    if (!SAFE_IDENTIFIER_REGEX.test(projectId)) {
+      res.status(400).type('application/json').json({ error: 'Invalid project identifier.' });
+      return;
+    }
+    loadUserProjectsFromDisk();
+    const project = userProjectsRegistry.get(projectId);
+    if (!project) {
+      res.status(404).type('application/json').json({ error: 'Project not found.' });
+      return;
+    }
+    if (project.ownerUid !== identity.uid) {
+      recordServerSecurityEvent(
+        'UNAUTHORIZED_PROJECT_DELETE',
+        identity.email,
+        `Blocked deletion of projectId=${projectId} owned by another user`
+      );
+      res.status(403).type('application/json').json({
+        error: 'Access denied: You cannot delete another user\'s private project.',
+        code: 'PROJECT_FORBIDDEN'
+      });
+      return;
+    }
+    userProjectsRegistry.delete(projectId);
+    const targetPath = resolveSafeChildPath(USER_PROJECTS_DIR, `${projectId}.json`);
+    if (targetPath && fs.existsSync(targetPath)) {
+      await fs.promises.unlink(targetPath).catch(() => {});
+    }
+    res.status(200).type('application/json').json({ ok: true, deletedProjectId: projectId });
+  });
+
+  // 10b. Private User Settings Endpoints (Strictly Owner-Isolated by Verified UID)
+  async function loadUserSettingsForUid(uid: string): Promise<UserPrivateSettings> {
+    const safeFile = resolveSafeChildPath(USER_SETTINGS_DIR, `${uid}.json`);
+    const nowIso = new Date().toISOString();
+    if (safeFile && fs.existsSync(safeFile)) {
+      try {
+        const parsed = JSON.parse(await fs.promises.readFile(safeFile, 'utf8'));
+        return {
+          owner_user_id: uid,
+          resource_id: `settings_${uid}`,
+          visibility: 'PRIVATE',
+          preferredLanguage: ['bn', 'hi', 'en'].includes(parsed?.preferredLanguage)
+            ? parsed.preferredLanguage
+            : 'bn',
+          preferredAudioQuality: ['standard', 'studio', 'studio_plus'].includes(
+            parsed?.preferredAudioQuality
+          )
+            ? parsed.preferredAudioQuality
+            : 'studio',
+          defaultVoiceId:
+            typeof parsed?.defaultVoiceId === 'string' ? parsed.defaultVoiceId : undefined,
+          preservePitchContour:
+            typeof parsed?.preservePitchContour === 'boolean' ? parsed.preservePitchContour : true,
+          preserveSpectralTimbre:
+            typeof parsed?.preserveSpectralTimbre === 'boolean'
+              ? parsed.preserveSpectralTimbre
+              : true,
+          created_at: parsed?.created_at || nowIso,
+          updatedAt: parsed?.updatedAt || nowIso
+        };
+      } catch {
+        // Return default below
+      }
+    }
+    return {
+      owner_user_id: uid,
+      resource_id: `settings_${uid}`,
+      visibility: 'PRIVATE',
+      preferredLanguage: 'bn',
+      preferredAudioQuality: 'studio',
+      preservePitchContour: true,
+      preserveSpectralTimbre: true,
+      created_at: nowIso,
+      updatedAt: nowIso
+    };
+  }
+
+  app.get('/api/settings', requireAuthenticatedSession, requireVerifiedUser, async (req, res) => {
+    const identity = (req as any).firebaseIdentity as VerifiedFirebaseIdentity;
+    if (typeof req.query.userId === 'string' && req.query.userId.trim() !== identity.uid) {
+      res.status(403).type('application/json').json({
+        error: 'Access denied: You cannot read another user\'s private settings.',
+        code: 'SETTINGS_FORBIDDEN'
+      });
+      return;
+    }
+    const settings = await loadUserSettingsForUid(identity.uid);
+    res.status(200).type('application/json').json({ settings });
+  });
+
+  app.put('/api/settings', requireAuthenticatedSession, requireVerifiedUser, async (req, res) => {
+    const identity = (req as any).firebaseIdentity as VerifiedFirebaseIdentity;
+    if (
+      (typeof req.body?.owner_user_id === 'string' && req.body.owner_user_id !== identity.uid) ||
+      (typeof req.body?.userId === 'string' && req.body.userId !== identity.uid)
+    ) {
+      res.status(403).type('application/json').json({
+        error: 'Access denied: Cannot overwrite settings for another user account.',
+        code: 'SETTINGS_FORBIDDEN'
+      });
+      return;
+    }
+    const existing = await loadUserSettingsForUid(identity.uid);
+    const updated: UserPrivateSettings = {
+      ...existing,
+      owner_user_id: identity.uid,
+      resource_id: `settings_${identity.uid}`,
+      visibility: 'PRIVATE',
+      preferredLanguage: ['bn', 'hi', 'en'].includes(req.body?.preferredLanguage)
+        ? req.body.preferredLanguage
+        : existing.preferredLanguage,
+      preferredAudioQuality: ['standard', 'studio', 'studio_plus'].includes(
+        req.body?.preferredAudioQuality
+      )
+        ? req.body.preferredAudioQuality
+        : existing.preferredAudioQuality,
+      defaultVoiceId:
+        typeof req.body?.defaultVoiceId === 'string'
+          ? req.body.defaultVoiceId.slice(0, 128)
+          : existing.defaultVoiceId,
+      preservePitchContour:
+        typeof req.body?.preservePitchContour === 'boolean'
+          ? req.body.preservePitchContour
+          : existing.preservePitchContour,
+      preserveSpectralTimbre:
+        typeof req.body?.preserveSpectralTimbre === 'boolean'
+          ? req.body.preserveSpectralTimbre
+          : existing.preserveSpectralTimbre,
+      updatedAt: new Date().toISOString()
+    };
+    const safeFile = resolveSafeChildPath(USER_SETTINGS_DIR, `${identity.uid}.json`);
+    if (safeFile) {
+      await fs.promises.writeFile(safeFile, JSON.stringify(updated, null, 2), 'utf8');
+    }
+    res.status(200).type('application/json').json({ settings: updated });
   });
 
   app.get('/api/governance/public', (_req, res) => {
