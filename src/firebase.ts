@@ -28,19 +28,52 @@ const configModules = import.meta.glob('../firebase-applet-config.json', {
   import: 'default'
 }) as Record<string, FirebaseAppletConfigShape>;
 
-const loadedConfig = Object.values(configModules)[0] || null;
+const fileConfig = Object.values(configModules)[0] || null;
+const envMeta = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
+
+const loadedConfig: FirebaseAppletConfigShape = {
+  projectId: (fileConfig?.projectId || envMeta.VITE_FIREBASE_PROJECT_ID || '').trim(),
+  appId: (fileConfig?.appId || envMeta.VITE_FIREBASE_APP_ID || '').trim(),
+  apiKey: (fileConfig?.apiKey || envMeta.VITE_FIREBASE_API_KEY || '').trim(),
+  authDomain:
+    (fileConfig?.authDomain || envMeta.VITE_FIREBASE_AUTH_DOMAIN || '').trim() ||
+    ((fileConfig?.projectId || envMeta.VITE_FIREBASE_PROJECT_ID || '').trim()
+      ? `${(fileConfig?.projectId || envMeta.VITE_FIREBASE_PROJECT_ID || '').trim()}.firebaseapp.com`
+      : ''),
+  firestoreDatabaseId: (
+    fileConfig?.firestoreDatabaseId ||
+    envMeta.VITE_FIREBASE_DATABASE_ID ||
+    envMeta.VITE_FIRESTORE_DATABASE_ID ||
+    ''
+  ).trim(),
+  storageBucket:
+    (fileConfig?.storageBucket || envMeta.VITE_FIREBASE_STORAGE_BUCKET || '').trim() ||
+    ((fileConfig?.projectId || envMeta.VITE_FIREBASE_PROJECT_ID || '').trim()
+      ? `${(fileConfig?.projectId || envMeta.VITE_FIREBASE_PROJECT_ID || '').trim()}.firebasestorage.app`
+      : ''),
+  messagingSenderId: (
+    fileConfig?.messagingSenderId ||
+    envMeta.VITE_FIREBASE_MESSAGING_SENDER_ID ||
+    ''
+  ).trim(),
+  oAuthClientId: (
+    fileConfig?.oAuthClientId ||
+    envMeta.VITE_FIREBASE_OAUTH_CLIENT_ID ||
+    envMeta.VITE_GOOGLE_OAUTH_CLIENT_ID ||
+    ''
+  ).trim()
+};
 
 export const IS_FIREBASE_CONFIGURED = Boolean(
-  loadedConfig &&
-    typeof loadedConfig.apiKey === 'string' &&
-    loadedConfig.apiKey.trim().length > 0 &&
-    typeof loadedConfig.projectId === 'string' &&
-    loadedConfig.projectId.trim().length > 0
+  loadedConfig.apiKey &&
+    loadedConfig.apiKey.length > 0 &&
+    loadedConfig.projectId &&
+    loadedConfig.projectId.length > 0
 );
 
-export const FIREBASE_PROJECT_ID = loadedConfig?.projectId || '';
-export const FIREBASE_AUTH_DOMAIN = loadedConfig?.authDomain || '';
-export const FIREBASE_OAUTH_CLIENT_ID = loadedConfig?.oAuthClientId || '';
+export const FIREBASE_PROJECT_ID = loadedConfig.projectId || '';
+export const FIREBASE_AUTH_DOMAIN = loadedConfig.authDomain || '';
+export const FIREBASE_OAUTH_CLIENT_ID = loadedConfig.oAuthClientId || '';
 
 let app: FirebaseApp | null = null;
 let firestoreInstance: Firestore | null = null;

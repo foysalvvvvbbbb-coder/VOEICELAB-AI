@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
@@ -91,7 +92,9 @@ function resolveFirebaseProjectId(): string {
   } catch {
     // Fallback cleanly
   }
-  return '';
+  return String(
+    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
+  ).trim();
 }
 
 function resolveFirebaseOAuthClientId(): string {
@@ -106,7 +109,12 @@ function resolveFirebaseOAuthClientId(): string {
   } catch {
     // Fallback cleanly
   }
-  return '';
+  return String(
+    process.env.FIREBASE_OAUTH_CLIENT_ID ||
+      process.env.VITE_FIREBASE_OAUTH_CLIENT_ID ||
+      process.env.VITE_GOOGLE_OAUTH_CLIENT_ID ||
+      ''
+  ).trim();
 }
 
 let cachedFirebaseProjectId = resolveFirebaseProjectId();
@@ -1802,9 +1810,85 @@ async function startServer() {
     };
   }
 
+  function ensureSeedAdminVoiceVaultPresent(): void {
+    try {
+      const seedPath = path.resolve(
+        process.cwd(),
+        'src/server/seed/foysalBanglaVoiceSeed.json'
+      );
+      if (!fs.existsSync(seedPath)) return;
+      const seed = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as {
+        voiceId?: string;
+        ownerUid?: string;
+        profile?: ServerSavedVoiceRecord;
+        promptWavGzipBase64?: string;
+        referenceWavGzipBase64?: string;
+      };
+      if (
+        !seed?.voiceId ||
+        !seed?.ownerUid ||
+        !seed?.profile ||
+        !seed.promptWavGzipBase64 ||
+        !seed.referenceWavGzipBase64
+      ) {
+        return;
+      }
+
+      const paths = resolveVaultVoicePaths(seed.ownerUid, seed.voiceId);
+      if (!paths) return;
+
+      const hasRef = fs.existsSync(paths.refWavPath);
+      const hasPrompt = fs.existsSync(paths.promptWavPath);
+      const hasProfile = fs.existsSync(paths.profileJsonPath);
+
+      if (hasRef && hasPrompt && hasProfile) {
+        return;
+      }
+
+      fs.mkdirSync(paths.dir, { recursive: true });
+
+      if (!hasPrompt) {
+        const promptBytes = zlib.gunzipSync(Buffer.from(seed.promptWavGzipBase64, 'base64'));
+        const promptSha = crypto.createHash('sha256').update(promptBytes).digest('hex');
+        if (
+          seed.profile.promptConditioningSha256 &&
+          promptSha !== seed.profile.promptConditioningSha256
+        ) {
+          console.warn('[VoiceLab VaultSeed] prompt_5s.wav SHA-256 mismatch; skipping seed write.');
+          return;
+        }
+        fs.writeFileSync(paths.promptWavPath, promptBytes);
+      }
+
+      if (!hasRef) {
+        const refBytes = zlib.gunzipSync(Buffer.from(seed.referenceWavGzipBase64, 'base64'));
+        const refSha = crypto.createHash('sha256').update(refBytes).digest('hex');
+        if (
+          seed.profile.speakerConditioningSha256 &&
+          refSha !== seed.profile.speakerConditioningSha256
+        ) {
+          console.warn('[VoiceLab VaultSeed] reference.wav SHA-256 mismatch; skipping seed write.');
+          return;
+        }
+        fs.writeFileSync(paths.refWavPath, refBytes);
+      }
+
+      if (!hasProfile) {
+        fs.writeFileSync(paths.profileJsonPath, JSON.stringify(seed.profile, null, 2), 'utf8');
+      }
+
+      console.log(
+        `[VoiceLab VaultSeed] Hydrated verified Admin Character Voice "${seed.profile.name}" (${seed.voiceId}) into voice vault.`
+      );
+    } catch (err) {
+      console.warn('[VoiceLab VaultSeed] Failed hydrating Admin voice seed:', err);
+    }
+  }
+
   let savedVoicesVaultLoadedOnce = false;
 
   function loadSavedVoicesFromVaultDisk(forceReload = false): void {
+    ensureSeedAdminVoiceVaultPresent();
     if (savedVoicesVaultLoadedOnce && !forceReload && savedVoicesRegistry.size > 0) {
       return;
     }
@@ -5480,10 +5564,14 @@ async function startServer() {
       }
     }
 
-    // Fallback: pick the most recently used or created Admin cloned voice that has verified conditioning audio on disk
+    // Fallback: pick FOYSAL BANGLA (vp_bn_1794905577684_a81f8b) or the most recently used Admin cloned voice that has verified conditioning audio on disk
     const adminVoicesWithAudio = Array.from(savedVoicesRegistry.values())
       .filter((rec) => isProtectedAdminVoiceRecord(rec) && hasVaultConditioningAudio(rec))
       .sort((a, b) => {
+        const aIsFoysal = a.voiceId === 'vp_bn_1794905577684_a81f8b' || a.name === 'FOYSAL BANGLA';
+        const bIsFoysal = b.voiceId === 'vp_bn_1794905577684_a81f8b' || b.name === 'FOYSAL BANGLA';
+        if (aIsFoysal && !bIsFoysal) return -1;
+        if (bIsFoysal && !aIsFoysal) return 1;
         if (a.language === 'bn' && b.language !== 'bn') return -1;
         if (b.language === 'bn' && a.language !== 'bn') return 1;
         const usageDiff = (b.usageCount || 0) - (a.usageCount || 0);
@@ -5785,7 +5873,18 @@ async function startServer() {
           return;
         }
 
-        const vaultPaths = resolveVaultVoicePaths(voiceRec.ownerUid, voiceRec.voiceId);
+        let vaultPaths = resolveVaultVoicePaths(voiceRec.ownerUid, voiceRec.voiceId);
+        if (
+          (!vaultPaths ||
+            !fs.existsSync(vaultPaths.refWavPath) ||
+            !fs.existsSync(vaultPaths.promptWavPath)) &&
+          fbIdentity
+        ) {
+          const bearerForHydrate = extractBearerTokenFromAuthHeader(req.headers.authorization);
+          await ensureSavedVoiceHydratedOnServer(voiceRec.voiceId, fbIdentity, bearerForHydrate);
+          vaultPaths = resolveVaultVoicePaths(voiceRec.ownerUid, voiceRec.voiceId);
+        }
+
         if (
           !vaultPaths ||
           !fs.existsSync(vaultPaths.refWavPath) ||

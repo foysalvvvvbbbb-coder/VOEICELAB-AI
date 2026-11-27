@@ -23,7 +23,7 @@ server.js
 *.p12
 *.pfx
 *credentials*.json
-firebase-applet-config.json
+# Note: firebase-applet-config.json contains public Firebase Web SDK config (required for Render production builds)
 service-account*.json
 
 # Ephemeral Audio Uploads, Samples & Persistent Voice Vault

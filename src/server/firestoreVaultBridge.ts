@@ -18,11 +18,25 @@ interface FirebaseAppletConfig {
 function loadFirebaseTarget(): { projectId: string; databaseId: string; docsBaseUrl: string } | null {
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (!fs.existsSync(cfgPath)) return null;
-    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
-    const projectId = String(parsed?.projectId || '').trim();
+    let parsed: FirebaseAppletConfig | null = null;
+    if (fs.existsSync(cfgPath)) {
+      parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
+    }
+    const projectId = String(
+      parsed?.projectId ||
+        process.env.FIREBASE_PROJECT_ID ||
+        process.env.VITE_FIREBASE_PROJECT_ID ||
+        ''
+    ).trim();
     if (!projectId) return null;
-    const databaseId = String(parsed?.firestoreDatabaseId || '(default)').trim() || '(default)';
+    const databaseId =
+      String(
+        parsed?.firestoreDatabaseId ||
+          process.env.FIREBASE_DATABASE_ID ||
+          process.env.VITE_FIREBASE_DATABASE_ID ||
+          process.env.VITE_FIRESTORE_DATABASE_ID ||
+          '(default)'
+      ).trim() || '(default)';
     const docsBaseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
       projectId
     )}/databases/${encodeURIComponent(databaseId)}/documents`;
