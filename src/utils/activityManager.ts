@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { resolveApiUrl } from './apiClient';
+import { getCachedSessionTokenHeader, resolveApiUrl } from './apiClient';
 
 export type ActivityFeatureType =
   | 'voice-loading'
@@ -286,6 +286,10 @@ export function startOperation(options: StartOperationOptions): StartedOperation
   };
 }
 
+export function getOperationAbortSignal(operationId: string): AbortSignal | null {
+  return abortControllersMap.get(operationId)?.signal || null;
+}
+
 function clearOperationResources(operationId: string): void {
   const timer = timeoutTimersMap.get(operationId);
   if (timer !== undefined && typeof window !== 'undefined') {
@@ -403,7 +407,11 @@ export function updateOperationStage(
   if (completedUnits !== undefined && totalUnits !== undefined && totalUnits > 1) {
     op.completedUnits = completedUnits;
     op.totalUnits = totalUnits;
-    op.progressPct = Math.min(100, Math.max(0, Math.round((completedUnits / totalUnits) * 100)));
+    if (typeof progressPct === 'number') {
+      op.progressPct = Math.min(100, Math.max(0, Math.round(progressPct)));
+    } else {
+      op.progressPct = Math.min(100, Math.max(0, Math.round((completedUnits / totalUnits) * 100)));
+    }
     op.progressSource = progressSource || 'backend-chunks';
   } else if (progressPct !== undefined) {
     op.progressPct = progressPct;
@@ -585,10 +593,16 @@ export function connectBackendOperationStream(operationId: string): () => void {
     }
     try {
       const statusUrl = resolveApiUrl(`/api/operations/${encodeURIComponent(operationId)}`);
+      const sessionHeader = getCachedSessionTokenHeader();
+      const headers: Record<string, string> = {};
+      if (sessionHeader) {
+        headers['X-VoiceLab-Session'] = sessionHeader;
+      }
       const res = await fetch(statusUrl, {
         method: 'GET',
         credentials: 'include',
-        cache: 'no-store'
+        cache: 'no-store',
+        headers
       });
       if (res.ok) {
         const data = await res.json();

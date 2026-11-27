@@ -33,7 +33,11 @@ import {
   formatSegmentsToVttString
 } from '../utils/voiceToSrt';
 import { SRT_SUPPORTED_LANGUAGES } from '../data/researchAndConfigs';
-import { fetchApiJson } from '../utils/apiClient';
+import {
+  buildAuthenticatedMediaUrl,
+  fetchApiJson,
+  getCachedSessionTokenHeader
+} from '../utils/apiClient';
 import {
   completeOperation,
   connectBackendOperationStream,
@@ -454,66 +458,177 @@ export const SrtGeneratorWorkspace: React.FC<SrtGeneratorWorkspaceProps> = ({
     });
     const stopStream = connectBackendOperationStream(op.operationId);
 
-    op.signal.addEventListener(
-      'abort',
-      () => {
-        controller.abort();
-      },
-      { once: true }
-    );
+    let activeAsyncJobId: string | null = null;
+    const handleCancelRequested = () => {
+      controller.abort();
+      if (activeAsyncJobId) {
+        const jid = activeAsyncJobId;
+        void fetchApiJson(`/api/srt/jobs/${encodeURIComponent(jid)}/cancel`, {
+          method: 'POST'
+        }).catch(() => {});
+      }
+    };
+
+    op.signal.addEventListener('abort', handleCancelRequested, { once: true });
 
     try {
-      const formData = new FormData();
-      if (selectedAudioFile) {
-        formData.append('audio', selectedAudioFile);
-      } else if (
+      const canReuseUploadedId = Boolean(
         audioAnalysis?.fileId &&
-        !audioAnalysis.fileId.startsWith('voice_clone_')
-      ) {
-        formData.append('fileId', audioAnalysis.fileId);
-      } else if (audioAnalysis?.previewUrl) {
-        const audioRes = await fetch(audioAnalysis.previewUrl, {
-          signal: controller.signal
-        });
-        if (!audioRes.ok) {
-          throw new Error('Could not read audio stream for transcription.');
-        }
-        const audioBlob = await audioRes.blob();
-        const synthesizedFile = new File(
-          [audioBlob],
-          audioAnalysis.fileName || 'cloned_voice.wav',
-          { type: audioBlob.type || 'audio/wav' }
-        );
-        formData.append('audio', synthesizedFile);
-      }
-      formData.append('requestedLanguage', requestedLanguage);
+          !audioAnalysis.fileId.startsWith('voice_clone_') &&
+          !audioAnalysis.fileId.startsWith('sample_ref_')
+      );
 
-      const data = await fetchApiJson<{
+      interface SrtSubmitResponse {
         status: string;
+        jobId?: string;
+        operationId?: string;
         analysis?: AudioSignalAnalysis;
-        result: SrtTranscriptionResult;
-      }>('/api/srt/transcribe', {
-        method: 'POST',
-        body: formData,
-        operationId: op.operationId,
-        signal: controller.signal,
-        onRetry: (_, reason) => recordOperationRetry(op.operationId, reason)
-      });
+        result?: SrtTranscriptionResult;
+      }
+
+      const submitTranscription = async (preferExistingFileId: boolean) => {
+        const formData = new FormData();
+        if (preferExistingFileId && canReuseUploadedId && audioAnalysis?.fileId) {
+          formData.append('fileId', audioAnalysis.fileId);
+        } else if (selectedAudioFile) {
+          formData.append('audio', selectedAudioFile);
+        } else if (canReuseUploadedId && audioAnalysis?.fileId) {
+          formData.append('fileId', audioAnalysis.fileId);
+        } else if (audioAnalysis?.previewUrl) {
+          const authHeaders = new Headers();
+          const sessTok = getCachedSessionTokenHeader();
+          if (sessTok) {
+            authHeaders.set('X-VoiceLab-Session', sessTok);
+          }
+          const audioRes = await fetch(buildAuthenticatedMediaUrl(audioAnalysis.previewUrl), {
+            headers: authHeaders,
+            credentials: 'include',
+            signal: controller.signal
+          });
+          if (!audioRes.ok) {
+            throw new Error('Could not read audio stream for transcription.');
+          }
+          const audioBlob = await audioRes.blob();
+          const synthesizedFile = new File(
+            [audioBlob],
+            audioAnalysis.fileName || 'cloned_voice.wav',
+            { type: audioBlob.type || 'audio/wav' }
+          );
+          formData.append('audio', synthesizedFile);
+        }
+        formData.append('requestedLanguage', requestedLanguage);
+        formData.append('asyncJob', 'true');
+
+        return fetchApiJson<SrtSubmitResponse>('/api/srt/transcribe', {
+          method: 'POST',
+          body: formData,
+          operationId: op.operationId,
+          signal: controller.signal,
+          onRetry: (_, reason) => recordOperationRetry(op.operationId, reason)
+        });
+      };
+
+      let data: SrtSubmitResponse;
+      try {
+        data = await submitTranscription(true);
+      } catch (firstErr: any) {
+        // If cached fileId expired on server (404) and we still hold the local File, re-upload seamlessly
+        if (firstErr?.status === 404 && canReuseUploadedId && selectedAudioFile) {
+          data = await submitTranscription(false);
+        } else {
+          throw firstErr;
+        }
+      }
 
       if (currentOpSeq !== operationSeqRef.current || op.isStale()) {
         return;
       }
 
-      const result: SrtTranscriptionResult = data.result;
+      if (data.analysis) {
+        setAudioAnalysis(data.analysis);
+      }
+
+      let result: SrtTranscriptionResult | undefined = data.result;
+
+      if (!result && data.jobId && data.status === 'queued') {
+        activeAsyncJobId = data.jobId;
+        while (!controller.signal.aborted) {
+          await new Promise<void>((resolve, reject) => {
+            const t = window.setTimeout(resolve, 1800);
+            const onAbort = () => {
+              window.clearTimeout(t);
+              reject(new DOMException('Aborted', 'AbortError'));
+            };
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          });
+
+          if (currentOpSeq !== operationSeqRef.current || op.isStale()) {
+            return;
+          }
+
+          const jobSnap = await fetchApiJson<{
+            jobId: string;
+            status: 'running' | 'succeeded' | 'failed' | 'cancelled';
+            operation?: {
+              stageIndex: number;
+              stageLabel: string;
+              stageDetail?: string;
+              progressPct: number | null;
+              progressSource: any;
+              completedUnits?: number;
+              totalUnits?: number;
+            } | null;
+            result?: SrtTranscriptionResult;
+            partialSegments?: SrtSegment[];
+            cachedCompletedChunks?: number;
+            totalChunks?: number;
+            error?: string;
+          }>(`/api/srt/jobs/${encodeURIComponent(data.jobId)}`, {
+            method: 'GET',
+            signal: controller.signal
+          });
+
+          if (jobSnap.operation) {
+            updateOperationStage(op.operationId, {
+              stageIndex: jobSnap.operation.stageIndex,
+              stageLabel: jobSnap.operation.stageLabel,
+              stageDetail: jobSnap.operation.stageDetail,
+              progressPct: jobSnap.operation.progressPct,
+              progressSource: jobSnap.operation.progressSource,
+              completedUnits: jobSnap.operation.completedUnits,
+              totalUnits: jobSnap.operation.totalUnits
+            });
+          }
+
+          if (jobSnap.status === 'succeeded' && jobSnap.result) {
+            result = jobSnap.result;
+            break;
+          }
+          if (jobSnap.status === 'failed' || jobSnap.status === 'cancelled') {
+            if (Array.isArray(jobSnap.partialSegments) && jobSnap.partialSegments.length > 0) {
+              setSegments(jobSnap.partialSegments);
+            }
+            const jobErr = new Error(
+              jobSnap.error || 'Multilingual SRT transcription failed.'
+            ) as Error & {
+              partialSegments?: SrtSegment[];
+              cachedCompletedChunks?: number;
+              totalChunks?: number;
+            };
+            jobErr.partialSegments = jobSnap.partialSegments;
+            jobErr.cachedCompletedChunks = jobSnap.cachedCompletedChunks;
+            jobErr.totalChunks = jobSnap.totalChunks;
+            throw jobErr;
+          }
+        }
+      }
+
       if (!result || !Array.isArray(result.segments) || result.segments.length === 0) {
         throw new Error(
           'No spoken words were recognized in the uploaded audio file. Please verify the audio contains audible speech.'
         );
       }
 
-      if (data.analysis) {
-        setAudioAnalysis(data.analysis);
-      }
       setSrtResult(result);
       setSegments(result.segments);
 
@@ -538,12 +653,29 @@ export const SrtGeneratorWorkspace: React.FC<SrtGeneratorWorkspaceProps> = ({
       if (err?.name === 'AbortError' || currentOpSeq !== operationSeqRef.current || op.isStale()) {
         return;
       }
-      const msg = err?.message || 'Transcription pipeline failed.';
+      const partialSegs: SrtSegment[] | undefined =
+        err?.partialSegments || err?.payload?.partialSegments;
+      const cachedCount: number | undefined =
+        err?.cachedCompletedChunks ?? err?.payload?.cachedCompletedChunks;
+      const totalCount: number | undefined =
+        err?.totalChunks ?? err?.payload?.totalChunks;
+
+      const baseMsg = err?.message || 'Transcription pipeline failed.';
+      const msg =
+        Array.isArray(partialSegs) && partialSegs.length > 0
+          ? `${baseMsg} (${cachedCount ?? '?'}/${totalCount ?? '?'} chunks saved · ${partialSegs.length} partial blocks loaded below. Click Retry to resume.)`
+          : baseMsg;
+
       setSrtResult(null);
-      setSegments([]);
+      if (Array.isArray(partialSegs) && partialSegs.length > 0) {
+        setSegments(partialSegs);
+      } else {
+        setSegments([]);
+      }
       setTranscriptionError(msg);
       failOperation(op.operationId, msg);
     } finally {
+      op.signal.removeEventListener('abort', handleCancelRequested);
       stopStream();
       if (currentOpSeq === operationSeqRef.current) {
         setIsTranscribing(false);
@@ -805,7 +937,8 @@ export const SrtGeneratorWorkspace: React.FC<SrtGeneratorWorkspaceProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    // Delay revocation so Android Chrome / mobile Safari finish handing off the Blob download
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
   const handleDownloadSrtFile = () => {
@@ -1000,9 +1133,21 @@ export const SrtGeneratorWorkspace: React.FC<SrtGeneratorWorkspaceProps> = ({
               </div>
 
               {transcriptionError && (
-                <div className="bg-red-950/50 border border-red-500/40 rounded-xl p-3 text-xs text-red-200 flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                  <span>{transcriptionError}</span>
+                <div className="bg-red-950/50 border border-red-500/40 rounded-xl p-3 text-xs text-red-200 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <span>{transcriptionError}</span>
+                  </div>
+                  {!isTranscribing && (audioAnalysis || selectedAudioFile) && (
+                    <button
+                      type="button"
+                      onClick={handleRunTranscription}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-900/60 hover:bg-red-800/70 border border-red-400/40 text-[11px] font-medium text-red-100 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Retry (Resumes Cached Chunks)</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1051,7 +1196,7 @@ export const SrtGeneratorWorkspace: React.FC<SrtGeneratorWorkspaceProps> = ({
                 key={audioAnalysis.fileId}
                 ref={audioPlayerRef}
                 controls
-                src={localAudioUrl || audioAnalysis.previewUrl}
+                src={localAudioUrl || buildAuthenticatedMediaUrl(audioAnalysis.previewUrl)}
                 onTimeUpdate={(e) =>
                   setCurrentPlayheadMs(Math.round(e.currentTarget.currentTime * 1000))
                 }

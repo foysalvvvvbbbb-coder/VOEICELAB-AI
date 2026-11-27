@@ -3,10 +3,13 @@ export type RecognizedEmotionTagName =
   | 'sad'
   | 'angry'
   | 'excited'
+  | 'expressive'
   | 'calm'
   | 'serious'
+  | 'neutral'
   | 'whispering'
   | 'softly'
+  | 'slowly'
   | 'confidently'
   | 'shouting'
   | 'pause';
@@ -14,7 +17,7 @@ export type RecognizedEmotionTagName =
 export type EmotionTagCategory = 'emotion' | 'delivery' | 'timing';
 
 export const MAX_SUPPORTED_CLONING_SCRIPT_CHARS = 12000;
-export const DEFAULT_CLONING_CHUNK_MAX_CHARS = 300;
+export const DEFAULT_CLONING_CHUNK_MAX_CHARS = 580;
 
 export interface EmotionTagDefinition {
   name: RecognizedEmotionTagName;
@@ -98,10 +101,26 @@ export const RECOGNIZED_EMOTION_TAGS: Record<RecognizedEmotionTagName, EmotionTa
     badgeClass: 'bg-orange-500/20 text-orange-200 border-orange-400/50',
     badgeColorClass: 'bg-orange-500/20 text-orange-200 border-orange-400/50',
     inlineHighlightClass: 'bg-orange-500/25 text-orange-200 rounded px-0.5',
-    tempoMultiplier: 1.08,
-    volumeDeltaDb: 1.5,
-    pitchDeltaSemitones: 0.6,
-    prosodyHint: { tempoMultiplier: 1.08, volumeDeltaDb: 1.5, pitchDeltaSemitones: 0.6 }
+    tempoMultiplier: 1.07,
+    volumeDeltaDb: 1.4,
+    pitchDeltaSemitones: 0.5,
+    prosodyHint: { tempoMultiplier: 1.07, volumeDeltaDb: 1.4, pitchDeltaSemitones: 0.5 }
+  },
+  expressive: {
+    name: 'expressive',
+    rawTag: '[expressive]',
+    token: '[expressive]',
+    label: 'Expressive',
+    bengaliLabel: 'আবেগপূর্ণ',
+    category: 'emotion',
+    styleDirective: 'Heartfelt, expressive, warm, and emotionally resonant storytelling delivery',
+    badgeClass: 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/50',
+    badgeColorClass: 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/50',
+    inlineHighlightClass: 'bg-fuchsia-500/25 text-fuchsia-200 rounded px-0.5',
+    tempoMultiplier: 0.97,
+    volumeDeltaDb: 0.8,
+    pitchDeltaSemitones: 0.2,
+    prosodyHint: { tempoMultiplier: 0.97, volumeDeltaDb: 0.8, pitchDeltaSemitones: 0.2 }
   },
   calm: {
     name: 'calm',
@@ -115,9 +134,9 @@ export const RECOGNIZED_EMOTION_TAGS: Record<RecognizedEmotionTagName, EmotionTa
     badgeColorClass: 'bg-teal-500/20 text-teal-200 border-teal-400/50',
     inlineHighlightClass: 'bg-teal-500/25 text-teal-200 rounded px-0.5',
     tempoMultiplier: 0.94,
-    volumeDeltaDb: -0.8,
+    volumeDeltaDb: -0.6,
     pitchDeltaSemitones: -0.2,
-    prosodyHint: { tempoMultiplier: 0.94, volumeDeltaDb: -0.8, pitchDeltaSemitones: -0.2 }
+    prosodyHint: { tempoMultiplier: 0.94, volumeDeltaDb: -0.6, pitchDeltaSemitones: -0.2 }
   },
   serious: {
     name: 'serious',
@@ -126,14 +145,30 @@ export const RECOGNIZED_EMOTION_TAGS: Record<RecognizedEmotionTagName, EmotionTa
     label: 'Serious',
     bengaliLabel: 'গম্ভীর',
     category: 'emotion',
-    styleDirective: 'Grave, authoritative, solemn, and measured broadcast delivery with steady cadence',
+    styleDirective: 'Grave, deep-toned, authoritative, and measured vocal delivery with rich resonance',
     badgeClass: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/50',
     badgeColorClass: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/50',
     inlineHighlightClass: 'bg-indigo-500/25 text-indigo-200 rounded px-0.5',
-    tempoMultiplier: 0.96,
+    tempoMultiplier: 0.95,
     volumeDeltaDb: 0.5,
     pitchDeltaSemitones: -0.4,
-    prosodyHint: { tempoMultiplier: 0.96, volumeDeltaDb: 0.5, pitchDeltaSemitones: -0.4 }
+    prosodyHint: { tempoMultiplier: 0.95, volumeDeltaDb: 0.5, pitchDeltaSemitones: -0.4 }
+  },
+  neutral: {
+    name: 'neutral',
+    rawTag: '[neutral]',
+    token: '[neutral]',
+    label: 'Normal',
+    bengaliLabel: 'স্বাভাবিক',
+    category: 'emotion',
+    styleDirective: 'Natural, balanced conversational studio delivery matching the reference speaker',
+    badgeClass: 'bg-slate-500/20 text-slate-200 border-slate-400/50',
+    badgeColorClass: 'bg-slate-500/20 text-slate-200 border-slate-400/50',
+    inlineHighlightClass: 'bg-slate-500/25 text-slate-200 rounded px-0.5',
+    tempoMultiplier: 1.0,
+    volumeDeltaDb: 0,
+    pitchDeltaSemitones: 0,
+    prosodyHint: { tempoMultiplier: 1.0, volumeDeltaDb: 0, pitchDeltaSemitones: 0 }
   },
   whispering: {
     name: 'whispering',
@@ -147,9 +182,9 @@ export const RECOGNIZED_EMOTION_TAGS: Record<RecognizedEmotionTagName, EmotionTa
     badgeColorClass: 'bg-purple-500/20 text-purple-200 border-purple-400/50',
     inlineHighlightClass: 'bg-purple-500/25 text-purple-200 rounded px-0.5',
     tempoMultiplier: 0.93,
-    volumeDeltaDb: -4.5,
+    volumeDeltaDb: -4.2,
     pitchDeltaSemitones: 0,
-    prosodyHint: { tempoMultiplier: 0.93, volumeDeltaDb: -4.5, pitchDeltaSemitones: 0 }
+    prosodyHint: { tempoMultiplier: 0.93, volumeDeltaDb: -4.2, pitchDeltaSemitones: 0 }
   },
   softly: {
     name: 'softly',
@@ -163,9 +198,25 @@ export const RECOGNIZED_EMOTION_TAGS: Record<RecognizedEmotionTagName, EmotionTa
     badgeColorClass: 'bg-pink-500/20 text-pink-200 border-pink-400/50',
     inlineHighlightClass: 'bg-pink-500/25 text-pink-200 rounded px-0.5',
     tempoMultiplier: 0.95,
-    volumeDeltaDb: -2.5,
+    volumeDeltaDb: -2.2,
     pitchDeltaSemitones: 0,
-    prosodyHint: { tempoMultiplier: 0.95, volumeDeltaDb: -2.5, pitchDeltaSemitones: 0 }
+    prosodyHint: { tempoMultiplier: 0.95, volumeDeltaDb: -2.2, pitchDeltaSemitones: 0 }
+  },
+  slowly: {
+    name: 'slowly',
+    rawTag: '[slowly]',
+    token: '[slowly]',
+    label: 'Slowly',
+    bengaliLabel: 'ধীরে',
+    category: 'delivery',
+    styleDirective: 'Unhurried, deliberate, clearly articulated slow-paced vocal delivery',
+    badgeClass: 'bg-blue-500/20 text-blue-200 border-blue-400/50',
+    badgeColorClass: 'bg-blue-500/20 text-blue-200 border-blue-400/50',
+    inlineHighlightClass: 'bg-blue-500/25 text-blue-200 rounded px-0.5',
+    tempoMultiplier: 0.87,
+    volumeDeltaDb: 0,
+    pitchDeltaSemitones: -0.1,
+    prosodyHint: { tempoMultiplier: 0.87, volumeDeltaDb: 0, pitchDeltaSemitones: -0.1 }
   },
   confidently: {
     name: 'confidently',
@@ -195,9 +246,9 @@ export const RECOGNIZED_EMOTION_TAGS: Record<RecognizedEmotionTagName, EmotionTa
     badgeColorClass: 'bg-red-500/20 text-red-200 border-red-400/50',
     inlineHighlightClass: 'bg-red-500/25 text-red-200 rounded px-0.5',
     tempoMultiplier: 1.05,
-    volumeDeltaDb: 3.2,
+    volumeDeltaDb: 3.0,
     pitchDeltaSemitones: 0.7,
-    prosodyHint: { tempoMultiplier: 1.05, volumeDeltaDb: 3.2, pitchDeltaSemitones: 0.7 }
+    prosodyHint: { tempoMultiplier: 1.05, volumeDeltaDb: 3.0, pitchDeltaSemitones: 0.7 }
   },
   pause: {
     name: 'pause',
@@ -223,10 +274,13 @@ export const ORDERED_EMOTION_TAG_LIST: EmotionTagDefinition[] = [
   RECOGNIZED_EMOTION_TAGS.sad,
   RECOGNIZED_EMOTION_TAGS.angry,
   RECOGNIZED_EMOTION_TAGS.excited,
+  RECOGNIZED_EMOTION_TAGS.expressive,
   RECOGNIZED_EMOTION_TAGS.calm,
   RECOGNIZED_EMOTION_TAGS.serious,
+  RECOGNIZED_EMOTION_TAGS.neutral,
   RECOGNIZED_EMOTION_TAGS.whispering,
   RECOGNIZED_EMOTION_TAGS.softly,
+  RECOGNIZED_EMOTION_TAGS.slowly,
   RECOGNIZED_EMOTION_TAGS.confidently,
   RECOGNIZED_EMOTION_TAGS.shouting,
   RECOGNIZED_EMOTION_TAGS.pause
@@ -338,7 +392,15 @@ export function resolveNaturalStageDirectionTag(rawInner: string): ResolvedStage
   }
 
   let pauseMs = 0;
-  if (/দীর্ঘ\s*বিরতি|লম্বা\s*বিরতি|long\s*pause|deep\s*pause/i.test(normalized)) {
+  const numericPauseMatch = normalized.match(/(?:বিরতি|থেমে|pause|break|silence|রুক|विराम)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|সেকেন্ড|মিলিসেকেন্ড)?/i);
+  if (numericPauseMatch) {
+    const rawNum = parseFloat(numericPauseMatch[1]);
+    const unit = (numericPauseMatch[2] || 'ms').toLowerCase();
+    const rawMs = unit === 's' || unit === 'sec' || unit === 'সেকেন্ড' ? rawNum * 1000 : rawNum;
+    if (Number.isFinite(rawMs) && rawMs > 0) {
+      pauseMs = Math.max(150, Math.min(3000, Math.round(rawMs)));
+    }
+  } else if (/দীর্ঘ\s*বিরতি|লম্বা\s*বিরতি|long\s*pause|deep\s*pause/i.test(normalized)) {
     pauseMs = 850;
   } else if (/সামান্য\s*বিরতি|অল্প\s*বিরতি|ক্ষুদ্র\s*বিরতি|short\s*pause|brief\s*pause/i.test(normalized)) {
     pauseMs = 350;
@@ -350,18 +412,22 @@ export function resolveNaturalStageDirectionTag(rawInner: string): ResolvedStage
   let matchedDelivery: RecognizedEmotionTagName | null = null;
 
   // Emotion cues (priority ordered for nuance)
-  if (/বিষণ্ণ|দুঃখ|হতাশ|কান্না|করুণ|অসহায়|বেদনা|কষ্ট|ম্লান|উদাস|ব্যথিত|দুঃখিত|অভিমান|আক্ষেপ|কাতর|মন\s*খারাপ|মনখারাপ|নিরুপায়|melanchol|sorrow|grief|sad|unhappy|heartbreak|उदास|दुख|करुण/i.test(normalized)) {
+  if (/বিষণ্ণ|দুঃখ|হতাশ|কান্না|করুণ|অসহায়|বেদনা|কষ্ট|ম্লান|উদাস|ব্যথিত|দুঃখিত|অভিমান|আক্ষেপ|কাতর|মন\s*খারাপ|মনখারাপ|নিরুপায়|স্মৃতিকাতর|melanchol|sorrow|grief|sad|unhappy|heartbreak|nostalgic|wistful|उदास|दुख|करुण/i.test(normalized)) {
     matchedEmotion = 'sad';
-  } else if (/ব্যঙ্গ|অনিচ্ছুক|বিরক্তি|রাগ|ক্ষোভ|অবিশ্বাস|ঠাট্টা|অবজ্ঞা|কঠোর|তিক্ত|বিদ্রূপ|কটাক্ষ|ঝাঁঝ|রুক্ষ|নাক\s*সিটকানো|irritat|annoy|sarcas|angry|furious|indignant|scorn|bitter|गुस्सा|क्रोध|व्यंग्य/i.test(normalized)) {
+  } else if (/ব্যঙ্গ|অনিচ্ছুক|বিরক্তি|রাগ|ক্ষোভ|অবিশ্বাস|ঠাট্টা|অবজ্ঞা|কঠোর|তিক্ত|বিদ্রূপ|কটাক্ষ|ঝাঁঝ|রুক্ষ|নাক\s*সিটকানো|irritat|annoy|sarcas|angry|furious|indignant|scorn|bitter|frustrat|गुस्सा|क्रोध|व्यंग्य/i.test(normalized)) {
     matchedEmotion = 'angry';
-  } else if (/উৎসাহ|উত্তেজনা|বিস্ময়|বিস্মিত|তাড়াহুড়ো|আগ্রহ|কৌতূহল|চমক|excit|eager|surpris|amazed|enthusiast|उत्साह|आश्चर्य/i.test(normalized)) {
+  } else if (/উৎসাহ|উত্তেজনা|বিস্ময়|বিস্মিত|উৎসুক|চমৎকৃত|অবাক|তাড়াহুড়ো|আগ্রহ|কৌতূহল|চমক|জরুরি|excit|eager|surpris|amazed|enthusiast|urgent|thrill|उत्साह|आश्चर्य/i.test(normalized)) {
     matchedEmotion = 'excited';
-  } else if (/হাসি|মুচকি|মজার|আনন্দ|খুশি|দুষ্টুমি|কৌতুক|আশাবাদী|উৎফুল্ল|প্রশংসা|মিষ্টি|smile|cheerful|laugh|playful|happy|joy|warm|खुश|मुस्कान|हंसी/i.test(normalized)) {
+  } else if (/আবেগপূর্ণ|আবেগময়|আবেগী|আবেগঘন|হৃদয়স্পর্শী|মর্মস্পর্শী|উদ্বেলিত|আবেগে|নাটকীয়|আশাবাদী|expressive|emotional|heartfelt|passionate|dramatic|reflective|hopeful|inspir|भावुक/i.test(normalized)) {
+    matchedEmotion = 'expressive';
+  } else if (/হাসি|মুচকি|মজার|আনন্দ|খুশি|দুষ্টুমি|কৌতুক|উৎফুল্ল|প্রশংসা|মিষ্টি|smile|cheerful|laugh|playful|happy|joy|warm|खुश|मुस्कान|हंसी/i.test(normalized)) {
     matchedEmotion = 'happy';
-  } else if (/গম্ভীর|গুরুত্ব|বিচারক|সমালোচন|কর্তৃত্ব|সতর্ক|চিন্তিত|চিন্তাশীল|উদ্দিগ্ন|উদ্বিগ্ন|দুশ্চিন্তা|ভয়|আতঙ্ক|শঙ্কা|অস্থির|ভারী|গভীর|সংবাদ|শক্ত|serious|grave|solemn|authority|thoughtful|anxious|worried|heavy|गंभीर/i.test(normalized)) {
+  } else if (/গম্ভীর|গুরুত্ব|বিচারক|সমালোচন|কর্তৃত্ব|সতর্ক|চিন্তিত|চিন্তাশীল|উদ্দিগ্ন|উদ্বিগ্ন|দুশ্চিন্তা|ভয়|আতঙ্ক|শঙ্কা|অস্থির|ভারী|গভীর|রহস্য|সংবাদ|শক্ত|ব্যাখ্যা|serious|grave|solemn|authority|thoughtful|anxious|worried|heavy|deep\s*voice|explanat|analytic|गंभीर/i.test(normalized)) {
     matchedEmotion = 'serious';
-  } else if (/স্বাভাবিক|শান্ত|স্থির|চুপচাপ|নিরব|নীরব|গল্প|বর্ণনা|অভিনয়|পর্যবেক্ষণ|ভদ্র|বিনীত|বয়স্ক|প্রবীণ|সহজ|calm|peaceful|storytell|narration|neutral|normal|gentle|शांत|सामान्य/i.test(normalized)) {
+  } else if (/শান্ত|স্থির|চুপচাপ|নিরব|নীরব|গল্প|গল্পকার|কাহিনী|বর্ণনা|অভিনয়|পর্যবেক্ষণ|ভদ্র|বিনীত|বয়স্ক|প্রবীণ|সহজ|ধীরস্থির|calm|peaceful|storytell|narration|gentle|steady|listing|matter-of-fact|observant|शांत/i.test(normalized)) {
     matchedEmotion = 'calm';
+  } else if (/স্বাভাবিক|কথোপকথন|সাধারণ\s*ভাবে|নর্মাল|conversational|neutral|normal|natural\s*tone|everyday|सामान्य|स्वाभाविक/i.test(normalized)) {
+    matchedEmotion = 'neutral';
   }
 
   // Delivery cues
@@ -369,9 +435,11 @@ export function resolveNaturalStageDirectionTag(rawInner: string): ResolvedStage
     matchedDelivery = 'whispering';
   } else if (/চিৎকার|উচ্চস্বরে|উচ্চ\s*স্বরে|চেঁচিয়ে|হাঁক|দমক|shout|yell|loud|चिल्ला/i.test(normalized)) {
     matchedDelivery = 'shouting';
-  } else if (/আত্মবিশ্বাস|জোর\s*দিয়ে|স্পষ্ট|দৃঢ়|সাবলীল|তাল\s*মিলিয়ে|নিশ্চিত|প্রতিজ্ঞা|শপথ|আশ্বাস|অবিচল|confident|firm|assertive|decisive|certain|आत्मविश्वास/i.test(normalized)) {
+  } else if (/আত্মবিশ্বাস|জোর\s*দিয়ে|গুরুত্ব\s*দিয়ে|জোরালো|স্পষ্ট|দৃঢ়|সাবলীল|তাল\s*মিলিয়ে|নিশ্চিত|প্রতিজ্ঞা|শপথ|আশ্বাস|অবিচল|confident|firm|assertive|decisive|certain|emphatic|bold|strong|आत्मविश्वास/i.test(normalized)) {
     matchedDelivery = 'confidently';
-  } else if (/নরম|কোমল|নম্র|আবেগ|ধীরে|ধীর|অনুরোধ|মৃদু|আস্তে|সাবধানে|চাপা\s*রেখে|soft|tender|slowly|polite|pleading|delicate|कोमल|नम्र/i.test(normalized)) {
+  } else if (/ধীরে|ধীর|থেমে\s*থেমে|আস্তে\s*বলুন|slowly|slow\s*pace|slower|unhurried|measured|deliberate|धीरे/i.test(normalized)) {
+    matchedDelivery = 'slowly';
+  } else if (/নরম|কোমল|নম্র|অনুরোধ|মৃদু|আস্তে|সাবধানে|চাপা\s*রেখে|softly|soft|tender|polite|pleading|delicate|intimate|कोमल|नम्र/i.test(normalized)) {
     matchedDelivery = 'softly';
   }
 
@@ -512,6 +580,7 @@ export function parseEmotionTaggedScript(rawScript: string): ParsedScriptAnalysi
   let currentEmotion: RecognizedEmotionTagName | null = null;
   let currentDelivery: RecognizedEmotionTagName | null = null;
   let pendingLeadingPauseMs = 0;
+  let hasSpokenTextSinceLastNonTimingTag = false;
 
   const spans: ParsedEmotionSpan[] = [];
   const emotionInstructions: ParsedScriptAnalysis['emotionInstructions'] = [];
@@ -565,6 +634,9 @@ export function parseEmotionTaggedScript(rawScript: string): ParsedScriptAnalysi
   for (const token of editorTokens) {
     if (token.type === 'text') {
       currentTextBuffer += token.rawText;
+      if (token.rawText.trim().length > 0) {
+        hasSpokenTextSinceLastNonTimingTag = true;
+      }
       continue;
     }
 
@@ -603,14 +675,25 @@ export function parseEmotionTaggedScript(rawScript: string): ParsedScriptAnalysi
       }
     }
 
-    for (const mappedName of mappedTags) {
-      const def = RECOGNIZED_EMOTION_TAGS[mappedName];
-      if (!def) continue;
-      recognizedSet.add(def.name);
-      if (def.category === 'emotion') {
-        currentEmotion = def.name;
-      } else if (def.category === 'delivery') {
-        currentDelivery = def.name;
+    if (mappedTags.length > 0) {
+      if (hasSpokenTextSinceLastNonTimingTag) {
+        currentEmotion = null;
+        currentDelivery = null;
+        hasSpokenTextSinceLastNonTimingTag = false;
+      }
+
+      for (const mappedName of mappedTags) {
+        const def = RECOGNIZED_EMOTION_TAGS[mappedName];
+        if (!def) continue;
+        recognizedSet.add(def.name);
+        if (def.name === 'neutral') {
+          currentEmotion = 'neutral';
+          currentDelivery = null;
+        } else if (def.category === 'emotion') {
+          currentEmotion = def.name;
+        } else if (def.category === 'delivery') {
+          currentDelivery = def.name;
+        }
       }
     }
   }
@@ -686,6 +769,32 @@ function splitLongSentenceOnSafeWordBoundaries(sentence: string, maxChunkChars: 
   return parts;
 }
 
+const EXTREME_ISOLATED_TAGS = new Set<RecognizedEmotionTagName>([
+  'whispering',
+  'shouting',
+  'angry',
+  'excited'
+]);
+
+function areTagListsIdentical(
+  a: RecognizedEmotionTagName[],
+  b: RecognizedEmotionTagName[]
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function hasExtremeIsolatedTag(tags: RecognizedEmotionTagName[]): boolean {
+  return tags.some((t) => EXTREME_ISOLATED_TAGS.has(t));
+}
+
+function isNeutralTagList(tags: RecognizedEmotionTagName[]): boolean {
+  return tags.length === 0 || (tags.length === 1 && tags[0] === 'neutral');
+}
+
 export function buildEmotionPreservingChunks(
   parsed: ParsedScriptAnalysis,
   sentenceSplitter: (text: string) => string[],
@@ -742,11 +851,40 @@ export function buildEmotionPreservingChunks(
     }
   }
 
-  return rawChunks.map((c, idx) => ({
+  // Coalesce ONLY adjacent same-tag (or both neutral) chunks without explicit [pause] boundaries,
+  // so distinct emotion/delivery directives are NEVER flattened or dropped across transitions.
+  const coalescedChunks: Omit<SynthesizableScriptChunk, 'chunkIndex' | 'chunkId' | 'totalChunks'>[] = [];
+  for (const nextChunk of rawChunks) {
+    const prevChunk = coalescedChunks[coalescedChunks.length - 1];
+    if (!prevChunk) {
+      coalescedChunks.push({ ...nextChunk, activeTags: [...nextChunk.activeTags] });
+      continue;
+    }
+
+    const hasExplicitPauseBoundary =
+      prevChunk.trailingPauseMs > 0 || nextChunk.leadingPauseMs > 0;
+    const combinedCharCount = prevChunk.charCount + 1 + nextChunk.charCount;
+    const sameTags =
+      areTagListsIdentical(prevChunk.activeTags, nextChunk.activeTags) ||
+      (isNeutralTagList(prevChunk.activeTags) && isNeutralTagList(nextChunk.activeTags));
+
+    if (!hasExplicitPauseBoundary && combinedCharCount <= maxChunkChars && sameTags) {
+      const mergedText = `${prevChunk.spokenText} ${nextChunk.spokenText}`;
+      prevChunk.spokenText = mergedText;
+      prevChunk.charCount = Array.from(mergedText).length;
+      prevChunk.wordCount = prevChunk.wordCount + nextChunk.wordCount;
+      prevChunk.trailingPauseMs = nextChunk.trailingPauseMs;
+      continue;
+    }
+
+    coalescedChunks.push({ ...nextChunk, activeTags: [...nextChunk.activeTags] });
+  }
+
+  return coalescedChunks.map((c, idx) => ({
     ...c,
     chunkIndex: idx,
     chunkId: `chunk_${idx + 1}_${c.activeTags.join('-') || 'neutral'}`,
-    totalChunks: rawChunks.length
+    totalChunks: coalescedChunks.length
   }));
 }
 

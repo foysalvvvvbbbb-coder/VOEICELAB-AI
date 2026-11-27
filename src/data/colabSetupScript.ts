@@ -1,18 +1,21 @@
-export function buildColabOneCellSetupScript(customToken = 'voicelab-local-token'): string {
-  const safeToken = (customToken || 'voicelab-local-token').replace(/["'\\\n\r]/g, '').trim() || 'voicelab-local-token';
-  return `# =====================================================================
-# VoiceLab AI v3.3.0 — Free Google Colab T4 GPU Mode 2 Neural Node (0 Tk)
-# 1) Runtime -> Change runtime type -> T4 GPU
-# 2) One-time free step: Open https://huggingface.co/ai4bharat/IndicF5
-#    and click "Agree" (auto-approved), then copy a free Read Token from
-#    https://huggingface.co/settings/tokens
-# 3) Run this cell! Paste your https://*.trycloudflare.com URL into VoiceLab AI.
-# =====================================================================
-!pip install -q fastapi uvicorn pydantic soundfile numpy git+https://github.com/ai4bharat/IndicF5.git speechbrain
-!wget -q -O /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-!chmod +x /usr/local/bin/cloudflared
+function encodeUtf8ToBase64(text: string): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(text, 'utf8').toString('base64');
+  }
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
 
-import os, re, time, getpass, threading, subprocess, base64, tempfile, importlib.util
+export function buildColabServerPythonSource(customToken = 'voicelab-local-token'): string {
+  const safeToken =
+    (customToken || 'voicelab-local-token').replace(/["'\\\n\r]/g, '').trim() ||
+    'voicelab-local-token';
+
+  return `import os, re, time, getpass, threading, subprocess, base64, tempfile, importlib.util
 from typing import List, Optional
 import numpy as np
 import soundfile as sf
@@ -38,6 +41,8 @@ if hf_token:
 os.environ["LOCAL_NODE_AUTH_TOKEN"] = "${safeToken}"
 EXPECTED_TOKEN = os.environ["LOCAL_NODE_AUTH_TOKEN"]
 _MODELS = {}
+_REF_PATH_CACHE = {}
+_ECAPA_REF_EMB_CACHE = {}
 
 app = FastAPI(title="VoiceLab AI Colab T4 Neural Node", version="3.3.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST"], allow_headers=["*"])
@@ -67,19 +72,26 @@ def get_ecapa():
         )
     return _MODELS.get("ecapa")
 
-def compute_ecapa_cosine(ref_path, gen_path):
+def compute_ecapa_cosine(ref_path, ref_key, gen_path):
     try:
         clf = get_ecapa()
         if clf is None:
             return None
         import torchaudio
         import torch.nn.functional as F
-        s1, sr1 = torchaudio.load(ref_path)
+        e1 = _ECAPA_REF_EMB_CACHE.get(ref_key)
+        if e1 is None:
+            s1, sr1 = torchaudio.load(ref_path)
+            if sr1 != 16000:
+                s1 = torchaudio.functional.resample(s1, sr1, 16000)
+            with torch.inference_mode():
+                e1 = F.normalize(clf.encode_batch(s1[:1]).squeeze(), p=2, dim=-1)
+            _ECAPA_REF_EMB_CACHE[ref_key] = e1
         s2, sr2 = torchaudio.load(gen_path)
-        if sr1 != 16000: s1 = torchaudio.functional.resample(s1, sr1, 16000)
-        if sr2 != 16000: s2 = torchaudio.functional.resample(s2, sr2, 16000)
-        e1 = F.normalize(clf.encode_batch(s1[:1]).squeeze(), p=2, dim=-1)
-        e2 = F.normalize(clf.encode_batch(s2[:1]).squeeze(), p=2, dim=-1)
+        if sr2 != 16000:
+            s2 = torchaudio.functional.resample(s2, sr2, 16000)
+        with torch.inference_mode():
+            e2 = F.normalize(clf.encode_batch(s2[:1]).squeeze(), p=2, dim=-1)
         return round(float(torch.sum(e1 * e2).item()), 4)
     except Exception:
         return None
@@ -116,18 +128,25 @@ def clone_voice(payload: VoiceClonePayload, x_voicelab_node_token: Optional[str]
         raise HTTPException(status_code=503, detail=f"Colab IndicF5 supports bn/hi. Received: {lang}")
     target_text = (payload.spokenText or payload.text or "").strip()
     ref_bytes = base64.b64decode(payload.referenceAudioBase64)
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-        f.write(ref_bytes)
-        ref_path = f.name
-    out_path = ref_path.replace(".wav", "_out.wav")
+    ref_key = (payload.referenceAudioSha256 or "").strip() or str(hash(ref_bytes[:4096]))
+    ref_path = _REF_PATH_CACHE.get(ref_key)
+    if not ref_path or not os.path.exists(ref_path):
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            f.write(ref_bytes)
+            ref_path = f.name
+        _REF_PATH_CACHE[ref_key] = ref_path
+
+    with tempfile.NamedTemporaryFile(suffix="_out.wav", delete=False) as out_f:
+        out_path = out_f.name
     try:
         model = get_indicf5()
-        audio_out = model(target_text, ref_audio_path=ref_path, ref_text=(payload.referenceTranscript or target_text).strip())
+        with torch.inference_mode():
+            audio_out = model(target_text, ref_audio_path=ref_path, ref_text=(payload.referenceTranscript or "").strip())
         arr = np.array(audio_out)
         if arr.dtype == np.int16:
             arr = arr.astype(np.float32) / 32768.0
         sf.write(out_path, arr.astype(np.float32), 24000)
-        sim = compute_ecapa_cosine(ref_path, out_path)
+        sim = compute_ecapa_cosine(ref_path, ref_key, out_path)
         with open(out_path, "rb") as f:
             wav_b64 = base64.b64encode(f.read()).decode("utf-8")
         return {
@@ -138,8 +157,8 @@ def clone_voice(payload: VoiceClonePayload, x_voicelab_node_token: Optional[str]
             "ecapaCosineSimilarity": sim
         }
     finally:
-        for p in (ref_path, out_path):
-            if os.path.exists(p): os.remove(p)
+        if os.path.exists(out_path):
+            os.remove(out_path)
 
 threading.Thread(target=lambda: uvicorn.run(app, host="0.0.0.0", port=8001, log_level="warning"), daemon=True).start()
 time.sleep(2)
@@ -159,4 +178,17 @@ for line in proc.stdout:
         break
 proc.wait()
 `;
+}
+
+/**
+ * Produces a 3-line zero-indentation Colab bootstrap cell so pasting into Google Colab
+ * on Android Chrome / mobile Safari never triggers editor auto-indent IndentationError.
+ */
+export function buildColabOneCellSetupScript(customToken = 'voicelab-local-token'): string {
+  const pythonSource = buildColabServerPythonSource(customToken);
+  const b64 = encodeUtf8ToBase64(pythonSource);
+  return `# VoiceLab AI v3.3.0 — Free Google Colab T4 GPU Node (Zero-Indent Mobile-Safe)
+!pip install -q fastapi uvicorn pydantic soundfile numpy git+https://github.com/ai4bharat/IndicF5.git speechbrain
+!wget -q -O /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared
+import base64; exec(compile(base64.b64decode("${b64}").decode("utf-8"), "<voicelab_colab>", "exec"), globals())`;
 }

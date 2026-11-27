@@ -370,6 +370,37 @@ const OwnerAdminConsole: React.FC<OwnerAdminConsoleProps> = ({
                 ))}
               </div>
 
+              {/* Storage Root & Personal Cloud Sync Health */}
+              <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-[#F4F8F5]">
+                    Storage Mode:{' '}
+                    <span className="font-mono text-[#42D9A0]">
+                      {overview.runtime.storageRootSource === 'env-override'
+                        ? 'Custom VOICELAB_STORAGE_ROOT'
+                        : 'Workspace Persistent Vault'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#A2B5AA]">
+                    {overview.runtime.personalCloud?.detail ||
+                      'Local-first Vault + Firestore Cloud Sync active.'}
+                  </div>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono shrink-0 ${
+                    overview.runtime.personalCloud?.reachable
+                      ? 'bg-[#16A36A]/20 border-[#16A36A]/50 text-[#42D9A0]'
+                      : 'bg-[#0B1512] border-[#19352A] text-[#A2B5AA]'
+                  }`}
+                >
+                  {overview.runtime.personalCloud?.enabled
+                    ? overview.runtime.personalCloud.reachable
+                      ? `Personal Cloud Online (${overview.runtime.personalCloud.latencyMs ?? 0}ms)`
+                      : 'Personal Cloud Fallback: Local'
+                    : 'Local-First + Firestore'}
+                </span>
+              </div>
+
               <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-5 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">

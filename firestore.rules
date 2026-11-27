@@ -589,17 +589,7 @@ service cloud.firestore {
         incoming().languageName == existing().languageName &&
         incoming().conditioningMethod == existing().conditioningMethod &&
         incoming().modelCheckpoint == existing().modelCheckpoint &&
-        incoming().speakerConditioningSha256 == existing().speakerConditioningSha256 &&
-        incoming().promptConditioningSha256 == existing().promptConditioningSha256 &&
         incoming().referenceTranscript == existing().referenceTranscript &&
-        incoming().referenceDurationSec == existing().referenceDurationSec &&
-        incoming().promptDurationSec == existing().promptDurationSec &&
-        incoming().fundamentalFreqHz == existing().fundamentalFreqHz &&
-        incoming().pitchMinHz == existing().pitchMinHz &&
-        incoming().pitchMaxHz == existing().pitchMaxHz &&
-        incoming().spectralWarmthRatio == existing().spectralWarmthRatio &&
-        incoming().estimatedSnrDb == existing().estimatedSnrDb &&
-        incoming().qualityGrade == existing().qualityGrade &&
         incoming().sourceType == existing().sourceType &&
         incoming().sourceFileName == existing().sourceFileName &&
         incoming().storageKey == existing().storageKey &&
@@ -607,11 +597,43 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['usageCount', 'lastUsedAt', 'updatedAt']) &&
-            incoming().usageCount == existing().usageCount + 1 &&
-            incoming().lastUsedAt == request.time
+            incoming().speakerConditioningSha256 == existing().speakerConditioningSha256 &&
+            incoming().promptConditioningSha256 == existing().promptConditioningSha256 &&
+            incoming().referenceDurationSec == existing().referenceDurationSec &&
+            incoming().promptDurationSec == existing().promptDurationSec &&
+            incoming().fundamentalFreqHz == existing().fundamentalFreqHz &&
+            incoming().pitchMinHz == existing().pitchMinHz &&
+            incoming().pitchMaxHz == existing().pitchMaxHz &&
+            incoming().spectralWarmthRatio == existing().spectralWarmthRatio &&
+            incoming().estimatedSnrDb == existing().estimatedSnrDb &&
+            incoming().qualityGrade == existing().qualityGrade &&
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['usageCount', 'lastUsedAt', 'updatedAt']) &&
+                incoming().usageCount == existing().usageCount + 1 &&
+                incoming().lastUsedAt == request.time
+              )
+            )
+          ) ||
+          (
+            incoming().name == existing().name &&
+            incoming().usageCount == existing().usageCount &&
+            incoming().lastUsedAt == existing().lastUsedAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'speakerConditioningSha256',
+              'promptConditioningSha256',
+              'referenceDurationSec',
+              'promptDurationSec',
+              'fundamentalFreqHz',
+              'pitchMinHz',
+              'pitchMaxHz',
+              'spectralWarmthRatio',
+              'estimatedSnrDb',
+              'qualityGrade',
+              'updatedAt'
+            ])
           )
         );
       allow delete: if isValidId(voiceId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;

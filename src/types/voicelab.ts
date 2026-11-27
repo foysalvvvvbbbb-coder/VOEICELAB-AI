@@ -130,6 +130,36 @@ export interface SavedVoiceProfile {
   updatedAt: string;
 }
 
+export interface TtsCharacterVoice {
+  voiceId: string;
+  name: string;
+  language: CloningLanguageCode;
+  languageName: string;
+  isDefault: boolean;
+  isProtectedAdminVoice: boolean;
+  isCallerOwned: boolean;
+  conditioningMethod: string;
+  modelCheckpoint: string;
+  speakerConditioningSha256: string;
+  promptConditioningSha256: string;
+  referenceTranscript: string;
+  referenceDurationSec: number;
+  promptDurationSec: number;
+  fundamentalFreqHz: number;
+  pitchMinHz: number;
+  pitchMaxHz: number;
+  spectralWarmthRatio: number;
+  estimatedSnrDb: number;
+  qualityGrade: 'Studio Grade' | 'Good' | 'Acceptable (Noisy)' | 'Poor / Corrupted';
+  sourceType: SavedVoiceSourceType;
+  sourceFileName: string;
+  usageCount: number;
+  hasConditioningAudio: boolean;
+  previewUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type VoiceAudioQualityMode = 'standard' | 'studio' | 'studio_plus';
 
 export interface VoiceAudioEnhancementReport {
@@ -168,6 +198,17 @@ export interface VoiceCloneRequest {
   enableCloudVerification?: boolean;
 }
 
+export interface VoiceCloneTimingBreakdownMs {
+  totalMs: number;
+  preprocessingMs: number;
+  promptPrepMs: number;
+  modelInferenceMs: number;
+  chunkSynthesisMs: number[];
+  chunkConcatMs: number;
+  postProcessingMs: number;
+  realtimeFactor: number;
+}
+
 export interface VoiceCloneResult {
   jobId: string;
   language: CloningLanguageCode;
@@ -187,6 +228,7 @@ export interface VoiceCloneResult {
   chunks?: VoiceCloneChunkStatus[];
   emotionTagReport?: VoiceCloneEmotionTagReport;
   audioEnhancementReport?: VoiceAudioEnhancementReport;
+  timingBreakdownMs?: VoiceCloneTimingBreakdownMs;
   speakerConditioningInfo: {
     embeddingExtractorUsed: string;
     neuralEmbeddingDimension: number;
@@ -247,6 +289,9 @@ export interface VoiceCloneResult {
     };
   };
   createdAt: string;
+  createdAtMs?: number;
+  expiresAtMs?: number;
+  spokenTextPreview?: string;
 }
 
 export interface SrtWordTimestamp {

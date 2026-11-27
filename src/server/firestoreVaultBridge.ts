@@ -282,6 +282,7 @@ export async function persistSavedVoiceAndAudioToFirestore(params: {
   refWavPath: string;
   promptWavPath: string;
   vaultDir: string;
+  replaceExisting?: boolean;
 }): Promise<{ synced: boolean; uploadedChunks: number; error?: string }> {
   const target = getFirebaseTarget();
   if (!target || !params.bearerToken) {
@@ -326,15 +327,52 @@ export async function persistSavedVoiceAndAudioToFirestore(params: {
           ]
         }
       ]);
+    } else if (params.replaceExisting) {
+      const fullFields = buildProfileDocumentFields(params.profile);
+      const restoreFieldKeys = [
+        'speakerConditioningSha256',
+        'promptConditioningSha256',
+        'referenceDurationSec',
+        'promptDurationSec',
+        'fundamentalFreqHz',
+        'pitchMinHz',
+        'pitchMaxHz',
+        'spectralWarmthRatio',
+        'estimatedSnrDb',
+        'qualityGrade'
+      ] as const;
+      const restoreFields: Record<string, any> = {};
+      for (const k of restoreFieldKeys) {
+        restoreFields[k] = fullFields[k];
+      }
+      await commitWritesInBatches(params.bearerToken, [
+        {
+          update: {
+            name: docResourceName(`savedVoices/${params.profile.voiceId}`),
+            fields: restoreFields
+          },
+          updateMask: { fieldPaths: [...restoreFieldKeys, 'updatedAt'] },
+          currentDocument: { exists: true },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }]
+        }
+      ]);
     }
 
-    // Check which chunks already exist so backfills/retries are completely idempotent
+    // Check which chunks already exist so backfills/retries are idempotent, or delete stale chunks on restore
     const existingChunks = await queryVoiceConditioningChunks(
       params.bearerToken,
       params.profile.voiceId,
       params.profile.ownerUid
     ).catch(() => []);
-    const existingChunkIds = new Set(existingChunks.map((c) => c.chunkId));
+    if (params.replaceExisting && existingChunks.length > 0) {
+      const staleDeletes = existingChunks.map((c) => ({
+        delete: docResourceName(`savedVoices/${params.profile.voiceId}/conditioningChunks/${c.chunkId}`)
+      }));
+      await commitWritesInBatches(params.bearerToken, staleDeletes, 10);
+    }
+    const existingChunkIds = params.replaceExisting
+      ? new Set<string>()
+      : new Set(existingChunks.map((c) => c.chunkId));
 
     const promptWrites = buildConditioningChunkWrites({
       voiceId: params.profile.voiceId,

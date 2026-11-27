@@ -30,7 +30,8 @@ import {
   LogIn,
   UserCheck,
   Captions,
-  ArrowRight
+  ArrowRight,
+  Clock
 } from 'lucide-react';
 import {
   AudioSignalAnalysis,
@@ -60,11 +61,18 @@ import {
   buildSrtSegmentsFromVoiceClone,
   formatSegmentsToSrtString
 } from '../utils/voiceToSrt';
-import { fetchApiJson } from '../utils/apiClient';
 import {
+  buildAuthenticatedMediaUrl,
+  downloadAuthenticatedAudioBlob,
+  ensureSessionInitialized,
+  fetchApiJson
+} from '../utils/apiClient';
+import {
+  cancelOperation,
   completeOperation,
   connectBackendOperationStream,
   failOperation,
+  getOperationAbortSignal,
   recordOperationRetry,
   startOperation,
   updateOperationStage,
@@ -107,12 +115,95 @@ function splitPreviewSentences(text: string): string[] {
   return rawParts.map((s) => s.trim()).filter(Boolean);
 }
 
+const GENERATED_HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_GENERATED_HISTORY_TOTAL = 6; // 1 newest pinned at top + max 5 previous below
+
+function resolveResultTimestampMs(item: VoiceCloneResult): number {
+  if (typeof item.createdAtMs === 'number' && Number.isFinite(item.createdAtMs) && item.createdAtMs > 0) {
+    return item.createdAtMs;
+  }
+  const parsed = Date.parse(item.createdAt || '');
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : Date.now();
+}
+
+function normalizeGeneratedHistoryList(
+  items: VoiceCloneResult[],
+  nowMs = Date.now()
+): VoiceCloneResult[] {
+  const sorted = [...items]
+    .filter((item) => Boolean(item && item.jobId && item.wavUrl))
+    .map((item) => {
+      const createdAtMs = resolveResultTimestampMs(item);
+      const expiresAtMs = item.expiresAtMs || createdAtMs + GENERATED_HISTORY_TTL_MS;
+      return {
+        ...item,
+        createdAtMs,
+        expiresAtMs
+      };
+    })
+    .filter((item) => nowMs < (item.expiresAtMs || item.createdAtMs! + GENERATED_HISTORY_TTL_MS))
+    .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+
+  const deduped: VoiceCloneResult[] = [];
+  const seen = new Set<string>();
+  for (const entry of sorted) {
+    if (seen.has(entry.jobId)) continue;
+    seen.add(entry.jobId);
+    deduped.push(entry);
+    if (deduped.length >= MAX_GENERATED_HISTORY_TOTAL) break;
+  }
+  return deduped;
+}
+
+function formatRemainingHoursLabel(expiresAtMs: number | undefined, nowMs = Date.now()): string {
+  if (!expiresAtMs || expiresAtMs <= nowMs) return 'Expiring soon';
+  const diffMs = expiresAtMs - nowMs;
+  const hours = Math.floor(diffMs / (60 * 60 * 1000));
+  const mins = Math.floor((diffMs % (60 * 60 * 1000)) / (60 * 1000));
+  if (hours >= 1) return `${hours}h ${mins}m left`;
+  return `${Math.max(1, mins)}m left`;
+}
+
+interface ActivePendingCloneJob {
+  jobId: string;
+  operationId?: string | null;
+  language: CloningLanguageCode;
+  spokenTextPreview?: string;
+  savedVoiceId?: string | null;
+  audioQuality?: VoiceAudioQualityMode;
+  createdAtMs: number;
+}
+
+interface ServerCloneJobSnapshot {
+  jobId: string;
+  operationId?: string | null;
+  status: 'running' | 'succeeded' | 'failed' | 'cancelled';
+  language?: CloningLanguageCode;
+  spokenTextPreview?: string;
+  savedVoiceId?: string | null;
+  audioQuality?: VoiceAudioQualityMode;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+  operation?: {
+    stageIndex?: number;
+    stageLabel?: string;
+    stageDetail?: string;
+    progressPct?: number | null;
+    progressSource?: 'backend-chunks' | 'indeterminate-inference' | 'completed';
+    completedUnits?: number;
+    totalUnits?: number;
+  } | null;
+  result?: VoiceCloneResult;
+  error?: string;
+}
+
 export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
   onSendToSrtEditor,
   onActivityComplete
 }) => {
   const {
     user,
+    authReady,
     savedVoices,
     savedVoicesLoading,
     saveVoiceProfile,
@@ -124,7 +215,15 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
     signInWithGoogle
   } = useFirebaseAuth();
 
-  const [selectedLang, setSelectedLang] = useState<CloningLanguageCode>('bn');
+  const [selectedLang, setSelectedLang] = useState<CloningLanguageCode>(() => {
+    try {
+      const saved = window.localStorage.getItem('voicelab_selected_lang_v1');
+      if (saved === 'bn' || saved === 'hi' || saved === 'en') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'bn';
+  });
   const [referenceAnalysis, setReferenceAnalysis] = useState<AudioSignalAnalysis | null>(null);
   const [referenceTranscript, setReferenceTranscript] = useState<string>('');
   const [lastReferenceSourceType, setLastReferenceSourceType] =
@@ -153,9 +252,18 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  const [inputText, setInputText] = useState<string>(
-    CLONING_LANGUAGES.bn.sampleTexts[0].text
-  );
+  const [inputText, setInputText] = useState<string>(() => {
+    try {
+      const savedLang = window.localStorage.getItem('voicelab_selected_lang_v1');
+      const lang: CloningLanguageCode =
+        savedLang === 'bn' || savedLang === 'hi' || savedLang === 'en' ? savedLang : 'bn';
+      const draft = window.localStorage.getItem(`voicelab_script_draft_v1_${lang}`);
+      if (draft && draft.trim().length > 0) return draft;
+      return CLONING_LANGUAGES[lang].sampleTexts[0].text;
+    } catch {
+      return CLONING_LANGUAGES.bn.sampleTexts[0].text;
+    }
+  });
   const [audioQuality, setAudioQuality] = useState<VoiceAudioQualityMode>(() => {
     try {
       const saved = window.localStorage.getItem('voicelab_audio_quality');
@@ -195,7 +303,10 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
   const [isGenerating, setIsGenerating] = useState(false);
   const [activePipelineStep, setActivePipelineStep] = useState(0);
   const [generationError, setGenerationError] = useState<string | null>(null);
-  const [cloneResult, setCloneResult] = useState<VoiceCloneResult | null>(null);
+  const [generatedHistory, setGeneratedHistory] = useState<VoiceCloneResult[]>([]);
+  const [historyNowMs, setHistoryNowMs] = useState<number>(() => Date.now());
+  const [deletingHistoryJobId, setDeletingHistoryJobId] = useState<string | null>(null);
+  const cloneResult = generatedHistory[0] || null;
   const [nodeHealthStatus, setNodeHealthStatus] = useState<{
     checking: boolean;
     message?: string;
@@ -214,9 +325,23 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
   const highlightMirrorRef = useRef<HTMLDivElement | null>(null);
   const advancedSettingsRef = useRef<HTMLDivElement | null>(null);
   const nodeUrlInputRef = useRef<HTMLInputElement | null>(null);
+  const outputSectionRef = useRef<HTMLDivElement | null>(null);
   const uploadSectionRef = useRef<HTMLDivElement | null>(null);
   const scriptEditorRef = useRef<HTMLDivElement | null>(null);
   const consentCardRef = useRef<HTMLDivElement | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+  const unmountAbortRef = useRef<AbortController>(new AbortController());
+  const activePollLoopJobIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    unmountAbortRef.current = new AbortController();
+    return () => {
+      isMountedRef.current = false;
+      unmountAbortRef.current.abort();
+      activePollLoopJobIdRef.current = null;
+    };
+  }, []);
 
   const liveActivity = useLiveActivityState();
   const currentLangConfig = CLONING_LANGUAGES[selectedLang];
@@ -226,7 +351,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
     [savedVoices, selectedSavedVoiceId]
   );
 
-  // Live emotion tag parsing, tokenizing, and chunk preview (matches 300-char server chunking)
+  // Live emotion tag parsing, tokenizing, and coalesced chunk preview (matches 420-char server chunking)
   const liveTokens = useMemo(() => tokenizeScriptForLiveEditor(inputText), [inputText]);
   const parsedScript = useMemo(() => parseEmotionTaggedScript(inputText), [inputText]);
   const previewChunks = useMemo(
@@ -379,7 +504,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
       setLastReferenceSourceType('studio_sample');
       setSaveVoiceFeedback(null);
       setReferenceTranscript(
-        parseEmotionTaggedScript(CLONING_LANGUAGES[lang].sampleTexts[0].text).spokenText
+        data.analysis.detectedSpokenLanguage?.transcriptExcerpt || ''
       );
       if (selectedLang !== lang) {
         setSelectedLang(lang);
@@ -554,44 +679,446 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
     }
   }, [localEndpointUrl]);
 
-  const lastCloneStorageKey = `voicelab_last_clone_result_v1_${user?.uid || 'guest'}`;
+  const historyStorageKey = `voicelab_clone_history_v2_${user?.uid || 'guest'}`;
+  const legacyCloneStorageKey = `voicelab_last_clone_result_v1_${user?.uid || 'guest'}`;
 
   useEffect(() => {
     let cancelled = false;
+    const nowMs = Date.now();
+    let localSeed: VoiceCloneResult[] = [];
     try {
-      const raw = window.localStorage.getItem(lastCloneStorageKey);
-      if (!raw) {
-        setCloneResult(null);
-        return;
+      const rawV2 = window.localStorage.getItem(historyStorageKey);
+      if (rawV2) {
+        const parsedV2 = JSON.parse(rawV2);
+        if (Array.isArray(parsedV2)) {
+          localSeed = parsedV2 as VoiceCloneResult[];
+        }
       }
-      const parsed = JSON.parse(raw) as VoiceCloneResult;
-      if (parsed && parsed.jobId && parsed.wavUrl) {
-        fetch(parsed.wavUrl, { method: 'HEAD' })
-          .then((res) => {
-            if (!cancelled && res.ok) {
-              setCloneResult(parsed);
-            } else if (!cancelled) {
-              window.localStorage.removeItem(lastCloneStorageKey);
-            }
-          })
-          .catch(() => {});
+      if (localSeed.length === 0) {
+        const rawLegacy = window.localStorage.getItem(legacyCloneStorageKey);
+        if (rawLegacy) {
+          const parsedLegacy = JSON.parse(rawLegacy) as VoiceCloneResult;
+          if (parsedLegacy && parsedLegacy.jobId && parsedLegacy.wavUrl) {
+            localSeed = [parsedLegacy];
+          }
+        }
       }
     } catch {
-      // Ignore storage parse errors
+      localSeed = [];
     }
+
+    const normalizedLocal = normalizeGeneratedHistoryList(localSeed, nowMs);
+    if (!cancelled) {
+      setGeneratedHistory(normalizedLocal);
+    }
+
+    // Hydrate authoritative, disk-verified, 24h-pruned history (max 6: 1 top + 5 below) from server
+    fetchApiJson<{ items: VoiceCloneResult[] }>('/api/clone/history')
+      .then((resp) => {
+        if (cancelled) return;
+        const serverItems = Array.isArray(resp?.items) ? resp.items : [];
+        const normalizedServer = normalizeGeneratedHistoryList(serverItems, Date.now());
+        setGeneratedHistory(normalizedServer);
+        try {
+          if (normalizedServer.length > 0) {
+            window.localStorage.setItem(historyStorageKey, JSON.stringify(normalizedServer));
+          } else {
+            window.localStorage.removeItem(historyStorageKey);
+          }
+          window.localStorage.removeItem(legacyCloneStorageKey);
+        } catch {
+          // Ignore storage quota errors
+        }
+      })
+      .catch(() => {
+        // Fallback: validate local cached URLs if server history check temporarily failed
+        if (normalizedLocal.length > 0) {
+          Promise.all(
+            normalizedLocal.map(async (item) => {
+              try {
+                const res = await fetch(item.wavUrl, { method: 'HEAD' });
+                return res.ok ? item : null;
+              } catch {
+                return null;
+              }
+            })
+          ).then((checked) => {
+            if (cancelled) return;
+            const validItems = normalizeGeneratedHistoryList(
+              checked.filter((x): x is VoiceCloneResult => x !== null)
+            );
+            setGeneratedHistory(validItems);
+          });
+        }
+      });
+
     return () => {
       cancelled = true;
     };
-  }, [lastCloneStorageKey]);
+  }, [historyStorageKey, legacyCloneStorageKey]);
 
   useEffect(() => {
-    if (!cloneResult) return;
     try {
-      window.localStorage.setItem(lastCloneStorageKey, JSON.stringify(cloneResult));
+      if (generatedHistory.length > 0) {
+        window.localStorage.setItem(historyStorageKey, JSON.stringify(generatedHistory));
+      } else {
+        window.localStorage.removeItem(historyStorageKey);
+      }
     } catch {
       // Ignore storage quota errors
     }
-  }, [cloneResult, lastCloneStorageKey]);
+  }, [generatedHistory, historyStorageKey]);
+
+  // Automatic 24-hour expiry sweep on the client every 60 seconds
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setHistoryNowMs(now);
+      setGeneratedHistory((prev) => {
+        const next = normalizeGeneratedHistoryList(prev, now);
+        return next.length === prev.length ? prev : next;
+      });
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('voicelab_selected_lang_v1', selectedLang);
+      if (inputText && inputText.trim().length > 0) {
+        window.localStorage.setItem(`voicelab_script_draft_v1_${selectedLang}`, inputText);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [selectedLang, inputText]);
+
+  const activeCloneJobStorageKey = `voicelab_active_clone_job_v1_${user?.uid || 'guest'}`;
+  const guestActiveCloneJobStorageKey = 'voicelab_active_clone_job_v1_guest';
+
+  const persistActiveCloneJob = (job: ActivePendingCloneJob | null) => {
+    try {
+      if (job) {
+        window.localStorage.setItem(activeCloneJobStorageKey, JSON.stringify(job));
+      } else {
+        window.localStorage.removeItem(activeCloneJobStorageKey);
+        window.localStorage.removeItem(guestActiveCloneJobStorageKey);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const readStoredActiveCloneJob = (): ActivePendingCloneJob | null => {
+    try {
+      const raw =
+        window.localStorage.getItem(activeCloneJobStorageKey) ||
+        window.localStorage.getItem(guestActiveCloneJobStorageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as ActivePendingCloneJob;
+      if (!parsed?.jobId) return null;
+      if (Date.now() - (parsed.createdAtMs || 0) >= GENERATED_HISTORY_TTL_MS) {
+        persistActiveCloneJob(null);
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
+
+  const applyCompletedCloneResult = (resObj: VoiceCloneResult, previewText?: string) => {
+    const completedNowMs = resObj.createdAtMs || Date.now();
+    const completedItem: VoiceCloneResult = {
+      ...resObj,
+      createdAtMs: completedNowMs,
+      expiresAtMs: resObj.expiresAtMs || completedNowMs + GENERATED_HISTORY_TTL_MS,
+      spokenTextPreview:
+        resObj.spokenTextPreview ||
+        String(previewText || '')
+          .replace(/\[[^\]]+\]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 140)
+    };
+    setHistoryNowMs(Date.now());
+    setGeneratedHistory((prev) => normalizeGeneratedHistoryList([completedItem, ...prev], Date.now()));
+    setActivePipelineStep(PIPELINE_A_STEPS.length - 1);
+    window.setTimeout(() => {
+      outputSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
+  const monitorResumedBackendJob = async (
+    jobMeta: ActivePendingCloneJob,
+    initialOpSnapshot?: ServerCloneJobSnapshot['operation']
+  ) => {
+    if (!jobMeta.jobId || activePollLoopJobIdRef.current === jobMeta.jobId) return;
+    activePollLoopJobIdRef.current = jobMeta.jobId;
+    persistActiveCloneJob(jobMeta);
+
+    const langCfg = CLONING_LANGUAGES[jobMeta.language] || CLONING_LANGUAGES.bn;
+    const reuseExisting =
+      liveActivity.primaryOperation &&
+      liveActivity.primaryOperation.status === 'running' &&
+      jobMeta.operationId &&
+      liveActivity.primaryOperation.operationId === jobMeta.operationId
+        ? liveActivity.primaryOperation
+        : null;
+
+    const op = reuseExisting
+      ? {
+          operationId: reuseExisting.operationId,
+          signal:
+            getOperationAbortSignal(reuseExisting.operationId) || new AbortController().signal,
+          isStale: () => !isMountedRef.current
+        }
+      : startOperation({
+          operationId: jobMeta.operationId || undefined,
+          feature: 'voice-cloning',
+          title: `${langCfg.englishName} (${langCfg.nativeName}) Background Synthesis`,
+          stages: [
+            'Parsing emotion tags & verifying genuine cloning capability',
+            'Synthesizing voice chunks conditioned on reference audio',
+            'Finalizing studio WAV/MP3 loudness & anti-clipping mastering',
+            'Computing 3072-D & 16-D audio embeddings',
+            'Running single-pass ASR back-transcription & zero-literal-tag check'
+          ],
+          initialProgressPct: initialOpSnapshot?.progressPct ?? null,
+          progressSource: initialOpSnapshot?.progressSource || 'indeterminate-inference',
+          timeoutMs: 60 * 60 * 1000,
+          canCancel: true
+        });
+
+    if (initialOpSnapshot) {
+      updateOperationStage(op.operationId, {
+        stageIndex: initialOpSnapshot.stageIndex,
+        stageLabel: initialOpSnapshot.stageLabel || 'Resuming background voice generation...',
+        stageDetail: initialOpSnapshot.stageDetail,
+        progressPct: initialOpSnapshot.progressPct,
+        progressSource: initialOpSnapshot.progressSource,
+        completedUnits: initialOpSnapshot.completedUnits,
+        totalUnits: initialOpSnapshot.totalUnits
+      });
+      if (typeof initialOpSnapshot.stageIndex === 'number') {
+        setActivePipelineStep(initialOpSnapshot.stageIndex);
+      }
+    }
+
+    setIsGenerating(true);
+    setGenerationError(null);
+    const stopStream = connectBackendOperationStream(jobMeta.operationId || op.operationId);
+
+    const onExplicitCancel = () => {
+      persistActiveCloneJob(null);
+      fetchApiJson(`/api/voice-clone/jobs/${encodeURIComponent(jobMeta.jobId)}/cancel`, {
+        method: 'POST'
+      }).catch(() => {});
+    };
+    op.signal.addEventListener('abort', onExplicitCancel, { once: true });
+
+    try {
+      let transientErrors = 0;
+      while (isMountedRef.current && !op.signal.aborted && !unmountAbortRef.current.signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const delayMs = transientErrors > 0 ? Math.min(5000, 1600 + transientErrors * 900) : 1600;
+          const t = window.setTimeout(resolve, delayMs);
+          const wake = () => {
+            window.clearTimeout(t);
+            resolve();
+          };
+          unmountAbortRef.current.signal.addEventListener('abort', wake, { once: true });
+          op.signal.addEventListener('abort', wake, { once: true });
+        });
+
+        if (!isMountedRef.current || op.signal.aborted || unmountAbortRef.current.signal.aborted) {
+          break;
+        }
+
+        try {
+          const pollResp = await fetchApiJson<ServerCloneJobSnapshot>(
+            `/api/voice-clone/jobs/${encodeURIComponent(jobMeta.jobId)}`,
+            {
+              method: 'GET',
+              signal: unmountAbortRef.current.signal
+            }
+          );
+          transientErrors = 0;
+
+          if (pollResp.operation && pollResp.status === 'running') {
+            updateOperationStage(op.operationId, {
+              stageIndex: pollResp.operation.stageIndex,
+              stageLabel: pollResp.operation.stageLabel,
+              stageDetail: pollResp.operation.stageDetail,
+              progressPct: pollResp.operation.progressPct,
+              progressSource: pollResp.operation.progressSource,
+              completedUnits: pollResp.operation.completedUnits,
+              totalUnits: pollResp.operation.totalUnits
+            });
+            if (typeof pollResp.operation.stageIndex === 'number') {
+              setActivePipelineStep(pollResp.operation.stageIndex);
+            }
+          }
+
+          if (pollResp.status === 'succeeded' && pollResp.result) {
+            persistActiveCloneJob(null);
+            applyCompletedCloneResult(pollResp.result, pollResp.spokenTextPreview || jobMeta.spokenTextPreview);
+            const matchPct =
+              pollResp.result.qualityControlReport.separatedMetrics.asrTranscriptAccuracy
+                .characterMatchRatePct;
+            completeOperation(
+              op.operationId,
+              `${langCfg.englishName} speech ready (${pollResp.result.outputDurationSec}s · ${pollResp.result.chunkCount} chunk${pollResp.result.chunkCount === 1 ? '' : 's'} · ${matchPct !== null ? `${matchPct}% ASR match` : '0-Quota Mode 2'})`
+            );
+            onActivityComplete?.({
+              languageLabel: `${langCfg.englishName} (${langCfg.nativeName})`,
+              downloadUrl: `${pollResp.result.wavUrl}?download=1`,
+              downloadFilename: `voicelab_${pollResp.result.language}_${pollResp.result.jobId}.wav`
+            });
+            break;
+          }
+
+          if (pollResp.status === 'failed') {
+            persistActiveCloneJob(null);
+            const errMsg = pollResp.error || 'Voice cloning pipeline failed.';
+            setGenerationError(errMsg);
+            failOperation(op.operationId, errMsg);
+            break;
+          }
+
+          if (pollResp.status === 'cancelled') {
+            persistActiveCloneJob(null);
+            break;
+          }
+        } catch (pollErr: any) {
+          if (pollErr?.name === 'AbortError' || !isMountedRef.current) break;
+          const msg = String(pollErr?.message || '');
+          const isMissing =
+            msg.includes('JOB_NOT_FOUND') ||
+            msg.toLowerCase().includes('not found or expired') ||
+            msg.includes('JOB_FORBIDDEN');
+          if (isMissing) {
+            persistActiveCloneJob(null);
+            break;
+          }
+          transientErrors += 1;
+          if (transientErrors >= 20) {
+            const timeoutErr = 'Lost connection while monitoring background voice job. Refresh to check again.';
+            setGenerationError(timeoutErr);
+            failOperation(op.operationId, timeoutErr);
+            break;
+          }
+        }
+      }
+    } finally {
+      op.signal.removeEventListener('abort', onExplicitCancel);
+      stopStream();
+      if (activePollLoopJobIdRef.current === jobMeta.jobId) {
+        activePollLoopJobIdRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsGenerating(false);
+      }
+    }
+  };
+
+  // Automatically recover any in-progress or recently completed background job after reload/re-entry
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await ensureSessionInitialized(false);
+      if (cancelled || !isMountedRef.current) return;
+
+      const localPending = readStoredActiveCloneJob();
+      try {
+        const listResp = await fetchApiJson<{ jobs: ServerCloneJobSnapshot[] }>(
+          '/api/voice-clone/jobs'
+        );
+        if (cancelled || !isMountedRef.current) return;
+
+        const jobs = Array.isArray(listResp?.jobs) ? listResp.jobs : [];
+        const runningJob = jobs.find((j) => j.status === 'running');
+        if (runningJob) {
+          const lang: CloningLanguageCode =
+            runningJob.language === 'bn' || runningJob.language === 'hi' || runningJob.language === 'en'
+              ? runningJob.language
+              : selectedLang;
+          if (lang !== selectedLang) {
+            setSelectedLang(lang);
+          }
+          void monitorResumedBackendJob(
+            {
+              jobId: runningJob.jobId,
+              operationId: runningJob.operationId,
+              language: lang,
+              spokenTextPreview: runningJob.spokenTextPreview,
+              savedVoiceId: runningJob.savedVoiceId,
+              audioQuality: runningJob.audioQuality,
+              createdAtMs: runningJob.createdAtMs || Date.now()
+            },
+            runningJob.operation
+          );
+          return;
+        }
+
+        // Check if local pending job finished or failed while user was away
+        if (localPending) {
+          const matchedFromList = jobs.find((j) => j.jobId === localPending.jobId);
+          const targetJob =
+            matchedFromList ||
+            (await fetchApiJson<ServerCloneJobSnapshot>(
+              `/api/voice-clone/jobs/${encodeURIComponent(localPending.jobId)}`
+            ).catch(() => null));
+
+          if (cancelled || !isMountedRef.current) return;
+          if (targetJob?.status === 'running') {
+            void monitorResumedBackendJob(localPending, targetJob.operation);
+            return;
+          }
+          persistActiveCloneJob(null);
+          if (targetJob?.status === 'succeeded' && targetJob.result) {
+            applyCompletedCloneResult(
+              targetJob.result,
+              targetJob.spokenTextPreview || localPending.spokenTextPreview
+            );
+            return;
+          }
+          if (targetJob?.status === 'failed' && targetJob.error) {
+            setGenerationError(
+              `Previous background job could not finish: ${targetJob.error}`
+            );
+            return;
+          }
+        }
+      } catch {
+        // Fallback: check single pending job directly if jobs list endpoint temporarily errored
+        if (localPending && !cancelled && isMountedRef.current) {
+          try {
+            const direct = await fetchApiJson<ServerCloneJobSnapshot>(
+              `/api/voice-clone/jobs/${encodeURIComponent(localPending.jobId)}`
+            );
+            if (cancelled || !isMountedRef.current) return;
+            if (direct.status === 'running') {
+              void monitorResumedBackendJob(localPending, direct.operation);
+            } else {
+              persistActiveCloneJob(null);
+              if (direct.status === 'succeeded' && direct.result) {
+                applyCompletedCloneResult(direct.result, localPending.spokenTextPreview);
+              } else if (direct.status === 'failed' && direct.error) {
+                setGenerationError(`Previous background job could not finish: ${direct.error}`);
+              }
+            }
+          } catch {
+            // Keep localPending for retry on next load unless explicitly expired
+          }
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user?.uid]);
 
   useEffect(() => {
     if (!user?.uid) return;
@@ -871,10 +1398,10 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
     setGenerationError(null);
     setActivePipelineStep(0);
 
-    // Allow generous time for multi-chunk zero-shot CPU synthesis (up to 30 min)
+    // Allow generous time for multi-chunk zero-shot CPU synthesis (up to 60 min)
     const dynamicTimeoutMs = Math.max(
-      300_000,
-      Math.min(30 * 60 * 1000, Math.max(1, previewChunks.length) * 120_000)
+      600_000,
+      Math.min(60 * 60 * 1000, Math.max(1, previewChunks.length) * 180_000)
     );
 
     const op = startOperation({
@@ -897,10 +1424,6 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
       canCancel: true
     });
     const stopStream = connectBackendOperationStream(op.operationId);
-
-    const stepInterval = window.setInterval(() => {
-      setActivePipelineStep((prev) => (prev < PIPELINE_A_STEPS.length - 1 ? prev + 1 : prev));
-    }, 1200);
 
     let activeBackendJobId: string | null = null;
     const onAbortSignal = () => {
@@ -947,10 +1470,27 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
 
       if (!resObj && startData.jobId) {
         activeBackendJobId = startData.jobId;
+        activePollLoopJobIdRef.current = startData.jobId;
+        persistActiveCloneJob({
+          jobId: startData.jobId,
+          operationId: op.operationId,
+          language: selectedLang,
+          spokenTextPreview: inputText
+            .replace(/\[[^\]]+\]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 140),
+          savedVoiceId: activeSavedVoice ? activeSavedVoice.voiceId : null,
+          audioQuality,
+          createdAtMs: Date.now()
+        });
         let transientPollErrors = 0;
         let jobNotFoundRecoveries = 0;
 
         while (!resObj) {
+          if (!isMountedRef.current || unmountAbortRef.current.signal.aborted) {
+            return;
+          }
           if (op.signal.aborted || op.isStale()) {
             const abortErr = new Error('Voice cloning operation ended before completion.');
             abortErr.name = 'AbortError';
@@ -965,8 +1505,12 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
               resolve();
             };
             op.signal.addEventListener('abort', onWake, { once: true });
+            unmountAbortRef.current.signal.addEventListener('abort', onWake, { once: true });
           });
 
+          if (!isMountedRef.current || unmountAbortRef.current.signal.aborted) {
+            return;
+          }
           if (op.signal.aborted || op.isStale()) {
             const abortErr = new Error('Voice cloning operation ended before completion.');
             abortErr.name = 'AbortError';
@@ -1024,6 +1568,9 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
               throw cancelErr;
             }
           } catch (pollErr: any) {
+            if (!isMountedRef.current || unmountAbortRef.current.signal.aborted) {
+              return;
+            }
             if (pollErr?.name === 'AbortError' || op.signal.aborted || op.isStale()) {
               throw pollErr;
             }
@@ -1075,6 +1622,20 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
               }
               if (resumed.jobId) {
                 activeBackendJobId = resumed.jobId;
+                activePollLoopJobIdRef.current = resumed.jobId;
+                persistActiveCloneJob({
+                  jobId: resumed.jobId,
+                  operationId: op.operationId,
+                  language: selectedLang,
+                  spokenTextPreview: inputText
+                    .replace(/\[[^\]]+\]/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .slice(0, 140),
+                  savedVoiceId: activeSavedVoice ? activeSavedVoice.voiceId : null,
+                  audioQuality,
+                  createdAtMs: Date.now()
+                });
                 transientPollErrors = 0;
                 continue;
               }
@@ -1097,10 +1658,10 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
         throw new Error('Voice cloning did not return synthesized audio.');
       }
 
-      if (op.isStale()) return;
+      if (op.isStale() || !isMountedRef.current) return;
 
-      setCloneResult(resObj);
-      setActivePipelineStep(PIPELINE_A_STEPS.length - 1);
+      persistActiveCloneJob(null);
+      applyCompletedCloneResult(resObj, inputText);
       const matchPct =
         resObj.qualityControlReport.separatedMetrics.asrTranscriptAccuracy.characterMatchRatePct;
       completeOperation(
@@ -1143,6 +1704,10 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
         });
       }
     } catch (err: any) {
+      if (!isMountedRef.current || unmountAbortRef.current.signal.aborted) {
+        return;
+      }
+      persistActiveCloneJob(null);
       if (err?.name === 'AbortError' || op.isStale()) {
         // Check if abort came from timeout vs explicit user cancellation
         const timedOutMsg =
@@ -1163,32 +1728,59 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
     } finally {
       op.signal.removeEventListener('abort', onAbortSignal);
       stopStream();
-      clearInterval(stepInterval);
-      setIsGenerating(false);
+      if (activeBackendJobId && activePollLoopJobIdRef.current === activeBackendJobId) {
+        activePollLoopJobIdRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsGenerating(false);
+      }
     }
   };
 
-  const handleTrackAudioDownload = (format: 'WAV' | 'MP3', filename: string) => {
+  const handleAuthenticatedAudioDownload = async (
+    rawUrl: string,
+    format: 'WAV' | 'MP3',
+    filename: string
+  ) => {
     const op = startOperation({
       feature: 'export-download',
       title: `Export ${format} Audio`,
       stages: [
-        `Preparing ${format} audio stream (${filename})`,
-        'Starting browser file download'
+        `Fetching authenticated ${format} binary (${filename})`,
+        'Saving audio file to device'
       ],
-      initialProgressPct: 100,
+      initialProgressPct: 50,
       progressSource: 'task-steps',
       canCancel: false
     });
-    completeOperation(op.operationId, `Downloading ${filename}`);
+    try {
+      await downloadAuthenticatedAudioBlob(rawUrl, filename);
+      completeOperation(op.operationId, `Downloaded ${filename}`);
+    } catch (err: any) {
+      const msg = err?.message || `Failed to download ${filename}`;
+      failOperation(op.operationId, msg);
+      setGenerationError(msg);
+    }
   };
 
-  const handleDownloadGeneratedSrt = () => {
-    if (!cloneResult) return;
-    const srtSegments = buildSrtSegmentsFromVoiceClone(cloneResult);
+  const handleDeleteGeneratedHistoryItem = async (jobId: string) => {
+    setDeletingHistoryJobId(jobId);
+    try {
+      await fetchApiJson<{ ok: boolean }>(`/api/clone/history/${encodeURIComponent(jobId)}`, {
+        method: 'DELETE'
+      }).catch(() => {});
+      setGeneratedHistory((prev) => prev.filter((item) => item.jobId !== jobId));
+    } finally {
+      setDeletingHistoryJobId(null);
+    }
+  };
+
+  const handleDownloadGeneratedSrt = (targetResult: VoiceCloneResult | null = cloneResult) => {
+    if (!targetResult) return;
+    const srtSegments = buildSrtSegmentsFromVoiceClone(targetResult);
     if (srtSegments.length === 0) return;
     const srtText = `\uFEFF${formatSegmentsToSrtString(srtSegments)}`;
-    const filename = `voicelab_${cloneResult.language}_${cloneResult.jobId}.srt`;
+    const filename = `voicelab_${targetResult.language}_${targetResult.jobId}.srt`;
     const blob = new Blob([srtText], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -1197,7 +1789,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 
     const op = startOperation({
       feature: 'export-download',
@@ -1210,17 +1802,17 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
     completeOperation(op.operationId, `Exported ${filename} (${srtSegments.length} subtitle blocks)`);
   };
 
-  const handleOpenGeneratedInSrtStudio = () => {
-    if (!cloneResult || !onSendToSrtEditor) return;
-    const srtSegments = buildSrtSegmentsFromVoiceClone(cloneResult);
-    const langCfg = CLONING_LANGUAGES[cloneResult.language];
+  const handleOpenGeneratedInSrtStudio = (targetResult: VoiceCloneResult | null = cloneResult) => {
+    if (!targetResult || !onSendToSrtEditor) return;
+    const srtSegments = buildSrtSegmentsFromVoiceClone(targetResult);
+    const langCfg = CLONING_LANGUAGES[targetResult.language];
     onSendToSrtEditor({
-      fileName: `voicelab_${cloneResult.language}_${cloneResult.jobId}.wav`,
-      audioUrl: cloneResult.wavUrl,
-      languageCode: cloneResult.language,
+      fileName: `voicelab_${targetResult.language}_${targetResult.jobId}.wav`,
+      audioUrl: targetResult.wavUrl,
+      languageCode: targetResult.language,
       languageName: `${langCfg.englishName} (${langCfg.nativeName})`,
       scriptName: langCfg.scriptName,
-      durationSeconds: cloneResult.outputDurationSec,
+      durationSeconds: targetResult.outputDurationSec,
       segments: srtSegments
     });
   };
@@ -1340,6 +1932,497 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
         </div>
       </div>
 
+      {/* Pinned Top Generated Voice Output (Newest Always First) + Up to 5 Previous Below (Auto-Deletes >5 & After 24h) */}
+      <div ref={outputSectionRef} className="space-y-4">
+        {cloneResult && (
+          <div className="bg-[#12231D] border-2 border-[#16A36A]/70 rounded-2xl p-4 sm:p-5 space-y-4 shadow-lg shadow-[#0B1512]/60">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#16A36A] text-[10px] font-bold uppercase tracking-wider text-[#F4F8F5]">
+                    Latest Output · Top
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[11px] font-mono text-[#A2B5AA]">
+                    <Clock className="w-3 h-3 text-[#42D9A0]" />
+                    <span>{formatRemainingHoursLabel(cloneResult.expiresAtMs, historyNowMs)} · 24h Auto-Delete</span>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 min-w-0">
+                  <CheckCircle2 className="w-4 h-4 text-[#42D9A0] shrink-0" />
+                  <h3 className="text-sm sm:text-base font-bold text-[#F4F8F5] truncate">
+                    {CLONING_LANGUAGES[cloneResult.language].nativeName} Output Ready (
+                    {cloneResult.outputDurationSec}s · {cloneResult.chunkCount || 1} chunk
+                    {(cloneResult.chunkCount || 1) === 1 ? '' : 's'})
+                  </h3>
+                </div>
+                {cloneResult.spokenTextPreview && (
+                  <p
+                    className={`text-xs text-[#A2B5AA] truncate ${
+                      cloneResult.language === 'bn'
+                        ? 'font-bengali'
+                        : cloneResult.language === 'hi'
+                        ? 'font-hindi'
+                        : ''
+                    }`}
+                  >
+                    &ldquo;{cloneResult.spokenTextPreview}&rdquo;
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleAuthenticatedAudioDownload(
+                      cloneResult.wavUrl,
+                      'WAV',
+                      `voicelab_${cloneResult.language}_${cloneResult.jobId}.wav`
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>WAV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleAuthenticatedAudioDownload(
+                      cloneResult.mp3Url,
+                      'MP3',
+                      `voicelab_${cloneResult.language}_${cloneResult.jobId}.mp3`
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-semibold text-[#42D9A0] transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>MP3</span>
+                </button>
+                {cloneResult.chunks && cloneResult.chunks.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadGeneratedSrt(cloneResult)}
+                      title="Download aligned SubRip (.SRT) subtitles for this voiceover"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#16A36A]/50 text-xs font-semibold text-[#42D9A0] transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Captions className="w-3.5 h-3.5" />
+                      <span>.SRT</span>
+                    </button>
+                    {onSendToSrtEditor && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenGeneratedInSrtStudio(cloneResult)}
+                        title="Open audio & subtitles in Audio-to-SRT Studio for fine-tuning"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#19352A] hover:bg-[#16A36A]/30 border border-[#16A36A]/40 text-xs font-medium text-[#F4F8F5] transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <span>Edit SRT</span>
+                        <ArrowRight className="w-3.5 h-3.5 text-[#42D9A0]" />
+                      </button>
+                    )}
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteGeneratedHistoryItem(cloneResult.jobId)}
+                  disabled={deletingHistoryJobId === cloneResult.jobId}
+                  title="Delete this generated audio"
+                  className="p-1.5 rounded-lg bg-[#0B1512] hover:bg-red-950/70 border border-[#19352A] hover:border-red-500/40 text-[#A2B5AA] hover:text-red-300 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Audio Player */}
+            <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 space-y-2">
+              <audio
+                key={cloneResult.jobId}
+                controls
+                src={buildAuthenticatedMediaUrl(cloneResult.wavUrl)}
+                className="w-full h-9"
+              />
+              {cloneResult.audioEnhancementReport && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#A2B5AA] pt-1 border-t border-[#19352A]/70">
+                  <span className="text-[#42D9A0]">
+                    {cloneResult.audioEnhancementReport.qualityLabel}
+                  </span>
+                  <span>
+                    {Math.round(cloneResult.audioEnhancementReport.outputSampleRateHz / 1000)} kHz ·{' '}
+                    {cloneResult.audioEnhancementReport.outputIntegratedLufs} LUFS · Peak{' '}
+                    {cloneResult.audioEnhancementReport.outputTruePeakDb} dBTP · Pitch{' '}
+                    {cloneResult.audioEnhancementReport.outputPitchHz} Hz
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Emotion & Speaker Identity Verification Banner */}
+            {cloneResult.emotionTagReport && (
+              <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#F4F8F5] flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-[#42D9A0]" />
+                    <span>Emotion &amp; Speaker Consistency Verification</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-[#42D9A0]">
+                    {cloneResult.emotionTagReport.zeroLiteralTagsInAudioVerified
+                      ? '0 Literal Tags Spoken (Verified)'
+                      : 'Check Transcript'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#A2B5AA]">
+                  <span>
+                    Persona:{' '}
+                    <strong className="text-[#F4F8F5] font-mono">
+                      {cloneResult.speakerConditioningInfo.conditionedVoicePersona}
+                    </strong>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Tags Applied:{' '}
+                    <strong className="text-[#42D9A0] font-mono">
+                      {cloneResult.emotionTagReport.recognizedTagsUsed.length > 0
+                        ? cloneResult.emotionTagReport.recognizedTagsUsed.join(' ')
+                        : 'Neutral studio delivery'}
+                    </strong>
+                  </span>
+                  {cloneResult.emotionTagReport.pauseCount > 0 && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        Explicit Pauses:{' '}
+                        <strong className="text-[#F4F8F5] font-mono">
+                          {cloneResult.emotionTagReport.pauseCount} (
+                          {cloneResult.emotionTagReport.totalPauseDurationMs}ms)
+                        </strong>
+                      </span>
+                    </>
+                  )}
+                </div>
+                {cloneResult.emotionTagReport.honestCapabilityNote && (
+                  <p className="text-[11px] text-[#A2B5AA] leading-relaxed pt-1 border-t border-[#19352A]/60">
+                    {cloneResult.emotionTagReport.honestCapabilityNote}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Compact Summary Metrics Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
+                <div className="text-[11px] text-[#A2B5AA]">ASR Match</div>
+                <div className="font-mono tabular-nums font-semibold text-[#42D9A0]">
+                  {cloneResult.qualityControlReport.separatedMetrics.asrTranscriptAccuracy
+                    .characterMatchRatePct !== null
+                    ? `${cloneResult.qualityControlReport.separatedMetrics.asrTranscriptAccuracy.characterMatchRatePct}%`
+                    : '0 Quota (Mode 2)'}
+                </div>
+              </div>
+              <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
+                <div className="text-[11px] text-[#A2B5AA]">Spectral Match</div>
+                <div className="font-mono tabular-nums font-semibold text-[#F4F8F5]">
+                  {(
+                    cloneResult.qualityControlReport.separatedMetrics.spectralFeatureSimilarity
+                      .cosineSimilarity16D * 100
+                  ).toFixed(1)}
+                  %
+                </div>
+              </div>
+              <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
+                <div className="text-[11px] text-[#A2B5AA]">SNR / Pitch Shift</div>
+                <div className="font-mono tabular-nums font-semibold text-[#F4F8F5]">
+                  {
+                    cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality
+                      .estimatedSnrDb
+                  }{' '}
+                  dB · {cloneResult.acousticTransferMetrics.pitchShiftSemitonesApplied} st
+                </div>
+              </div>
+              <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
+                <div className="text-[11px] text-[#A2B5AA]">Clipped</div>
+                <div className="font-mono tabular-nums font-semibold text-[#42D9A0]">
+                  {
+                    cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality
+                      .clippedSamplesCount
+                  }{' '}
+                  samples
+                </div>
+              </div>
+            </div>
+
+            {/* Collapsible Per-Chunk Synthesis Breakdown */}
+            {cloneResult.chunks && cloneResult.chunks.length > 0 && (
+              <div className="border-t border-[#19352A] pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowChunkBreakdown((prev) => !prev)}
+                  className="w-full flex items-center justify-between text-xs text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer py-1"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-[#42D9A0]" />
+                    <span>
+                      Synthesized Chunk Breakdown ({cloneResult.chunks.length} chunk
+                      {cloneResult.chunks.length === 1 ? '' : 's'} · Deterministic Cache Enabled)
+                    </span>
+                  </span>
+                  {showChunkBreakdown ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </button>
+
+                {showChunkBreakdown && (
+                  <div className="mt-2 space-y-2 max-h-60 overflow-y-auto pr-1">
+                    {cloneResult.chunks.map((chk) => (
+                      <div
+                        key={chk.chunkId}
+                        className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 text-xs space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                          <span className="text-[#42D9A0] font-semibold">
+                            Chunk #{chk.chunkIndex + 1} ({chk.durationSec ?? 0}s · {chk.charCount}{' '}
+                            chars)
+                          </span>
+                          <span className="text-[#A2B5AA]">
+                            {chk.activeEmotionTags.length > 0
+                              ? chk.activeEmotionTags.join(' ')
+                              : '[neutral]'}{' '}
+                            · {chk.status.toUpperCase()}
+                          </span>
+                        </div>
+                        <div className={`text-[#F4F8F5] ${scriptFontClass}`}>
+                          {chk.spokenText}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Collapsible Detailed 5-Category Quality Report */}
+            <div className="border-t border-[#19352A] pt-2">
+              <button
+                type="button"
+                onClick={() => setShowDetailedMetrics((prev) => !prev)}
+                className="w-full flex items-center justify-between text-xs text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer py-1"
+              >
+                <span>
+                  Detailed Quality &amp; Speaker Verification Metrics (5 Categories)
+                </span>
+                {showDetailedMetrics ? (
+                  <ChevronUp className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </button>
+
+              {showDetailedMetrics && (
+                <div className="mt-3 space-y-2.5 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 space-y-0.5">
+                      <div className="text-[11px] font-mono text-[#42D9A0]">
+                        1. Speaker Conditioning &amp; Identity
+                      </div>
+                      <div className="text-[#F4F8F5] font-mono">
+                        {
+                          cloneResult.qualityControlReport.separatedMetrics
+                            .speakerIdentitySimilarity.statusLabel
+                        }
+                      </div>
+                    </div>
+
+                    <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 space-y-0.5">
+                      <div className="text-[11px] font-mono text-[#42D9A0]">
+                        2. General Audio Embedding (3072-D)
+                      </div>
+                      <div className="text-[#F4F8F5] font-mono">
+                        {cloneResult.qualityControlReport.separatedMetrics
+                          .generalAudioEmbeddingSimilarity.cosineSimilarity !== null
+                          ? `${(
+                              cloneResult.qualityControlReport.separatedMetrics
+                                .generalAudioEmbeddingSimilarity.cosineSimilarity * 100
+                            ).toFixed(2)}% (gemini-embedding-2)`
+                          : 'Unavailable'}
+                      </div>
+                    </div>
+
+                    <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 space-y-0.5">
+                      <div className="text-[11px] font-mono text-[#42D9A0]">
+                        3. Spectral Feature Cosine (16-D)
+                      </div>
+                      <div className="text-[#F4F8F5] font-mono">
+                        {(
+                          cloneResult.qualityControlReport.separatedMetrics
+                            .spectralFeatureSimilarity.cosineSimilarity16D * 100
+                        ).toFixed(2)}
+                        %
+                      </div>
+                    </div>
+
+                    <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 space-y-0.5">
+                      <div className="text-[11px] font-mono text-[#42D9A0]">
+                        4. Signal &amp; Studio Mastering Telemetry
+                      </div>
+                      <div className="text-[#F4F8F5] font-mono">
+                        {cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality.sampleRateHz} Hz ·{' '}
+                        {cloneResult.audioEnhancementReport
+                          ? `${cloneResult.audioEnhancementReport.outputIntegratedLufs} LUFS · `
+                          : ''}
+                        RMS{' '}
+                        {
+                          cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality
+                            .rmsLevelDb
+                        }{' '}
+                        dB · Peak{' '}
+                        {
+                          cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality
+                            .peakLevelDb
+                        }{' '}
+                        dB · Shift {cloneResult.acousticTransferMetrics.pitchShiftSemitonesApplied}{' '}
+                        st
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
+                    <div className="text-[11px] text-[#A2B5AA] mb-1">
+                      5. ASR Back-Transcription Verification (Clean Spoken Output):
+                    </div>
+                    <div
+                      className={`text-[#F4F8F5] ${
+                        cloneResult.language === 'bn'
+                          ? 'font-bengali'
+                          : cloneResult.language === 'hi'
+                          ? 'font-hindi'
+                          : ''
+                      }`}
+                    >
+                      {cloneResult.qualityControlReport.verifiedTranscriptBackcheck}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Up to 5 Previous Generated Voices Directly Below (Auto-Deletes >5 and After 24h) */}
+        {generatedHistory.length > 1 && (
+          <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-[#42D9A0] shrink-0" />
+                <h3 className="text-xs sm:text-sm font-semibold text-[#F4F8F5]">
+                  Previous Generated Voices ({Math.min(5, generatedHistory.length - 1)}/5 below)
+                </h3>
+              </div>
+              <span className="text-[11px] font-mono text-[#A2B5AA]">
+                Keeps up to 5 previous · Auto-deletes older or after 24h
+              </span>
+            </div>
+
+            <div className="divide-y divide-[#19352A]">
+              {generatedHistory.slice(1, 6).map((item, idx) => (
+                <div
+                  key={item.jobId}
+                  className="py-3 first:pt-1 last:pb-0 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-1 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#42D9A0]">
+                        #{idx + 2}
+                      </span>
+                      <span className="font-semibold text-[#F4F8F5]">
+                        {CLONING_LANGUAGES[item.language].nativeName} ({item.outputDurationSec}s)
+                      </span>
+                      <span className="text-[11px] font-mono text-[#A2B5AA]">
+                        {new Date(resolveResultTimestampMs(item)).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit'
+                        })}
+                      </span>
+                      <span className="text-[11px] font-mono text-[#42D9A0]/80">
+                        {formatRemainingHoursLabel(item.expiresAtMs, historyNowMs)}
+                      </span>
+                    </div>
+                    {item.spokenTextPreview && (
+                      <p
+                        className={`text-xs text-[#A2B5AA] truncate ${
+                          item.language === 'bn'
+                            ? 'font-bengali'
+                            : item.language === 'hi'
+                            ? 'font-hindi'
+                            : ''
+                        }`}
+                      >
+                        {item.spokenTextPreview}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+                    <audio
+                      key={item.jobId}
+                      controls
+                      src={buildAuthenticatedMediaUrl(item.wavUrl)}
+                      className="w-full sm:w-56 h-8"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleAuthenticatedAudioDownload(
+                          item.wavUrl,
+                          'WAV',
+                          `voicelab_${item.language}_${item.jobId}.wav`
+                        )
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-[11px] font-semibold text-[#F4F8F5] whitespace-nowrap cursor-pointer"
+                    >
+                      WAV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleAuthenticatedAudioDownload(
+                          item.mp3Url,
+                          'MP3',
+                          `voicelab_${item.language}_${item.jobId}.mp3`
+                        )
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-[11px] font-semibold text-[#42D9A0] whitespace-nowrap cursor-pointer"
+                    >
+                      MP3
+                    </button>
+                    {item.chunks && item.chunks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadGeneratedSrt(item)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#16A36A]/40 text-[11px] font-semibold text-[#42D9A0] whitespace-nowrap cursor-pointer"
+                      >
+                        .SRT
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteGeneratedHistoryItem(item.jobId)}
+                      disabled={deletingHistoryJobId === item.jobId}
+                      title="Delete this generated voice"
+                      className="p-1.5 rounded-lg bg-[#0B1512] hover:bg-red-950/70 border border-[#19352A] hover:border-red-500/40 text-[#A2B5AA] hover:text-red-300 cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Compact Language Selector Tabs */}
       <div className="grid grid-cols-3 gap-2.5">
         {(['bn', 'hi', 'en'] as CloningLanguageCode[]).map((langKey) => {
@@ -1418,7 +2501,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
             </p>
             <button
               type="button"
-              onClick={() => void signInWithGoogle()}
+              onClick={() => void signInWithGoogle().catch(() => {})}
               className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <LogIn className="w-3.5 h-3.5" />
@@ -1779,7 +2862,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
 
                 <audio
                   controls
-                  src={referenceAnalysis.previewUrl}
+                  src={buildAuthenticatedMediaUrl(referenceAnalysis.previewUrl)}
                   className="w-full h-9 rounded-lg"
                 />
 
@@ -1940,7 +3023,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => void signInWithGoogle()}
+                      onClick={() => void signInWithGoogle().catch(() => {})}
                       className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#19352A] text-xs font-medium text-[#42D9A0] cursor-pointer"
                     >
                       <LogIn className="w-3.5 h-3.5" />
@@ -2115,6 +3198,38 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                   </button>
                 ))}
               </div>
+
+              {selectedLang === 'bn' && (
+                <div className="pt-1.5 border-t border-[#19352A]/60 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] text-[#A2B5AA] font-bengali">বাংলা এক্সপ্রেশন ট্যাগ:</span>
+                    {[
+                      { token: '[আবেগপূর্ণ]', cls: 'bg-fuchsia-500/15 border-fuchsia-400/40 text-fuchsia-200' },
+                      { token: '[গভীর কণ্ঠে]', cls: 'bg-indigo-500/15 border-indigo-400/40 text-indigo-200' },
+                      { token: '[ধীরে বলুন]', cls: 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200' },
+                      { token: '[হালকা হাসি]', cls: 'bg-amber-500/15 border-amber-400/40 text-amber-200' },
+                      { token: '[রাগান্বিত]', cls: 'bg-rose-500/15 border-rose-400/40 text-rose-200' },
+                      { token: '[দুঃখের সুরে]', cls: 'bg-sky-500/15 border-sky-400/40 text-sky-200' },
+                      { token: '[স্বাভাবিক কথোপকথন]', cls: 'bg-slate-500/15 border-slate-400/40 text-slate-200' },
+                      { token: '[গল্প বলার ভঙ্গিতে]', cls: 'bg-teal-500/15 border-teal-400/40 text-teal-200' },
+                      { token: '[গুরুত্ব দিয়ে বলুন]', cls: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200' },
+                      { token: '[বিরতি]', cls: 'bg-zinc-500/15 border-zinc-400/40 text-zinc-200' }
+                    ].map((bnTag) => (
+                      <button
+                        key={bnTag.token}
+                        type="button"
+                        onClick={() => handleInsertEmotionTagAtCursor(bnTag.token)}
+                        className={`px-2 py-0.5 rounded-md border text-[11px] font-bengali transition-transform active:scale-95 cursor-pointer ${bnTag.cls}`}
+                      >
+                        {bnTag.token}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-[#A2B5AA]/80 font-bengali">
+                    নোট: জিরো-শট কণ্ঠ পরিচিতি ঠিক রেখে প্রতিটি ট্যাগ অনুযায়ী বলার গতি, বিরতি ও ভঙ্গি প্রয়োগ করা হয়; ট্যাগগুলো কখনোই মুখে পড়ে শোনানো হয় না।
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* Live Syntax-Highlighted Script Editor (Overlay Mirror + Native Textarea) */}
@@ -2321,18 +3436,50 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                   <span>{scriptValidation.errorMessage}</span>
                 </div>
               ) : (
-                <div className="mt-1 flex items-center justify-between text-[11px] text-[#A2B5AA]">
-                  <span>
-                    Script Guard:{' '}
-                    <span className="text-[#42D9A0] font-medium">
-                      Valid {currentLangConfig.nativeName} ({currentLangConfig.scriptName}) ·
-                      Bracket tags excluded from speech
+                <div className="mt-1 space-y-1 text-[11px] text-[#A2B5AA]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>
+                      Script Guard:{' '}
+                      <span className="text-[#42D9A0] font-medium">
+                        Valid {currentLangConfig.nativeName} ({currentLangConfig.scriptName}) ·
+                        Bracket tags excluded from speech
+                      </span>
                     </span>
-                  </span>
-                  <span className="font-mono tabular-nums">
-                    bn:{scriptValidation.bengaliCharCount} · hi:{scriptValidation.hindiCharCount} ·
-                    en:{scriptValidation.latinCharCount}
-                  </span>
+                    <span className="font-mono tabular-nums shrink-0">
+                      bn:{scriptValidation.bengaliCharCount} · hi:{scriptValidation.hindiCharCount} ·
+                      en:{scriptValidation.latinCharCount}
+                    </span>
+                  </div>
+                  {previewChunks.length >= 4 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#A2B5AA]">
+                      <span>
+                        {localEndpointUrl.trim() ? (
+                          <>
+                            Est. Speed (Colab T4 / Local Node):{' '}
+                            <span className="text-[#42D9A0] font-mono font-semibold">
+                              ~{Math.max(10, previewChunks.length * 5)}s
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            Built-in Free Cloud (~{previewChunks.length} chunks): GPU burst ~
+                            {Math.max(15, previewChunks.length * 10)}s · Free CPU fallback ~
+                            {Math.max(2, Math.round((previewChunks.length * 90) / 60))}–
+                            {Math.max(3, Math.round((previewChunks.length * 140) / 60))} min (auto-saves chunks)
+                          </>
+                        )}
+                      </span>
+                      {!localEndpointUrl.trim() && (
+                        <button
+                          type="button"
+                          onClick={handleOpenMode2Setup}
+                          className="text-[#42D9A0] hover:underline font-medium cursor-pointer"
+                        >
+                          Use Free Colab T4 (~10x faster)
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -2347,10 +3494,10 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                 </span>
                 <span className="text-[11px] font-mono text-[#42D9A0]">
                   {audioQuality === 'standard'
-                    ? '24 kHz · Raw Neural Balance'
+                    ? '24 kHz · Pure Neural Identity'
                     : audioQuality === 'studio_plus'
-                    ? '48 kHz · Creator Broadcast Polish'
-                    : '48 kHz · Adaptive Studio Mastering'}
+                    ? '48 kHz · Clean Natural Presence'
+                    : '48 kHz · Natural Speaker Fidelity'}
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-2">
@@ -2359,17 +3506,17 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                     {
                       id: 'standard',
                       title: 'Standard',
-                      subtitle: '24 kHz · -17 LUFS'
+                      subtitle: '24 kHz · Raw Voice'
                     },
                     {
                       id: 'studio',
                       title: 'Studio',
-                      subtitle: '48 kHz · Recommended'
+                      subtitle: '48 kHz · Natural Fit'
                     },
                     {
                       id: 'studio_plus',
                       title: 'Studio Plus',
-                      subtitle: '48 kHz · Rich Presence'
+                      subtitle: '48 kHz · Clean Presence'
                     }
                   ] as const
                 ).map((mode) => {
@@ -2524,13 +3671,39 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                     </div>
 
                     {showColabGuide && (
-                      <div className="space-y-2 pt-1 border-t border-[#19352A] text-[11px] text-[#A2B5AA]">
+                      <div className="space-y-2.5 pt-1.5 border-t border-[#19352A] text-[11px] text-[#A2B5AA]">
+                        <div className="flex flex-wrap gap-1.5">
+                          <a
+                            href="https://huggingface.co/ai4bharat/IndicF5"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-[#42D9A0] font-medium"
+                          >
+                            1. Agree IndicF5 (HF)
+                          </a>
+                          <a
+                            href="https://huggingface.co/settings/tokens"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-[#42D9A0] font-medium"
+                          >
+                            2. Get Read Token
+                          </a>
+                          <a
+                            href="https://colab.research.google.com/#create=true"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#16A36A] hover:bg-[#16A36A]/90 text-[#F4F8F5] font-semibold"
+                          >
+                            3. Open Colab Notebook
+                          </a>
+                        </div>
                         <ol className="list-decimal list-inside space-y-1 text-[#F4F8F5]/90">
                           <li>
                             Open <span className="font-mono text-[#42D9A0]">colab.research.google.com</span> → Runtime → Change runtime type → <strong className="text-[#F4F8F5]">T4 GPU</strong> (Free).
                           </li>
                           <li>
-                            Copy the 1-Cell script above, paste it into a Colab cell, and run it.
+                            Click <strong className="text-[#F4F8F5]">Copy 1-Cell Colab Script</strong> above, paste it into a Colab cell, and run it (paste your free HuggingFace Read token when prompted).
                           </li>
                           <li>
                             Copy the printed <span className="font-mono text-[#42D9A0]">https://*.trycloudflare.com</span> URL into the box above and click <strong className="text-[#F4F8F5]">Verify Node</strong>.
@@ -2544,10 +3717,11 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                   </div>
 
                   <div className="text-[11px] text-[#A2B5AA] bg-[#12231D] border border-[#19352A] rounded-lg p-2.5 leading-relaxed">
-                    Speaker identity, pitch contour, accent, and vocal personality are preserved directly
-                    by Mode 2 neural weights (0 semitone shift). Studio and Studio Plus apply adaptive
-                    48 kHz noise cleanup, boxy-room EQ refinement, gentle de-essing, comfort-tone chunk
-                    crossfades, and 2-pass linear EBU R128 loudness mastering.
+                    Speaker identity, pitch contour, vocal texture, accent, and natural human breathing are
+                    preserved directly by Mode 2 neural weights (0 semitone shift). Studio and Studio Plus
+                    prioritize natural human likeness with 48 kHz oversampling, speaker-anchored tonal
+                    balance, room-tone chunk crossfades, and linear EBU R128 loudness mastering without
+                    harsh gating or generic AI voice polish.
                   </div>
                 </div>
               )}
@@ -2690,367 +3864,72 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
                   </button>
 
                   {isGenerating && (
-                    <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 text-xs font-mono text-[#42D9A0] space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate">
-                          {activeCloneOp?.currentStage || PIPELINE_A_STEPS[activePipelineStep]}
-                        </span>
-                        <span className="tabular-nums shrink-0 ml-2">
-                          {activeCloneOp?.progressPct !== null &&
-                          activeCloneOp?.progressPct !== undefined
-                            ? `${activeCloneOp.progressPct}%`
-                            : `${activePipelineStep + 1}/${PIPELINE_A_STEPS.length}`}
-                        </span>
-                      </div>
-                      {activeCloneOp?.progressPct !== null &&
-                        activeCloneOp?.progressPct !== undefined && (
-                          <div className="w-full h-1.5 bg-[#12231D] rounded-full overflow-hidden">
-                            <div
-                              className="h-full bg-[#16A36A] transition-all duration-300"
-                              style={{ width: `${activeCloneOp.progressPct}%` }}
-                            />
-                          </div>
-                        )}
+                    <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 text-xs font-mono text-[#42D9A0] space-y-2">
+                      {(() => {
+                        const activeStageIdx = activeCloneOp?.stages
+                          ? activeCloneOp.stages.findIndex((s) => s.status === 'active')
+                          : -1;
+                        const liveStepIdx =
+                          activeStageIdx >= 0
+                            ? Math.min(PIPELINE_A_STEPS.length - 1, activeStageIdx)
+                            : activePipelineStep;
+                        const hasUnits =
+                          typeof activeCloneOp?.completedUnits === 'number' &&
+                          typeof activeCloneOp?.totalUnits === 'number' &&
+                          activeCloneOp.totalUnits > 0;
+                        return (
+                          <>
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="leading-snug break-words min-w-0">
+                                {activeCloneOp?.currentStage || PIPELINE_A_STEPS[liveStepIdx]}
+                              </span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="tabular-nums font-semibold">
+                                  {hasUnits
+                                    ? `${activeCloneOp?.completedUnits}/${activeCloneOp?.totalUnits} · `
+                                    : ''}
+                                  {activeCloneOp?.progressPct !== null &&
+                                  activeCloneOp?.progressPct !== undefined
+                                    ? `${activeCloneOp.progressPct}%`
+                                    : `Step ${liveStepIdx + 1}/${PIPELINE_A_STEPS.length}`}
+                                </span>
+                                {activeCloneOp?.canCancel && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      cancelOperation(
+                                        activeCloneOp.operationId,
+                                        'Voice cloning cancelled by user.'
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded bg-red-950/70 hover:bg-red-900 border border-red-500/40 text-[10px] text-red-200 cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {activeCloneOp?.progressPct !== null &&
+                              activeCloneOp?.progressPct !== undefined && (
+                                <div className="w-full h-1.5 bg-[#12231D] rounded-full overflow-hidden">
+                                  <div
+                                    className="h-full bg-[#16A36A] transition-all duration-300"
+                                    style={{ width: `${activeCloneOp.progressPct}%` }}
+                                  />
+                                </div>
+                              )}
+                            <div className="text-[11px] font-sans text-[#A2B5AA] leading-snug">
+                              প্রতিটি ছোট অংশ তৈরি হয়ে অটো-সেভ হচ্ছে — পেজ রিফ্রেশ বা অ্যাপ বন্ধ করলেও কাজ ব্যাকগ্রাউন্ডে চলতে থাকবে।
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
               );
             })()}
           </div>
-
-          {/* Output Audio Player, Emotion & Chunk Verification, & Quality Metrics */}
-          {cloneResult && (
-            <div className="bg-[#12231D] border border-[#16A36A]/50 rounded-2xl p-4 sm:p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <CheckCircle2 className="w-4 h-4 text-[#42D9A0] shrink-0" />
-                  <h3 className="text-sm sm:text-base font-bold text-[#F4F8F5] truncate">
-                    {CLONING_LANGUAGES[cloneResult.language].nativeName} Output Ready (
-                    {cloneResult.outputDurationSec}s · {cloneResult.chunkCount || 1} chunk
-                    {(cloneResult.chunkCount || 1) === 1 ? '' : 's'})
-                  </h3>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <a
-                    href={`${cloneResult.wavUrl}?download=1`}
-                    download={`voicelab_${cloneResult.language}_${cloneResult.jobId}.wav`}
-                    onClick={() =>
-                      handleTrackAudioDownload(
-                        'WAV',
-                        `voicelab_${cloneResult.language}_${cloneResult.jobId}.wav`
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] transition-colors whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>WAV</span>
-                  </a>
-                  <a
-                    href={`${cloneResult.mp3Url}?download=1`}
-                    download={`voicelab_${cloneResult.language}_${cloneResult.jobId}.mp3`}
-                    onClick={() =>
-                      handleTrackAudioDownload(
-                        'MP3',
-                        `voicelab_${cloneResult.language}_${cloneResult.jobId}.mp3`
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-semibold text-[#42D9A0] transition-colors whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>MP3</span>
-                  </a>
-                  {cloneResult.chunks && cloneResult.chunks.length > 0 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleDownloadGeneratedSrt}
-                        title="Download aligned SubRip (.SRT) subtitles for this voiceover"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#16A36A]/50 text-xs font-semibold text-[#42D9A0] transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <Captions className="w-3.5 h-3.5" />
-                        <span>.SRT</span>
-                      </button>
-                      {onSendToSrtEditor && (
-                        <button
-                          type="button"
-                          onClick={handleOpenGeneratedInSrtStudio}
-                          title="Open audio & subtitles in Audio-to-SRT Studio for fine-tuning"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#19352A] hover:bg-[#16A36A]/30 border border-[#16A36A]/40 text-xs font-medium text-[#F4F8F5] transition-colors whitespace-nowrap cursor-pointer"
-                        >
-                          <span>Edit SRT</span>
-                          <ArrowRight className="w-3.5 h-3.5 text-[#42D9A0]" />
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Audio Player */}
-              <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 space-y-2">
-                <audio controls src={cloneResult.wavUrl} className="w-full h-9" />
-                {cloneResult.audioEnhancementReport && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#A2B5AA] pt-1 border-t border-[#19352A]/70">
-                    <span className="text-[#42D9A0]">
-                      {cloneResult.audioEnhancementReport.qualityLabel}
-                    </span>
-                    <span>
-                      {Math.round(cloneResult.audioEnhancementReport.outputSampleRateHz / 1000)} kHz ·{' '}
-                      {cloneResult.audioEnhancementReport.outputIntegratedLufs} LUFS · Peak{' '}
-                      {cloneResult.audioEnhancementReport.outputTruePeakDb} dBTP · Pitch{' '}
-                      {cloneResult.audioEnhancementReport.outputPitchHz} Hz
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {/* Emotion & Speaker Identity Verification Banner */}
-              {cloneResult.emotionTagReport && (
-                <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 text-xs space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-[#F4F8F5] flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5 text-[#42D9A0]" />
-                      <span>Emotion &amp; Speaker Consistency Verification</span>
-                    </span>
-                    <span className="font-mono text-[11px] text-[#42D9A0]">
-                      {cloneResult.emotionTagReport.zeroLiteralTagsInAudioVerified
-                        ? '0 Literal Tags Spoken (Verified)'
-                        : 'Check Transcript'}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#A2B5AA]">
-                    <span>
-                      Persona:{' '}
-                      <strong className="text-[#F4F8F5] font-mono">
-                        {cloneResult.speakerConditioningInfo.conditionedVoicePersona}
-                      </strong>
-                    </span>
-                    <span>·</span>
-                    <span>
-                      Tags Applied:{' '}
-                      <strong className="text-[#42D9A0] font-mono">
-                        {cloneResult.emotionTagReport.recognizedTagsUsed.length > 0
-                          ? cloneResult.emotionTagReport.recognizedTagsUsed.join(' ')
-                          : 'Neutral studio delivery'}
-                      </strong>
-                    </span>
-                    {cloneResult.emotionTagReport.pauseCount > 0 && (
-                      <>
-                        <span>·</span>
-                        <span>
-                          Explicit Pauses:{' '}
-                          <strong className="text-[#F4F8F5] font-mono">
-                            {cloneResult.emotionTagReport.pauseCount} (
-                            {cloneResult.emotionTagReport.totalPauseDurationMs}ms)
-                          </strong>
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Compact Summary Metrics Strip */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
-                  <div className="text-[11px] text-[#A2B5AA]">ASR Match</div>
-                  <div className="font-mono tabular-nums font-semibold text-[#42D9A0]">
-                    {cloneResult.qualityControlReport.separatedMetrics.asrTranscriptAccuracy
-                      .characterMatchRatePct !== null
-                      ? `${cloneResult.qualityControlReport.separatedMetrics.asrTranscriptAccuracy.characterMatchRatePct}%`
-                      : '0 Quota (Mode 2)'}
-                  </div>
-                </div>
-                <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
-                  <div className="text-[11px] text-[#A2B5AA]">Spectral Match</div>
-                  <div className="font-mono tabular-nums font-semibold text-[#F4F8F5]">
-                    {(
-                      cloneResult.qualityControlReport.separatedMetrics.spectralFeatureSimilarity
-                        .cosineSimilarity16D * 100
-                    ).toFixed(1)}
-                    %
-                  </div>
-                </div>
-                <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
-                  <div className="text-[11px] text-[#A2B5AA]">SNR / Pitch Shift</div>
-                  <div className="font-mono tabular-nums font-semibold text-[#F4F8F5]">
-                    {
-                      cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality
-                        .estimatedSnrDb
-                    }{' '}
-                    dB · {cloneResult.acousticTransferMetrics.pitchShiftSemitonesApplied} st
-                  </div>
-                </div>
-                <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
-                  <div className="text-[11px] text-[#A2B5AA]">Clipped</div>
-                  <div className="font-mono tabular-nums font-semibold text-[#42D9A0]">
-                    {
-                      cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality
-                        .clippedSamplesCount
-                    }{' '}
-                    samples
-                  </div>
-                </div>
-              </div>
-
-              {/* Collapsible Per-Chunk Synthesis Breakdown */}
-              {cloneResult.chunks && cloneResult.chunks.length > 0 && (
-                <div className="border-t border-[#19352A] pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowChunkBreakdown((prev) => !prev)}
-                    className="w-full flex items-center justify-between text-xs text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer py-1"
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5 text-[#42D9A0]" />
-                      <span>
-                        Synthesized Chunk Breakdown ({cloneResult.chunks.length} chunk
-                        {cloneResult.chunks.length === 1 ? '' : 's'} · Deterministic Cache Enabled)
-                      </span>
-                    </span>
-                    {showChunkBreakdown ? (
-                      <ChevronUp className="w-4 h-4" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4" />
-                    )}
-                  </button>
-
-                  {showChunkBreakdown && (
-                    <div className="mt-2 space-y-2 max-h-60 overflow-y-auto pr-1">
-                      {cloneResult.chunks.map((chk) => (
-                        <div
-                          key={chk.chunkId}
-                          className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 text-xs space-y-1"
-                        >
-                          <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
-                            <span className="text-[#42D9A0] font-semibold">
-                              Chunk #{chk.chunkIndex + 1} ({chk.durationSec ?? 0}s · {chk.charCount}{' '}
-                              chars)
-                            </span>
-                            <span className="text-[#A2B5AA]">
-                              {chk.activeEmotionTags.length > 0
-                                ? chk.activeEmotionTags.join(' ')
-                                : '[neutral]'}{' '}
-                              · {chk.status.toUpperCase()}
-                            </span>
-                          </div>
-                          <div className={`text-[#F4F8F5] ${scriptFontClass}`}>
-                            {chk.spokenText}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Collapsible Detailed 5-Category Quality Report */}
-              <div className="border-t border-[#19352A] pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowDetailedMetrics((prev) => !prev)}
-                  className="w-full flex items-center justify-between text-xs text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer py-1"
-                >
-                  <span>
-                    Detailed Quality &amp; Speaker Verification Metrics (5 Categories)
-                  </span>
-                  {showDetailedMetrics ? (
-                    <ChevronUp className="w-4 h-4" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4" />
-                  )}
-                </button>
-
-                {showDetailedMetrics && (
-                  <div className="mt-3 space-y-2.5 text-xs">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 space-y-0.5">
-                        <div className="text-[11px] font-mono text-[#42D9A0]">
-                          1. Speaker Conditioning &amp; Identity
-                        </div>
-                        <div className="text-[#F4F8F5] font-mono">
-                          {
-                            cloneResult.qualityControlReport.separatedMetrics
-                              .speakerIdentitySimilarity.statusLabel
-                          }
-                        </div>
-                      </div>
-
-                      <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 space-y-0.5">
-                        <div className="text-[11px] font-mono text-[#42D9A0]">
-                          2. General Audio Embedding (3072-D)
-                        </div>
-                        <div className="text-[#F4F8F5] font-mono">
-                          {cloneResult.qualityControlReport.separatedMetrics
-                            .generalAudioEmbeddingSimilarity.cosineSimilarity !== null
-                            ? `${(
-                                cloneResult.qualityControlReport.separatedMetrics
-                                  .generalAudioEmbeddingSimilarity.cosineSimilarity * 100
-                              ).toFixed(2)}% (gemini-embedding-2)`
-                            : 'Unavailable'}
-                        </div>
-                      </div>
-
-                      <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 space-y-0.5">
-                        <div className="text-[11px] font-mono text-[#42D9A0]">
-                          3. Spectral Feature Cosine (16-D)
-                        </div>
-                        <div className="text-[#F4F8F5] font-mono">
-                          {(
-                            cloneResult.qualityControlReport.separatedMetrics
-                              .spectralFeatureSimilarity.cosineSimilarity16D * 100
-                          ).toFixed(2)}
-                          %
-                        </div>
-                      </div>
-
-                      <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5 space-y-0.5">
-                        <div className="text-[11px] font-mono text-[#42D9A0]">
-                          4. Signal &amp; Studio Mastering Telemetry
-                        </div>
-                        <div className="text-[#F4F8F5] font-mono">
-                          {cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality.sampleRateHz} Hz ·{' '}
-                          {cloneResult.audioEnhancementReport
-                            ? `${cloneResult.audioEnhancementReport.outputIntegratedLufs} LUFS · `
-                            : ''}
-                          RMS{' '}
-                          {
-                            cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality
-                              .rmsLevelDb
-                          }{' '}
-                          dB · Peak{' '}
-                          {
-                            cloneResult.qualityControlReport.separatedMetrics.audioSignalQuality
-                              .peakLevelDb
-                          }{' '}
-                          dB · Shift {cloneResult.acousticTransferMetrics.pitchShiftSemitonesApplied}{' '}
-                          st
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="bg-[#0B1512] border border-[#19352A] rounded-lg p-2.5">
-                      <div className="text-[11px] text-[#A2B5AA] mb-1">
-                        5. ASR Back-Transcription Verification (Clean Spoken Output):
-                      </div>
-                      <div
-                        className={`text-[#F4F8F5] ${
-                          cloneResult.language === 'bn'
-                            ? 'font-bengali'
-                            : cloneResult.language === 'hi'
-                            ? 'font-hindi'
-                            : ''
-                        }`}
-                      >
-                        {cloneResult.qualityControlReport.verifiedTranscriptBackcheck}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>

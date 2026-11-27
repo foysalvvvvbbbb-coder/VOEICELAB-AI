@@ -19,6 +19,7 @@ import {
   db,
   googleProvider,
   handleFirestoreError,
+  IS_FIREBASE_CONFIGURED,
   OperationType
 } from '../firebase';
 import {
@@ -203,6 +204,16 @@ export interface AdminOverviewPayload {
     cachedChunkCount: number;
     totalTempStorageMb: number;
     activeRateBuckets: number;
+    storageRootSource?: 'env-override' | 'workspace-default';
+    personalCloud?: {
+      enabled: boolean;
+      configured: boolean;
+      reachable: boolean;
+      mode: 'local-first-with-cloud-sync' | 'local-only';
+      latencyMs: number | null;
+      lastCheckedAt: string | null;
+      detail: string;
+    };
   };
   recentSecurityEvents: Array<{
     timestamp: string;
@@ -411,9 +422,9 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, []);
 
   const refreshUserAccount = useCallback(async () => {
-    const current = auth.currentUser;
-    if (!current || !current.emailVerified) {
-      setRole(current ? 'user' : 'guest');
+    const current = IS_FIREBASE_CONFIGURED && auth ? auth.currentUser : null;
+    if (current && !current.emailVerified) {
+      setRole('user');
       setIsSuspended(false);
       setTokenBalance(0);
       setMyEntitlement(null);
@@ -422,26 +433,51 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       return;
     }
 
-    const me = await fetchApiJson<{
-      authenticated: boolean;
-      uid: string;
-      email: string;
-      isOwner: boolean;
-      role: 'owner' | 'user';
-      accountStatus: 'active' | 'suspended';
-      entitlement: UserEntitlementData;
-      tokenBalance: number;
-      tokenLedger: TokenLedgerEntryData[];
-      paymentRequests: PaymentRequestData[];
-    }>('/api/auth/me');
+    try {
+      const me = await fetchApiJson<{
+        authenticated: boolean;
+        uid: string;
+        email: string;
+        displayName?: string;
+        isOwner: boolean;
+        role: 'owner' | 'user';
+        accountStatus: 'active' | 'suspended';
+        entitlement: UserEntitlementData;
+        tokenBalance: number;
+        tokenLedger: TokenLedgerEntryData[];
+        paymentRequests: PaymentRequestData[];
+      }>('/api/auth/me');
 
-    // Role and ownership are verified exclusively by the backend API
-    setRole(me.isOwner ? 'owner' : 'user');
-    setIsSuspended(me.accountStatus === 'suspended');
-    setTokenBalance(Number(me.tokenBalance) || 0);
-    setMyEntitlement(me.entitlement || null);
-    setMyTokenLedger(Array.isArray(me.tokenLedger) ? me.tokenLedger : []);
-    setMyPaymentRequests(Array.isArray(me.paymentRequests) ? me.paymentRequests : []);
+      if (!current && me?.authenticated && me.uid && me.email) {
+        // Restore synthetic User object when server-bound HMAC session is active across cross-origin iframe refresh
+        setUser({
+          uid: me.uid,
+          email: me.email,
+          displayName: me.displayName || me.email.split('@')[0],
+          emailVerified: true,
+          photoURL: null
+        } as unknown as User);
+      }
+
+      // Role and ownership are verified exclusively by the backend API
+      setRole(me.isOwner ? 'owner' : 'user');
+      setIsSuspended(me.accountStatus === 'suspended');
+      setTokenBalance(Number(me.tokenBalance) || 0);
+      setMyEntitlement(me.entitlement || null);
+      setMyTokenLedger(Array.isArray(me.tokenLedger) ? me.tokenLedger : []);
+      setMyPaymentRequests(Array.isArray(me.paymentRequests) ? me.paymentRequests : []);
+    } catch (err) {
+      if (!current) {
+        setRole('guest');
+        setIsSuspended(false);
+        setTokenBalance(0);
+        setMyEntitlement(null);
+        setMyPaymentRequests([]);
+        setMyTokenLedger([]);
+        return;
+      }
+      throw err;
+    }
   }, []);
 
   useEffect(() => {
@@ -524,11 +560,7 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, []);
 
   const refreshSavedVoices = useCallback(async () => {
-    const current = auth.currentUser;
-    if (!current || !current.emailVerified) {
-      setSavedVoices([]);
-      return;
-    }
+    const current = IS_FIREBASE_CONFIGURED && auth ? auth.currentUser : null;
 
     setSavedVoicesLoading(true);
     try {
@@ -553,6 +585,9 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
             voices: [] as SavedVoiceProfile[]
           })),
         (async () => {
+          if (!current || !current.emailVerified) {
+            return [] as SavedVoiceProfile[];
+          }
           try {
             const snap = await getDocs(
               query(collection(db, 'savedVoices'), where('ownerUid', '==', current.uid))
@@ -611,7 +646,7 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       await Promise.all(
         firestoreDocs.map(async (fsVoice) => {
           firestoreIds.add(fsVoice.voiceId);
-          if (!serverIds.has(fsVoice.voiceId)) {
+          if (current && !serverIds.has(fsVoice.voiceId)) {
             try {
               const chunkSnap = await getDocs(
                 query(
@@ -646,19 +681,32 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, [mirrorSavedVoiceToFirestore]);
 
   useEffect(() => {
+    if (!IS_FIREBASE_CONFIGURED || !auth) {
+      setUser(null);
+      setRole('guest');
+      setAuthReady(true);
+      return;
+    }
     const unsubscribeAuth = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       setAuthError(null);
 
       if (!nextUser) {
-        setRole('guest');
-        setIsSuspended(false);
-        setTokenBalance(0);
-        setMyEntitlement(null);
-        setMyPaymentRequests([]);
-        setMyTokenLedger([]);
-        setSavedVoices([]);
-        setAuthReady(true);
+        try {
+          await refreshUserAccount();
+          void refreshSavedVoices();
+          void refreshPublicCatalog();
+        } catch {
+          setRole('guest');
+          setIsSuspended(false);
+          setTokenBalance(0);
+          setMyEntitlement(null);
+          setMyPaymentRequests([]);
+          setMyTokenLedger([]);
+          setSavedVoices([]);
+        } finally {
+          setAuthReady(true);
+        }
         return;
       }
 
@@ -723,17 +771,45 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err: any) {
-      const msg = err?.message || 'Google Sign-In cancelled or blocked by popup policy.';
+    if (!IS_FIREBASE_CONFIGURED || !auth) {
+      const msg =
+        'Firebase Authentication is not configured yet. Confirm Firebase setup to enable Google Sign-In and Cloud Saved Voices.';
       setAuthError(msg);
       throw new Error(msg);
     }
-  }, []);
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      if (cred.user) {
+        setUser(cred.user);
+        await refreshUserAccount();
+        void refreshSavedVoices();
+      }
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      let msg = err?.message || 'Google Sign-In cancelled or blocked by popup policy.';
+      if (code === 'auth/popup-blocked') {
+        msg =
+          'Google Sign-In পপ-আপ ব্রাউজার দ্বারা ব্লক করা হয়েছে। অনুগ্রহ করে ব্রাউজারে Pop-ups allow করুন অথবা অ্যাপটি নতুন ট্যাবে (Open in New Tab) খুলে সাইন ইন করুন।';
+      } else if (code === 'auth/unauthorized-domain') {
+        msg = `Current domain (${window.location.hostname}) is not yet in Firebase Authorized Domains. Add ${window.location.hostname} in Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        msg = 'Google Sign-In পপ-আপটি বন্ধ করা হয়েছে। আবার চেষ্টা করতে Sign in with Google বাটনে ক্লিক করুন।';
+      }
+      setAuthError(msg);
+      throw new Error(msg);
+    }
+  }, [refreshSavedVoices, refreshUserAccount]);
 
   const signOutUser = useCallback(async () => {
-    await signOut(auth);
+    try {
+      await fetchApiJson('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore network error during session unbind
+    }
+    if (IS_FIREBASE_CONFIGURED && auth) {
+      await signOut(auth).catch(() => {});
+    }
+    setUser(null);
     setRole('guest');
     setIsSuspended(false);
     setTokenBalance(0);

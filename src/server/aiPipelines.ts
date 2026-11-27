@@ -29,6 +29,8 @@ import {
   type RecognizedEmotionTagName,
   verifyZeroLiteralTagsInTranscript
 } from '../utils/emotionTagParser.ts';
+import { normalizeBengaliForTts } from '../utils/bengaliTextNormalizer.ts';
+import { resolveVoiceLabStoragePaths } from './storagePaths.ts';
 import {
   applyReferenceAcousticIdentityAndExport,
   type ChunkPauseTiming,
@@ -394,8 +396,18 @@ export async function analyzeReferenceVoiceLanguageAndIdentity(
     signalAnalysis.spectralWarmthRatio
   );
 
+  const mimeTypeResolved = signalAnalysis.mimeType.includes('mp3')
+    ? 'audio/mp3'
+    : signalAnalysis.mimeType.includes('ogg')
+    ? 'audio/ogg'
+    : signalAnalysis.mimeType.includes('flac')
+    ? 'audio/flac'
+    : 'audio/wav';
+
   const analysisModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
-  const deadlineMs = Date.now() + 18_000;
+  const deadlineMs = Date.now() + 16_000;
+  let quotaHit = false;
+  let partialLangResult: NonNullable<AudioSignalAnalysis['detectedSpokenLanguage']> | null = null;
 
   for (const modelName of analysisModels) {
     const remainingMs = deadlineMs - Date.now();
@@ -407,26 +419,20 @@ export async function analyzeReferenceVoiceLanguageAndIdentity(
           parts: [
             {
               inlineData: {
-                mimeType: signalAnalysis.mimeType.includes('mp3')
-                  ? 'audio/mp3'
-                  : signalAnalysis.mimeType.includes('ogg')
-                  ? 'audio/ogg'
-                  : signalAnalysis.mimeType.includes('flac')
-                  ? 'audio/flac'
-                  : 'audio/wav',
+                mimeType: mimeTypeResolved,
                 data: base64Audio
               }
             },
             {
               text: `Analyze this reference voice audio recording for a same-language voice cloning studio.
 1. Identify the spoken language ISO code ('bn' for Bengali/বাংলা, 'hi' for Hindi/हिन्दी, 'en' for English, or the actual ISO code if another language is spoken).
-2. Transcribe a short excerpt of what is spoken in its native script (do NOT translate).
+2. Transcribe the COMPLETE verbatim speech spoken in this recording in its native script (do NOT translate or omit words — zero-shot voice cloning uses this exact alignment transcript).
 3. Describe the speaker's vocal identity: vocal register, timbre/texture, speaking pace, and accent characteristics.`
             }
           ]
         },
         config: {
-          abortSignal: AbortSignal.timeout(Math.min(12_000, remainingMs)),
+          abortSignal: AbortSignal.timeout(Math.min(10_000, remainingMs)),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -445,7 +451,7 @@ export async function analyzeReferenceVoiceLanguageAndIdentity(
               },
               transcriptExcerpt: {
                 type: Type.STRING,
-                description: 'Verbatim transcript excerpt in original script'
+                description: 'Complete verbatim transcript in original script'
               },
               register: {
                 type: Type.STRING,
@@ -480,12 +486,11 @@ export async function analyzeReferenceVoiceLanguageAndIdentity(
 
       const parsed = JSON.parse((response.text ?? '{}').trim());
       const normCode = (parsed.languageCode || 'en').toLowerCase().slice(0, 2);
-
-      return {
+      const resultObj: NonNullable<AudioSignalAnalysis['detectedSpokenLanguage']> = {
         code: normCode,
         name: parsed.languageName || 'Detected Speech',
         confidence: parsed.confidence || 'High',
-        transcriptExcerpt: parsed.transcriptExcerpt || '',
+        transcriptExcerpt: (parsed.transcriptExcerpt || '').trim(),
         vocalIdentitySummary: {
           register: parsed.register || `${signalAnalysis.fundamentalFreqHz} Hz Fundamental Register`,
           timbre: parsed.timbre || 'Balanced harmonic vocal texture',
@@ -494,13 +499,75 @@ export async function analyzeReferenceVoiceLanguageAndIdentity(
           recommendedBasePersona: defaultPersona
         }
       };
+
+      if (resultObj.transcriptExcerpt.length > 0) {
+        return resultObj;
+      }
+      partialLangResult = resultObj;
+      break;
     } catch (err: any) {
       if (extractQuotaExhaustedInfo(err).isQuotaExhausted) {
-        // Stop immediately on 429 so we do not burn a second API call
+        quotaHit = true;
         break;
       }
-      // Try next analysis model
     }
+  }
+
+  // Fallback to dedicated gemini-3.5-transcribe when structured JSON failed or omitted transcriptExcerpt
+  if (!quotaHit && (!partialLangResult || !partialLangResult.transcriptExcerpt)) {
+    try {
+      const trResp = await ai.models.generateContent({
+        model: 'gemini-3.5-transcribe',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: mimeTypeResolved,
+                data: base64Audio
+              }
+            },
+            {
+              text: 'Transcribe the spoken audio verbatim in its original spoken language and native script. Output ONLY the spoken transcript text without translation.'
+            }
+          ]
+        },
+        config: {
+          abortSignal: AbortSignal.timeout(9000)
+        }
+      });
+      const transcriptText = extractPlainTextFromAsrResponse(trResp);
+      if (transcriptText) {
+        const inferredMeta = detectLanguageAndScriptFromText(transcriptText, 'auto');
+        if (partialLangResult) {
+          return {
+            ...partialLangResult,
+            transcriptExcerpt: transcriptText
+          };
+        }
+        return {
+          code: inferredMeta.code,
+          name: inferredMeta.name,
+          confidence: 'High (ASR)',
+          transcriptExcerpt: transcriptText,
+          vocalIdentitySummary: {
+            register: `${signalAnalysis.fundamentalFreqHz} Hz Fundamental Frequency (${signalAnalysis.pitchRangeHz[0]}–${signalAnalysis.pitchRangeHz[1]} Hz)`,
+            timbre:
+              signalAnalysis.spectralWarmthRatio > 1.6
+                ? 'Warm, resonant low-mid harmonic envelope'
+                : 'Crisp, articulate studio vocal presence',
+            pace: 'Natural rhythmic cadence',
+            accentNotes: `Verified via native ${inferredMeta.script} ASR`,
+            recommendedBasePersona: defaultPersona
+          }
+        };
+      }
+    } catch {
+      // Fall back cleanly to partial/acoustic result below
+    }
+  }
+
+  if (partialLangResult) {
+    return partialLangResult;
   }
 
   // Fallback to acoustic-only profile if audio analysis hits transient issue
@@ -665,49 +732,107 @@ export async function assertSafeNeuralNodeUrl(rawUrl: string): Promise<string> {
   return origin;
 }
 
+const SUBTLE_CHUNK_VOLUME_MAP: Record<RecognizedEmotionTagName, number> = {
+  whispering: -2.4,
+  softly: -1.4,
+  sad: -0.8,
+  calm: -0.4,
+  slowly: -0.2,
+  neutral: 0.0,
+  pause: 0.0,
+  serious: 0.2,
+  expressive: 0.4,
+  happy: 0.5,
+  confidently: 0.6,
+  excited: 0.8,
+  angry: 1.0,
+  shouting: 1.4
+};
+
+function shouldPreserveChunkRelativeGain(activeTags: RecognizedEmotionTagName[]): boolean {
+  return activeTags.some((t) => ['whispering', 'softly', 'sad', 'angry', 'shouting'].includes(t));
+}
+
+function buildChunkEmotionProsodyFilters(
+  activeTags: RecognizedEmotionTagName[],
+  options?: { skipTempoShaping?: boolean }
+): string[] {
+  if (!activeTags || activeTags.length === 0) return [];
+  if (activeTags.length === 1 && activeTags[0] === 'neutral') return [];
+
+  let tempo = 1.0;
+  let volumeDb = 0.0;
+  const tagSet = new Set(activeTags);
+
+  for (const tagName of activeTags) {
+    const spec = RECOGNIZED_EMOTION_TAGS[tagName];
+    if (spec) {
+      tempo *= spec.tempoMultiplier;
+    }
+    const mappedDb = SUBTLE_CHUNK_VOLUME_MAP[tagName] ?? 0;
+    if (Math.abs(mappedDb) > Math.abs(volumeDb) || volumeDb === 0) {
+      volumeDb = mappedDb;
+    }
+  }
+
+  tempo = Math.max(0.9, Math.min(1.05, Number(tempo.toFixed(3))));
+  volumeDb = Math.max(-2.6, Math.min(1.5, Number(volumeDb.toFixed(2))));
+
+  const filters: string[] = [];
+  if (!options?.skipTempoShaping && Math.abs(tempo - 1.0) >= 0.025) {
+    filters.push(`atempo=${tempo}`);
+  }
+
+  // Only subtle gentle intimacy soften for whisper/soft delivery — never harsh EQ shifts that change speaker identity
+  if (tagSet.has('whispering')) {
+    filters.push('highpass=f=75', 'equalizer=f=2800:t=q:w=1.0:g=-1.2');
+  } else if (tagSet.has('softly')) {
+    filters.push('equalizer=f=3600:t=q:w=1.1:g=-0.8');
+  }
+
+  if (Math.abs(volumeDb) >= 0.3) {
+    filters.push(`volume=${volumeDb}dB`);
+  }
+
+  if (filters.length === 0) return [];
+  filters.push('alimiter=limit=0.95:attack=5:release=50');
+  return filters;
+}
+
+function isCanonical24kMonoPcmWavBuffer(wavBuffer: Buffer): boolean {
+  if (wavBuffer.length < 44) return false;
+  if (wavBuffer.toString('ascii', 0, 4) !== 'RIFF' || wavBuffer.toString('ascii', 8, 12) !== 'WAVE') {
+    return false;
+  }
+  let offset = 12;
+  while (offset + 8 <= wavBuffer.length) {
+    const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
+    const chunkSize = wavBuffer.readUInt32LE(offset + 4);
+    const bodyStart = offset + 8;
+    if (bodyStart + chunkSize > wavBuffer.length) break;
+    if (chunkId === 'fmt ' && chunkSize >= 16) {
+      const audioFormat = wavBuffer.readUInt16LE(bodyStart);
+      const channels = wavBuffer.readUInt16LE(bodyStart + 2);
+      const sampleRate = wavBuffer.readUInt32LE(bodyStart + 4);
+      const bitsPerSample = wavBuffer.readUInt16LE(bodyStart + 14);
+      return audioFormat === 1 && channels === 1 && sampleRate === 24000 && bitsPerSample === 16;
+    }
+    offset = bodyStart + chunkSize + (chunkSize % 2);
+  }
+  return false;
+}
+
 /**
  * Applies bounded post-synthesis acoustic emotion shaping (tempo, dynamic volume, and whisper/shout
  * spectral filtering) to a single chunk WAV so emotion tags produce audible delivery differences
- * alongside Gemini neural style conditioning without altering speaker identity.
+ * without altering speaker identity. Skips spawning FFmpeg completely when no filters are required.
  */
 async function applyChunkEmotionProsodyShaping(
   wavPath: string,
   activeTags: RecognizedEmotionTagName[]
 ): Promise<void> {
-  if (!activeTags || activeTags.length === 0) return;
-
-  let tempo = 1.0;
-  let volumeDb = 0.0;
-  let isWhispering = false;
-  let isSoft = false;
-
-  for (const tagName of activeTags) {
-    const spec = RECOGNIZED_EMOTION_TAGS[tagName];
-    if (!spec) continue;
-    tempo *= spec.tempoMultiplier;
-    volumeDb += spec.volumeDeltaDb;
-    if (tagName === 'whispering') isWhispering = true;
-    if (tagName === 'softly') isSoft = true;
-  }
-
-  tempo = Math.max(0.86, Math.min(1.14, Number(tempo.toFixed(3))));
-  volumeDb = Math.max(-5.5, Math.min(3.5, Number(volumeDb.toFixed(2))));
-
-  const filters: string[] = [];
-  if (Math.abs(tempo - 1.0) >= 0.02) {
-    filters.push(`atempo=${tempo}`);
-  }
-  if (isWhispering) {
-    filters.push('highpass=f=220', 'equalizer=f=3200:t=q:w=1.0:g=2.5');
-  } else if (isSoft) {
-    filters.push('lowpass=f=6800');
-  }
-  if (Math.abs(volumeDb) >= 0.3) {
-    filters.push(`volume=${volumeDb}dB`);
-  }
-
+  const filters = buildChunkEmotionProsodyFilters(activeTags);
   if (filters.length === 0) return;
-  filters.push('alimiter=limit=0.95:attack=5:release=50');
 
   const shapedPath = `${wavPath}.shaped.wav`;
   try {
@@ -799,6 +924,7 @@ function computeDeterministicChunkCacheId(options: {
     .createHash('sha256')
     .update(
       JSON.stringify({
+        v: 5,
         refSha: options.referenceSha256,
         lang: options.language,
         endpoint: options.endpointOrigin,
@@ -861,6 +987,9 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
   modelCheckpoint: string;
   meanEcapaCosineSimilarity: number | null;
   chunkStatuses: VoiceCloneChunkStatus[];
+  modelInferenceMs: number;
+  chunkSynthesisMs: number[];
+  chunkConcatMs: number;
 }> {
   const {
     endpointOrigin,
@@ -878,6 +1007,8 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
     onProgress
   } = options;
 
+  const synthStartMs = Date.now();
+  const chunkSynthesisMs: number[] = [];
   const chunkCacheDir = path.join(outputDir, 'chunk_cache');
   await fs.promises.mkdir(chunkCacheDir, { recursive: true });
 
@@ -1004,9 +1135,13 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
       continue;
     }
 
+    const modelSpokenText =
+      language === 'bn' ? normalizeBengaliForTts(cleanSpokenText).normalizedText : cleanSpokenText;
+
     let chunkSucceeded = false;
     let lastChunkErr: Error | null = null;
     let rawBytesOut: Buffer | null = null;
+    const chunkCallStartMs = Date.now();
 
     for (let attempt = 1; attempt <= MAX_CHUNK_ATTEMPTS; attempt++) {
       if (abortSignal?.aborted) {
@@ -1024,15 +1159,15 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
           signal: abortSignal,
           body: JSON.stringify({
             language,
-            text: cleanSpokenText,
-            spokenText: cleanSpokenText,
+            text: modelSpokenText,
+            spokenText: modelSpokenText,
             chunkIndex: chunk.chunkIndex,
             totalChunks: chunk.totalChunks,
             activeEmotionTags: chunk.activeTags,
             emotionStyleDirective: chunk.combinedStyleDirective,
             referenceAudioBase64: referenceBase64,
             referenceAudioSha256: referenceSha256,
-            referenceTranscript: referenceTranscript || cleanSpokenText,
+            referenceTranscript: referenceTranscript || '',
             referencePitchHz
           })
         });
@@ -1114,6 +1249,7 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
 
       rawBytesOut = rawBytes;
       chunkSucceeded = true;
+      chunkSynthesisMs.push(Date.now() - chunkCallStartMs);
       break;
     }
 
@@ -1170,12 +1306,17 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
   }
 
   await Promise.all(backgroundWritePromises);
+  const modelInferenceMs = Date.now() - synthStartMs;
+  const concatStartMs = Date.now();
+  const chunkPreserveRelativeGain = chunks.map((c) => shouldPreserveChunkRelativeGain(c.activeTags));
   const concatInfo = await concatenateWavChunksWithCrossfade(
     chunkPaths,
     outputRawWavPath,
-    180,
-    chunkTimings
+    185,
+    chunkTimings,
+    chunkPreserveRelativeGain
   );
+  const chunkConcatMs = Date.now() - concatStartMs;
   for (const offset of concatInfo.chunkOffsets) {
     const statusEntry = chunkStatuses[offset.chunkIndex];
     if (statusEntry) {
@@ -1195,7 +1336,10 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
   return {
     modelCheckpoint,
     meanEcapaCosineSimilarity,
-    chunkStatuses
+    chunkStatuses,
+    modelInferenceMs,
+    chunkSynthesisMs,
+    chunkConcatMs
   };
 }
 
@@ -1206,7 +1350,10 @@ interface BuiltinZeroShotSpaceSpec {
   endpointPath: string;
   modelCheckpoint: string;
   sseTimeoutMs: number;
+  cpuMaxSubChunkChars?: number;
   isZeroGpuShared?: boolean;
+  handlesNativeSpeed?: boolean;
+  requiresRefTranscript?: boolean;
   buildPayload: (
     remoteRefPath: string,
     refTranscript: string,
@@ -1216,14 +1363,58 @@ interface BuiltinZeroShotSpaceSpec {
 }
 
 const ZERO_GPU_QUOTA_COOLDOWN_MS = 3 * 60 * 1000;
-const ZERO_GPU_TRANSIENT_COOLDOWN_MS = 45 * 1000;
+const ZERO_GPU_TRANSIENT_COOLDOWN_MS = 90 * 1000;
 const zeroGpuBackendCooldownUntil = new Map<string, number>();
+const SPACE_COOLDOWNS_FILE = path.join(
+  resolveVoiceLabStoragePaths().rootDir,
+  'space_cooldowns.json'
+);
+let cooldownsLoadedFromDisk = false;
 
-const GRADIO_REF_CACHE_TTL_MS = 8 * 60 * 1000;
+function ensureZeroGpuCooldownsLoaded(): void {
+  if (cooldownsLoadedFromDisk) return;
+  cooldownsLoadedFromDisk = true;
+  try {
+    if (!fs.existsSync(SPACE_COOLDOWNS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(SPACE_COOLDOWNS_FILE, 'utf8'));
+    const now = Date.now();
+    if (raw && typeof raw === 'object') {
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === 'number' && v > now) {
+          zeroGpuBackendCooldownUntil.set(k, Math.min(v, now + ZERO_GPU_QUOTA_COOLDOWN_MS));
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupt cooldown file
+  }
+}
+
+function setZeroGpuBackendCooldown(specId: string, durationMs: number): void {
+  ensureZeroGpuCooldownsLoaded();
+  const until = Date.now() + durationMs;
+  zeroGpuBackendCooldownUntil.set(specId, until);
+  const snapshot: Record<string, number> = {};
+  const now = Date.now();
+  for (const [k, v] of zeroGpuBackendCooldownUntil.entries()) {
+    if (v > now) snapshot[k] = v;
+  }
+  void fs.promises
+    .mkdir(path.dirname(SPACE_COOLDOWNS_FILE), { recursive: true })
+    .then(() => fs.promises.writeFile(SPACE_COOLDOWNS_FILE, JSON.stringify(snapshot), 'utf8'))
+    .catch(() => {});
+}
+
+function isZeroGpuBackendInCooldown(specId: string): boolean {
+  ensureZeroGpuCooldownsLoaded();
+  return (zeroGpuBackendCooldownUntil.get(specId) || 0) > Date.now();
+}
+
+const GRADIO_REF_CACHE_TTL_MS = 30 * 60 * 1000;
 const GRADIO_REF_CACHE_MAX_ENTRIES = 128;
 const gradioUploadedRefCache = new Map<string, { remotePath: string; uploadedAtMs: number }>();
 
-const PROMPT_CACHE_TTL_MS = 20 * 60 * 1000;
+const PROMPT_CACHE_TTL_MS = 60 * 60 * 1000;
 const PROMPT_CACHE_MAX_ENTRIES = 64;
 const trimmedPromptBufferCache = new Map<string, { bytes: Buffer; cachedAtMs: number }>();
 const cleanedPromptBufferCache = new Map<
@@ -1231,8 +1422,53 @@ const cleanedPromptBufferCache = new Map<
   { bytes: Buffer; cacheSha256: string; cleaned: boolean; cachedAtMs: number }
 >();
 
+// In-memory prewarmed vault prompt cache so the Admin FOYSAL BANGLA voice conditioning buffer & SHA-256 are reused in 0ms
+const prewarmedVaultPromptCache = new Map<
+  string,
+  {
+    mtimeMs: number;
+    bytes: Buffer;
+    sha256: string;
+    base64: string;
+  }
+>();
+
+async function loadCachedVaultAudioFile(filePath: string): Promise<{
+  bytes: Buffer;
+  sha256: string;
+  base64: string;
+}> {
+  const stat = await fs.promises.stat(filePath);
+  const cached = prewarmedVaultPromptCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs) {
+    return {
+      bytes: cached.bytes,
+      sha256: cached.sha256,
+      base64: cached.base64
+    };
+  }
+  const bytes = await fs.promises.readFile(filePath);
+  const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  const base64 = bytes.toString('base64');
+  if (prewarmedVaultPromptCache.size >= 32) {
+    const oldest = prewarmedVaultPromptCache.keys().next().value;
+    if (oldest) prewarmedVaultPromptCache.delete(oldest);
+  }
+  prewarmedVaultPromptCache.set(filePath, {
+    mtimeMs: stat.mtimeMs,
+    bytes,
+    sha256,
+    base64
+  });
+  return { bytes, sha256, base64 };
+}
+
 function invalidateGradioUploadedRefCache(baseUrl: string, referenceSha256: string): void {
   gradioUploadedRefCache.delete(`${baseUrl}::${referenceSha256}`);
+}
+
+function hasOptionalHfToken(): boolean {
+  return Boolean((process.env.HF_TOKEN || process.env.HUGGINGFACE_TOKEN || '').trim());
 }
 
 function getOptionalHfTokenHeaders(baseHeaders: Record<string, string> = {}): Record<string, string> {
@@ -1302,14 +1538,21 @@ async function sleepZeroShotWithAbort(ms: number, signal?: AbortSignal): Promise
 }
 
 function mapTagsToSpeechSpeed(activeTags: string[]): number {
-  if (activeTags.some((t) => ['excited', 'shouting', 'angry'].includes(t))) return 1.07;
-  if (activeTags.some((t) => ['calm', 'softly', 'whispering', 'sad'].includes(t))) return 0.92;
-  return 1.0;
+  if (activeTags.includes('slowly')) return 0.87;
+  if (activeTags.includes('sad')) return 0.92;
+  if (activeTags.some((t) => ['calm', 'softly', 'whispering'].includes(t))) return 0.94;
+  if (activeTags.includes('serious')) return 0.95;
+  if (activeTags.includes('expressive')) return 0.97;
+  if (activeTags.includes('confidently')) return 0.99;
+  if (activeTags.some((t) => ['excited', 'shouting', 'angry'].includes(t))) return 1.03;
+  if (activeTags.includes('happy')) return 1.0;
+  // Slightly relaxed natural conversational pacing (0.96) improves schwa/conjunct clarity on long Bengali prose
+  return 0.96;
 }
 
 function mapTagsToChatterboxExaggeration(activeTags: string[]): number {
-  if (activeTags.some((t) => ['excited', 'shouting', 'angry', 'happy'].includes(t))) return 0.78;
-  if (activeTags.some((t) => ['calm', 'softly', 'whispering', 'sad'].includes(t))) return 0.3;
+  if (activeTags.some((t) => ['excited', 'shouting', 'angry', 'happy', 'expressive'].includes(t))) return 0.78;
+  if (activeTags.some((t) => ['calm', 'softly', 'whispering', 'sad', 'slowly'].includes(t))) return 0.32;
   return 0.5;
 }
 
@@ -1321,12 +1564,32 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       baseUrl: 'https://ai4bharat-indicf5.hf.space',
       endpointPath: '/gradio_api/call/synthesize_speech',
       modelCheckpoint: 'ai4bharat/IndicF5 (Zero-Shot Flow-Matching DiT · Built-in GPU)',
-      sseTimeoutMs: 65_000,
+      sseTimeoutMs: 55_000,
       isZeroGpuShared: true,
+      handlesNativeSpeed: false,
+      requiresRefTranscript: true,
       buildPayload: (remoteRefPath, refTranscript, spokenText) => [
         spokenText,
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
         refTranscript
+      ]
+    },
+    {
+      id: 'bengali-f5-gpu',
+      shortLabel: 'Bengali F5-TTS GPU',
+      baseUrl: 'https://dipok23-bengali-f5-tts-demo.hf.space',
+      endpointPath: '/gradio_api/call/generate',
+      modelCheckpoint: 'F5-TTS Bengali Zero-Shot Flow-Matching (Built-in GPU)',
+      sseTimeoutMs: 45_000,
+      isZeroGpuShared: true,
+      handlesNativeSpeed: true,
+      requiresRefTranscript: true,
+      buildPayload: (remoteRefPath, refTranscript, spokenText, activeTags) => [
+        { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
+        refTranscript,
+        spokenText,
+        mapTagsToSpeechSpeed(activeTags),
+        16
       ]
     },
     {
@@ -1335,8 +1598,11 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       baseUrl: 'https://kawshikbuet17-bengali-cosyvoice3-tts-demo.hf.space',
       endpointPath: '/gradio_api/call/generate_cross_lingual_audio',
       modelCheckpoint: 'Fun-CosyVoice3 Bengali Zero-Shot (Built-in CPU · 0 Quota)',
-      sseTimeoutMs: 240_000,
+      sseTimeoutMs: 360_000,
+      cpuMaxSubChunkChars: 230,
       isZeroGpuShared: false,
+      handlesNativeSpeed: true,
+      requiresRefTranscript: false,
       buildPayload: (remoteRefPath, _refTranscript, spokenText, activeTags) => [
         spokenText,
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
@@ -1354,6 +1620,8 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       modelCheckpoint: 'ai4bharat/IndicF5 (Zero-Shot Flow-Matching DiT · Built-in GPU)',
       sseTimeoutMs: 65_000,
       isZeroGpuShared: true,
+      handlesNativeSpeed: false,
+      requiresRefTranscript: true,
       buildPayload: (remoteRefPath, refTranscript, spokenText) => [
         spokenText,
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
@@ -1368,6 +1636,8 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       modelCheckpoint: 'Resemble Chatterbox Multilingual (Hindi Zero-Shot · Built-in)',
       sseTimeoutMs: 65_000,
       isZeroGpuShared: true,
+      handlesNativeSpeed: false,
+      requiresRefTranscript: false,
       buildPayload: (remoteRefPath, _refTranscript, spokenText, activeTags) => [
         spokenText,
         'hi',
@@ -1386,6 +1656,8 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       modelCheckpoint: 'Hindi Zero-Shot Voice Cloner (Built-in)',
       sseTimeoutMs: 120_000,
       isZeroGpuShared: false,
+      handlesNativeSpeed: true,
+      requiresRefTranscript: true,
       buildPayload: (remoteRefPath, refTranscript, spokenText, activeTags) => [
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
         refTranscript,
@@ -1406,6 +1678,7 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       modelCheckpoint: 'Resemble Chatterbox-Turbo (Zero-Shot · Built-in GPU)',
       sseTimeoutMs: 55_000,
       isZeroGpuShared: true,
+      requiresRefTranscript: false,
       buildPayload: (remoteRefPath, _refTranscript, spokenText) => [
         spokenText,
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
@@ -1426,6 +1699,7 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       modelCheckpoint: 'SWivid/F5-TTS (Zero-Shot Flow-Matching DiT · Built-in GPU)',
       sseTimeoutMs: 65_000,
       isZeroGpuShared: true,
+      requiresRefTranscript: true,
       buildPayload: (remoteRefPath, refTranscript, spokenText) => [
         { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
         refTranscript,
@@ -1439,7 +1713,8 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       baseUrl: 'https://olavaud-chatterbox-unlimited.hf.space',
       endpointPath: '/gradio_api/call/generate',
       modelCheckpoint: 'Resemble ChatterboxTTS Zero-Shot (Built-in CPU · 0 Quota)',
-      sseTimeoutMs: 240_000,
+      sseTimeoutMs: 300_000,
+      cpuMaxSubChunkChars: 190,
       isZeroGpuShared: false,
       buildPayload: (remoteRefPath, _refTranscript, spokenText, activeTags) => [
         spokenText,
@@ -1526,11 +1801,10 @@ export async function prepareCanonicalSpeakerPromptWav(
 }
 
 /**
- * Adaptive noisy-reference prompt cleanup:
- * When the uploaded reference clip has noticeable room/phone noise (< 16 dB SNR) or < 16 kHz sample rate
- * AND Studio/Studio Plus mastering is active, apply gentle sub-sonic + 340Hz mud + 7dB light denoise
- * strictly to the transient prompt copy sent to the neural cloner so noise is not cloned into speech.
- * Never shifts F0 or alters Saved Voice SHA-256 identity hashes.
+ * Conservative noisy-reference prompt guard:
+ * Preserves authentic room presence, breath texture, and vocal fold grain untouched for natural cloning.
+ * Only applies mild 4.5 dB sub-sonic rumble/hiss protection if the reference is severely degraded
+ * (true SNR < 10.5 dB with clear background noise, or < 12 kHz sample rate), without any timbre EQ.
  */
 async function maybeCleanTransientNoisyPrompt(options: {
   promptBytes: Buffer;
@@ -1540,10 +1814,11 @@ async function maybeCleanTransientNoisyPrompt(options: {
   baseSha256: string;
 }): Promise<{ bytes: Buffer; cacheSha256: string; cleaned: boolean }> {
   const { promptBytes, referenceAnalysis, audioQuality, outputDir, baseSha256 } = options;
-  if (
-    audioQuality === 'standard' ||
-    (referenceAnalysis.estimatedSnrDb >= 16 && referenceAnalysis.sampleRateHz >= 16000)
-  ) {
+  const trueSnrDb = referenceAnalysis.estimatedSnrDb;
+  const needsMildCleanup =
+    (trueSnrDb < 10.5 && referenceAnalysis.noiseFloorDb > -46.0 && referenceAnalysis.silenceRatio >= 0.08) ||
+    referenceAnalysis.sampleRateHz < 12000;
+  if (audioQuality === 'standard' || !needsMildCleanup) {
     return { bytes: promptBytes, cacheSha256: baseSha256, cleaned: false };
   }
   const cacheKey = `${baseSha256}::${audioQuality}`;
@@ -1562,7 +1837,7 @@ async function maybeCleanTransientNoisyPrompt(options: {
         '-i',
         rawTmp,
         '-af',
-        'highpass=f=68:p=2,afftdn=nr=7:nf=-44:tn=1,equalizer=f=340:t=q:w=1.1:g=-1.5',
+        'highpass=f=55:p=2,afftdn=nr=4.5:nf=-42:tn=1',
         '-ar',
         '24000',
         '-ac',
@@ -1612,10 +1887,11 @@ async function trimReferenceAudioForZeroShot(
   const outTmp = path.join(outputDir, `ref_10s_${referenceSha256.slice(0, 12)}.wav`);
   try {
     await fs.promises.writeFile(inTmp, referenceBytes);
-    const extracted = await extractAuto10SecVoiceCloneReference(inTmp, extracted10sTmp, 10);
-    const activeInputPath = extracted.trimmed ? extracted.outputPath : inTmp;
+    // Keep up to 9.5s natural pause-aligned prompt window so speaker cadence, breathiness & timbre stay complete
+    const extracted = await extractAuto10SecVoiceCloneReference(inTmp, extracted10sTmp, 9.5);
+    const activeInputPath = extracted.trimmed || extracted.normalized ? extracted.outputPath : inTmp;
 
-    // Strip only leading dead silence while preserving up to full 10.0s natural vocal cadence
+    // Strip only genuinely dead mic silence (-52 dB) while preserving soft breath onsets & natural tail
     await execFileAsync(
       'ffmpeg',
       [
@@ -1623,9 +1899,9 @@ async function trimReferenceAudioForZeroShot(
         '-i',
         activeInputPath,
         '-af',
-        'silenceremove=start_periods=1:start_silence=0.12:start_threshold=-42dB',
+        'silenceremove=start_periods=1:start_silence=0.08:start_threshold=-52dB,apad=pad_dur=0.12',
         '-t',
-        '10',
+        '9.65',
         '-ar',
         '24000',
         '-ac',
@@ -1751,6 +2027,88 @@ async function uploadReferenceToGradioSpace(
   );
 }
 
+function splitTextOnWordBoundariesBounded(text: string, maxChars: number): string[] {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const parts: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    if (!cur) {
+      cur = w;
+      continue;
+    }
+    const candidate = `${cur} ${w}`;
+    if (Array.from(candidate).length <= maxChars) {
+      cur = candidate;
+    } else {
+      parts.push(cur);
+      cur = w;
+    }
+  }
+  if (cur) parts.push(cur);
+  return parts;
+}
+
+/**
+ * Splits a long chunk on natural sentence -> clause -> word boundaries so shared free CPU
+ * spaces synthesize each sub-call well inside their per-request timeout window (~60–110s)
+ * without losing punctuation, natural cadence, or already-cached parent chunk hashes.
+ */
+function splitTextIntoSafeCpuSubChunks(text: string, maxSubChars = 175): string[] {
+  const trimmed = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!trimmed) return [];
+  if (Array.from(trimmed).length <= maxSubChars) {
+    return [trimmed];
+  }
+
+  const sentences = splitTextIntoLinguisticSentences(trimmed);
+  const atomicUnits: string[] = [];
+  for (const sent of sentences.length > 0 ? sentences : [trimmed]) {
+    if (Array.from(sent).length <= maxSubChars) {
+      atomicUnits.push(sent);
+      continue;
+    }
+    // Split over-long single sentences at commas/clauses first before falling back to word boundaries
+    const clauseParts = sent
+      .split(/(?<=[,;:\u2014\u2013])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const clause of clauseParts.length > 0 ? clauseParts : [sent]) {
+      if (Array.from(clause).length <= maxSubChars) {
+        atomicUnits.push(clause);
+      } else {
+        atomicUnits.push(...splitTextOnWordBoundariesBounded(clause, maxSubChars));
+      }
+    }
+  }
+
+  const packed: string[] = [];
+  let bucket = '';
+  for (const unit of atomicUnits) {
+    if (!bucket) {
+      bucket = unit;
+    } else if (Array.from(`${bucket} ${unit}`).length <= maxSubChars) {
+      bucket = `${bucket} ${unit}`;
+    } else {
+      packed.push(bucket);
+      bucket = unit;
+    }
+  }
+  if (bucket) packed.push(bucket);
+
+  // Merge tiny trailing fragment (<35 chars) into previous piece when safe to prevent robotic single-word clips
+  if (packed.length >= 2) {
+    const last = packed[packed.length - 1];
+    const prev = packed[packed.length - 2];
+    if (Array.from(last).length < 35 && Array.from(`${prev} ${last}`).length <= maxSubChars + 40) {
+      packed[packed.length - 2] = `${prev} ${last}`;
+      packed.pop();
+    }
+  }
+
+  return packed.length > 0 ? packed : [trimmed];
+}
+
 /**
  * Synthesizes emotion-tagged script chunks using VoiceLab AI's built-in Zero-Shot Neural Cloud
  * engines (with automatic CPU-unlimited fallback & ZeroGPU cooldown routing).
@@ -1774,6 +2132,9 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
   modelCheckpoint: string;
   meanEcapaCosineSimilarity: number | null;
   chunkStatuses: VoiceCloneChunkStatus[];
+  modelInferenceMs: number;
+  chunkSynthesisMs: number[];
+  chunkConcatMs: number;
 }> {
   const {
     referenceBytes,
@@ -1790,12 +2151,10 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
   } = options;
 
   const allSpecs = BUILTIN_ZERO_SHOT_BACKENDS[language];
-  const now = Date.now();
   // Put healthy (non-cooled) backends first; preserve order among healthy specs
   const activeSpecs = allSpecs.filter((s) => {
     if (!s.isZeroGpuShared) return true;
-    const until = zeroGpuBackendCooldownUntil.get(s.id) || 0;
-    return until <= now;
+    return !isZeroGpuBackendInCooldown(s.id);
   });
   const specs = activeSpecs.length > 0 ? activeSpecs : allSpecs;
 
@@ -1808,6 +2167,8 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
       : await trimReferenceAudioForZeroShot(referenceBytes, outputDir, referenceSha256);
 
   let lastBackendError: Error | null = null;
+  let lastKnownProgressPct: number | null = null;
+  let lastKnownCompletedUnits = 0;
 
   for (let specIdx = 0; specIdx < specs.length; specIdx++) {
     if (abortSignal?.aborted) {
@@ -1815,17 +2176,12 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
     }
     const spec = specs[specIdx];
     const hasBackupSpec = specIdx < specs.length - 1;
+    const isCpuFallback = !spec.isZeroGpuShared && /CPU/i.test(spec.shortLabel);
+    const cpuSubChunkLimit = isCpuFallback ? spec.cpuMaxSubChunkChars || 225 : 0;
+    const specInferenceStartMs = Date.now();
+    const specChunkSynthesisMs: number[] = [];
 
     try {
-      onProgress?.({
-        stageIndex: 1,
-        stageLabel: `Uploading reference speaker voice to ${spec.shortLabel}...`,
-        progressPct: 0,
-        progressSource: 'backend-chunks',
-        completedUnits: 0,
-        totalUnits: chunks.length
-      });
-
       const chunkCacheIds = chunks.map((chunk) =>
         computeDeterministicChunkCacheId({
           referenceSha256,
@@ -1840,6 +2196,43 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
       const chunkCachedFlags = new Array<boolean>(chunks.length).fill(false);
       const pendingIndices: number[] = [];
 
+      const buildSubPiecesForChunk = (chunk: EmotionScriptChunk): string[] => {
+        const cleanSpokenText = chunk.spokenText
+          .replace(/\[[^[\]\r\n]{1,240}\]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!cleanSpokenText) return [];
+        if (cpuSubChunkLimit <= 0) {
+          return [
+            language === 'bn'
+              ? normalizeBengaliForTts(cleanSpokenText).normalizedText
+              : cleanSpokenText
+          ];
+        }
+        const rawSubPieces = splitTextIntoSafeCpuSubChunks(cleanSpokenText, cpuSubChunkLimit);
+        const resultPieces: string[] = [];
+        for (const rawPiece of rawSubPieces) {
+          const norm =
+            language === 'bn'
+              ? normalizeBengaliForTts(rawPiece).normalizedText
+              : rawPiece;
+          if (Array.from(norm).length > cpuSubChunkLimit + 30) {
+            resultPieces.push(...splitTextOnWordBoundariesBounded(norm, cpuSubChunkLimit));
+          } else if (norm.trim()) {
+            resultPieces.push(norm.trim());
+          }
+        }
+        if (resultPieces.length === 0) {
+          return [
+            language === 'bn'
+              ? normalizeBengaliForTts(cleanSpokenText).normalizedText
+              : cleanSpokenText
+          ];
+        }
+        return resultPieces;
+      };
+
+      let cachedUnitFraction = 0;
       for (let i = 0; i < chunks.length; i++) {
         const cachedWavPath = path.join(chunkCacheDir, `${chunkCacheIds[i]}.wav`);
         let hit = false;
@@ -1852,31 +2245,35 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
           }
         }
         chunkCachedFlags[i] = hit;
-        if (!hit) {
+        if (hit) {
+          cachedUnitFraction += 1;
+        } else {
           pendingIndices.push(i);
+          if (reuseCompletedChunks) {
+            const subPieces = buildSubPiecesForChunk(chunks[i]);
+            if (subPieces.length > 1) {
+              let subHits = 0;
+              const tagJoin = chunks[i].activeTags.join(',');
+              for (const sp of subPieces) {
+                const subKey = crypto
+                  .createHash('sha256')
+                  .update(`v6|${spec.baseUrl}|${referenceSha256}|${language}|${tagJoin}|${sp}`)
+                  .digest('hex')
+                  .slice(0, 16);
+                const subPath = path.join(chunkCacheDir, `sub_${language}_${subKey}.wav`);
+                if (fs.existsSync(subPath)) {
+                  try {
+                    const st = await fs.promises.stat(subPath);
+                    if (st.size > 200) subHits += 1;
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+              cachedUnitFraction += subHits / subPieces.length;
+            }
+          }
         }
-      }
-
-      const needsSynthesis = pendingIndices.length > 0;
-      const isCpuFallback = !spec.isZeroGpuShared && /CPU/i.test(spec.shortLabel);
-      let remoteRefPath = '';
-      if (needsSynthesis) {
-        onProgress?.({
-          stageIndex: 1,
-          stageLabel: isCpuFallback
-            ? `Connecting to ${spec.shortLabel} (shared GPU limit reached; ~50s/chunk · Colab T4 = ~5s/chunk)...`
-            : `Preparing reference speaker voice on ${spec.shortLabel}...`,
-          progressPct: Math.round(((chunks.length - pendingIndices.length) / chunks.length) * 100),
-          progressSource: 'backend-chunks',
-          completedUnits: chunks.length - pendingIndices.length,
-          totalUnits: chunks.length
-        });
-        remoteRefPath = await uploadReferenceToGradioSpace(
-          spec,
-          uploadRefBytes,
-          referenceSha256,
-          abortSignal
-        );
       }
 
       const chunkPaths: string[] = new Array(chunks.length);
@@ -1919,6 +2316,37 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
         }
       }
 
+      const initialPct = Math.min(
+        99,
+        Math.round((Math.max(completedUnits, cachedUnitFraction) / Math.max(1, chunks.length)) * 100)
+      );
+      if (completedUnits > 0 || initialPct > 0) {
+        lastKnownProgressPct = Math.max(lastKnownProgressPct ?? 0, initialPct);
+        lastKnownCompletedUnits = Math.max(lastKnownCompletedUnits, completedUnits);
+      }
+
+      const needsSynthesis = pendingIndices.length > 0;
+      let remoteRefPath = '';
+      if (needsSynthesis) {
+        onProgress?.({
+          stageIndex: 1,
+          stageLabel: isCpuFallback
+            ? `Running on shared ${spec.shortLabel} (${completedUnits}/${chunks.length} cached · preparing reference audio...)`
+            : `Preparing reference speaker voice on ${spec.shortLabel}...`,
+          stageDetail: `${completedUnits}/${chunks.length} cached chunks ready`,
+          progressPct: completedUnits > 0 || initialPct > 0 ? initialPct : (lastKnownProgressPct ?? 0),
+          progressSource: 'backend-chunks',
+          completedUnits: completedUnits > 0 ? completedUnits : lastKnownCompletedUnits,
+          totalUnits: chunks.length
+        });
+        remoteRefPath = await uploadReferenceToGradioSpace(
+          spec,
+          uploadRefBytes,
+          referenceSha256,
+          abortSignal
+        );
+      }
+
       // Per-spec abort controller cancels sibling workers cleanly if a worker fails over
       const specAbortCtrl = new AbortController();
       const onParentAbort = () => {
@@ -1952,12 +2380,10 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
         return sharedReuploadPromise;
       };
 
-      const postProcessPromises: Promise<void>[] = [];
-      // ZeroGPU enforces 1 concurrent inference slot per IP; CPU Spaces allow 2 pipelined slots
-      const inferenceConcurrency = spec.isZeroGpuShared
-        ? 1
-        : Math.min(2, Math.max(1, pendingIndices.length));
-      const MAX_CHUNK_ATTEMPTS = spec.isZeroGpuShared && hasBackupSpec ? 2 : 3;
+      // Strictly serialize single-worker ZeroGPU & CPU Spaces (2 concurrent calls on CPU Space double latency & stall queues)
+      const inferenceConcurrency = 1;
+      const MAX_CHUNK_ATTEMPTS =
+        spec.isZeroGpuShared && hasBackupSpec ? (hasOptionalHfToken() ? 2 : 1) : 3;
 
       let queueCursor = 0;
       let fatalWorkerError: Error | null = null;
@@ -1981,17 +2407,350 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
           durationSec
         };
         completedUnits++;
+        const completedPct = Math.round((completedUnits / chunks.length) * 100);
+        lastKnownCompletedUnits = Math.max(lastKnownCompletedUnits, completedUnits);
+        lastKnownProgressPct = Math.max(lastKnownProgressPct ?? 0, completedPct);
         onProgress?.({
           stageIndex: 1,
           stageLabel: isCpuFallback
-            ? `Cloned chunk ${completedUnits}/${chunks.length} on ${spec.shortLabel} (Colab T4 in Settings = ~5s/chunk)`
+            ? `Cloned chunk ${completedUnits}/${chunks.length} on ${spec.shortLabel} (${tagSummary})`
             : `Cloned chunk ${completedUnits} of ${chunks.length} via ${spec.shortLabel} (${tagSummary})`,
           stageDetail: `Chunk ${i + 1}/${chunks.length} · ${durationSec}s`,
-          progressPct: Math.round((completedUnits / chunks.length) * 100),
+          progressPct: completedPct,
           progressSource: 'backend-chunks',
           completedUnits,
           totalUnits: chunks.length
         });
+      };
+
+      const synthesizeRemoteAudioPiece = async (params: {
+        chunkIdx: number;
+        spokenPiece: string;
+        activeTags: RecognizedEmotionTagName[];
+        pieceLabel: string;
+        progressPctEstimate: number;
+        depth?: number;
+      }): Promise<Buffer> => {
+        const {
+          chunkIdx,
+          spokenPiece,
+          activeTags,
+          pieceLabel,
+          progressPctEstimate,
+          depth = 0
+        } = params;
+
+        const subCacheKey = crypto
+          .createHash('sha256')
+          .update(`v6|${spec.baseUrl}|${referenceSha256}|${language}|${activeTags.join(',')}|${spokenPiece}`)
+          .digest('hex')
+          .slice(0, 16);
+        const subCacheWavPath = path.join(chunkCacheDir, `sub_${language}_${subCacheKey}.wav`);
+
+        if (reuseCompletedChunks && fs.existsSync(subCacheWavPath)) {
+          try {
+            const st = await fs.promises.stat(subCacheWavPath);
+            if (st.size > 200) {
+              return await fs.promises.readFile(subCacheWavPath);
+            }
+          } catch {
+            // Re-synthesize if cache read fails
+          }
+        }
+
+        let fileObj: any = null;
+        let lastChunkErr: Error | null = null;
+        let needsRefReupload = false;
+        let timedOutOnCpu = false;
+
+        for (let attempt = 1; attempt <= MAX_CHUNK_ATTEMPTS; attempt++) {
+          if (abortSignal?.aborted) {
+            throw new LocalNeuralNodeError('Voice cloning job was cancelled.', 499, 'JOB_CANCELLED');
+          }
+          if (specAbortCtrl.signal.aborted) {
+            throw new LocalNeuralNodeError('Voice cloning aborted.', 499, 'JOB_CANCELLED');
+          }
+
+          if (attempt > 1) {
+            // If CPU timed out once on a still-splittable piece, immediately bisect instead of repeating the same slow call
+            if (
+              isCpuFallback &&
+              timedOutOnCpu &&
+              depth < 2 &&
+              Array.from(spokenPiece).length > 85
+            ) {
+              break;
+            }
+            const baseWait = spec.isZeroGpuShared ? 700 : 1400;
+            const backoffMs = baseWait + Math.floor(Math.random() * 450);
+            onProgress?.({
+              stageIndex: 1,
+              stageLabel: `Retrying ${pieceLabel} on ${spec.shortLabel} (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS})...`,
+              stageDetail: `${pieceLabel} retry #${attempt - 1}`,
+              progressPct: progressPctEstimate,
+              progressSource: 'backend-chunks',
+              completedUnits,
+              totalUnits: chunks.length
+            });
+            await sleepZeroShotWithAbort(backoffMs, specAbortCtrl.signal);
+            if (needsRefReupload) {
+              await forceReuploadOnce();
+              needsRefReupload = false;
+            }
+          }
+
+          timedOutOnCpu = false;
+          const callTimer = createTimedAbortControl(25_000, specAbortCtrl.signal);
+          try {
+            const payloadData = spec.buildPayload(
+              remoteRefPath,
+              referenceTranscript || '',
+              spokenPiece,
+              activeTags
+            );
+            let callResp: Response;
+            try {
+              callResp = await fetch(`${spec.baseUrl}${spec.endpointPath}`, {
+                method: 'POST',
+                headers: getOptionalHfTokenHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ data: payloadData }),
+                signal: callTimer.signal
+              });
+            } finally {
+              callTimer.cleanup();
+            }
+
+            if (!callResp.ok) {
+              const errTxt = await callResp.text().catch(() => '');
+              if (callResp.status === 429 || /quota/i.test(errTxt)) {
+                if (spec.isZeroGpuShared) {
+                  setZeroGpuBackendCooldown(spec.id, ZERO_GPU_QUOTA_COOLDOWN_MS);
+                }
+                throw new QuotaExhaustedError(
+                  `Shared ZeroGPU queue quota reached on ${spec.shortLabel} (${pieceLabel}).`
+                );
+              }
+              if (callResp.status === 404 || /no such file|not found/i.test(errTxt)) {
+                needsRefReupload = true;
+              }
+              throw new LocalNeuralNodeError(
+                `${spec.shortLabel} queue rejected ${pieceLabel} (HTTP ${callResp.status}): ${errTxt}`,
+                422,
+                'BUILTIN_ZERO_SHOT_ERROR'
+              );
+            }
+
+            const callJson: any = await callResp.json();
+            const eventId = callJson?.event_id;
+            if (!eventId) {
+              throw new LocalNeuralNodeError(
+                `${spec.shortLabel} queue did not return an event_id on ${pieceLabel}.`,
+                422,
+                'BUILTIN_ZERO_SHOT_ERROR'
+              );
+            }
+
+            const pieceCharLen = Array.from(spokenPiece).length;
+            const effectiveSseTimeoutMs = isCpuFallback
+              ? Math.min(spec.sseTimeoutMs, pieceCharLen > 85 && depth < 2 ? 175_000 : 210_000)
+              : spec.sseTimeoutMs;
+            const sseTimer = createTimedAbortControl(effectiveSseTimeoutMs, specAbortCtrl.signal);
+            let sseText = '';
+            let sseOk = true;
+            let sseStatus = 200;
+            try {
+              const evtResp = await fetch(`${spec.baseUrl}${spec.endpointPath}/${eventId}`, {
+                method: 'GET',
+                headers: getOptionalHfTokenHeaders(),
+                signal: sseTimer.signal
+              });
+              sseOk = evtResp.ok;
+              sseStatus = evtResp.status;
+              sseText = await evtResp.text();
+            } catch (sseErr: any) {
+              if (abortSignal?.aborted) {
+                throw new LocalNeuralNodeError('Voice cloning job was cancelled.', 499, 'JOB_CANCELLED');
+              }
+              if (specAbortCtrl.signal.aborted) {
+                throw new LocalNeuralNodeError('Voice cloning aborted.', 499, 'JOB_CANCELLED');
+              }
+              if (sseTimer.wasTimedOut()) {
+                timedOutOnCpu = true;
+              }
+              throw new LocalNeuralNodeError(
+                sseTimer.wasTimedOut()
+                  ? `${spec.shortLabel} timed out waiting for ${pieceLabel} (${Math.round(effectiveSseTimeoutMs / 1000)}s).`
+                  : `${spec.shortLabel} SSE stream interrupted on ${pieceLabel}: ${sseErr?.message || 'stream reset'}`,
+                422,
+                'BUILTIN_ZERO_SHOT_STREAM_INTERRUPTED'
+              );
+            } finally {
+              sseTimer.cleanup();
+            }
+
+            if (!sseOk && sseStatus === 404) {
+              needsRefReupload = true;
+            }
+
+            const parsed = parseGradioSseResult(sseText);
+
+            if (parsed.errorMessage) {
+              if (parsed.isExplicitQuotaError || /exceeded.*gpu.*quota|rate limit|429/i.test(parsed.errorMessage)) {
+                if (spec.isZeroGpuShared) {
+                  setZeroGpuBackendCooldown(spec.id, ZERO_GPU_QUOTA_COOLDOWN_MS);
+                }
+                throw new QuotaExhaustedError(
+                  `Shared HuggingFace ZeroGPU daily limit reached on ${spec.shortLabel}.`
+                );
+              }
+              if (parsed.isNullZeroGpuError || /zerogpu|quota/i.test(parsed.errorMessage)) {
+                if (spec.isZeroGpuShared && attempt >= MAX_CHUNK_ATTEMPTS) {
+                  setZeroGpuBackendCooldown(spec.id, ZERO_GPU_TRANSIENT_COOLDOWN_MS);
+                  throw new QuotaExhaustedError(
+                    `Shared HuggingFace ZeroGPU queue busy on ${spec.shortLabel}.`
+                  );
+                }
+                throw new LocalNeuralNodeError(
+                  `${spec.shortLabel} ZeroGPU slot busy on ${pieceLabel}`,
+                  422,
+                  'ZEROGPU_TRANSIENT_BUSY'
+                );
+              }
+              if (/no such file|file not found|tmp\/gradio/i.test(parsed.errorMessage)) {
+                needsRefReupload = true;
+              }
+              throw new LocalNeuralNodeError(
+                `${spec.shortLabel} failed on ${pieceLabel}: ${parsed.errorMessage}`,
+                422,
+                'BUILTIN_ZERO_SHOT_ERROR'
+              );
+            }
+
+            const candidateFileObj = parsed.completedData?.[0];
+            const remoteAudioPath = candidateFileObj?.path;
+            if (!remoteAudioPath || typeof remoteAudioPath !== 'string') {
+              throw new LocalNeuralNodeError(
+                `${spec.shortLabel} returned no audio file on ${pieceLabel}.`,
+                422,
+                'BUILTIN_ZERO_SHOT_EMPTY'
+              );
+            }
+
+            fileObj = candidateFileObj;
+            break;
+          } catch (err: any) {
+            if (abortSignal?.aborted || err?.code === 'JOB_CANCELLED') {
+              throw err instanceof Error ? err : new Error(String(err));
+            }
+            if (specAbortCtrl.signal.aborted) {
+              throw new LocalNeuralNodeError('Voice cloning aborted.', 499, 'JOB_CANCELLED');
+            }
+            lastChunkErr = err instanceof Error ? err : new Error(String(err));
+            if (err instanceof QuotaExhaustedError) {
+              throw err;
+            }
+          }
+        }
+
+        // Dynamic bisection recovery if CPU timed out on a longer piece
+        if (
+          !fileObj &&
+          isCpuFallback &&
+          timedOutOnCpu &&
+          depth < 2 &&
+          Array.from(spokenPiece).length > 85
+        ) {
+          const halfTarget = Math.max(60, Math.floor(Array.from(spokenPiece).length / 2) + 8);
+          const halves = splitTextIntoSafeCpuSubChunks(spokenPiece, halfTarget);
+          if (halves.length >= 2) {
+            const halfWavPaths: string[] = [];
+            const joinedHalfPath = path.join(
+              chunkCacheDir,
+              `bisect_${chunkIdx}_${depth}_${subCacheKey}.wav`
+            );
+            try {
+              for (let h = 0; h < halves.length; h++) {
+                const halfBuf = await synthesizeRemoteAudioPiece({
+                  chunkIdx,
+                  spokenPiece: halves[h],
+                  activeTags,
+                  pieceLabel: `${pieceLabel} (${h + 1}/${halves.length})`,
+                  progressPctEstimate,
+                  depth: depth + 1
+                });
+                const halfPath = path.join(
+                  chunkCacheDir,
+                  `bisect_part_${chunkIdx}_${depth}_${h}_${subCacheKey}.wav`
+                );
+                await fs.promises.writeFile(halfPath, halfBuf);
+                halfWavPaths.push(halfPath);
+              }
+              await concatenateWavChunksWithCrossfade(halfWavPaths, joinedHalfPath, 95);
+              const joinedBuf = await fs.promises.readFile(joinedHalfPath);
+              await fs.promises.writeFile(subCacheWavPath, joinedBuf);
+              return joinedBuf;
+            } finally {
+              for (const p of halfWavPaths) {
+                await fs.promises.unlink(p).catch(() => {});
+              }
+              await fs.promises.unlink(joinedHalfPath).catch(() => {});
+            }
+          }
+        }
+
+        if (!fileObj) {
+          throw (
+            lastChunkErr ||
+            new LocalNeuralNodeError(
+              `${pieceLabel} failed after ${MAX_CHUNK_ATTEMPTS} attempts.`,
+              422,
+              'CHUNK_SYNTHESIS_FAILED'
+            )
+          );
+        }
+
+        const remoteAudioPath = fileObj.path;
+        const safeDownloadUrl = `${spec.baseUrl}/gradio_api/file=${encodeURI(remoteAudioPath)}`;
+        const dlTimer = createTimedAbortControl(35_000, specAbortCtrl.signal);
+        let audioResp: Response;
+        try {
+          audioResp = await fetch(safeDownloadUrl, {
+            headers: getOptionalHfTokenHeaders(),
+            signal: dlTimer.signal
+          });
+          if (
+            !audioResp.ok &&
+            typeof fileObj?.url === 'string' &&
+            fileObj.url.startsWith(`${spec.baseUrl}/`)
+          ) {
+            audioResp = await fetch(fileObj.url, {
+              headers: getOptionalHfTokenHeaders(),
+              signal: dlTimer.signal
+            });
+          }
+        } finally {
+          dlTimer.cleanup();
+        }
+
+        if (!audioResp.ok) {
+          throw new LocalNeuralNodeError(
+            `Failed to download cloned audio for ${pieceLabel} (HTTP ${audioResp.status}).`,
+            422,
+            'BUILTIN_ZERO_SHOT_DOWNLOAD_FAILED'
+          );
+        }
+
+        const downloadedBuf = Buffer.from(await audioResp.arrayBuffer());
+        if (downloadedBuf.length < 200) {
+          throw new LocalNeuralNodeError(
+            `${spec.shortLabel} returned an empty WAV buffer on ${pieceLabel}.`,
+            422,
+            'BUILTIN_ZERO_SHOT_EMPTY'
+          );
+        }
+
+        await fs.promises.writeFile(subCacheWavPath, downloadedBuf).catch(() => {});
+        return downloadedBuf;
       };
 
       const runInferenceWorker = async () => {
@@ -2018,288 +2777,105 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
             .trim();
 
           if (!cleanSpokenText) {
-            postProcessPromises.push(
-              (async () => {
-                await writeSilenceWav(cachedWavPath, 0.45);
-                recordCompletedStatus(i, 0.45);
-              })()
-            );
+            await writeSilenceWav(cachedWavPath, 0.45);
+            recordCompletedStatus(i, 0.45);
             continue;
           }
 
-          onProgress?.({
-            stageIndex: 1,
-            stageLabel: isCpuFallback
-              ? `Synthesizing chunk ${i + 1}/${chunks.length} on ${spec.shortLabel} (~50s/chunk; Colab T4 in Settings = 10x faster)...`
-              : `Cloning chunk ${i + 1} of ${chunks.length} via ${spec.shortLabel} (${tagSummary})...`,
-            stageDetail: `Chunk ${i + 1}/${chunks.length} · ${tagSummary}`,
-            progressPct: Math.round((completedUnits / chunks.length) * 100),
-            progressSource: 'backend-chunks',
-            completedUnits,
-            totalUnits: chunks.length
-          });
+          const subPieces = buildSubPiecesForChunk(chunk);
+          const totalParts = subPieces.length;
+          const downloadedParts: Buffer[] = [];
+          const chunkStartMs = Date.now();
 
-          let fileObj: any = null;
-          let lastChunkErr: Error | null = null;
-          let needsRefReupload = false;
-
-          for (let attempt = 1; attempt <= MAX_CHUNK_ATTEMPTS; attempt++) {
-            if (abortSignal?.aborted) {
-              throw new LocalNeuralNodeError('Voice cloning job was cancelled.', 499, 'JOB_CANCELLED');
-            }
-            if (specAbortCtrl.signal.aborted) return;
-
-            if (attempt > 1) {
-              const backoffMs = spec.isZeroGpuShared ? 900 : attempt === 2 ? 1200 : 2800;
-              onProgress?.({
-                stageIndex: 1,
-                stageLabel: `Retrying chunk ${i + 1}/${chunks.length} on ${spec.shortLabel} (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS})...`,
-                stageDetail: `Chunk ${i + 1}/${chunks.length} retry #${attempt - 1}`,
-                progressPct: Math.round((completedUnits / chunks.length) * 100),
-                progressSource: 'backend-chunks',
-                completedUnits,
-                totalUnits: chunks.length
-              });
-              await sleepZeroShotWithAbort(backoffMs, specAbortCtrl.signal);
-              if (needsRefReupload) {
-                await forceReuploadOnce();
-                needsRefReupload = false;
-              }
-            }
-
-            const callTimer = createTimedAbortControl(25_000, specAbortCtrl.signal);
-            try {
-              const payloadData = spec.buildPayload(
-                remoteRefPath,
-                referenceTranscript || cleanSpokenText,
-                cleanSpokenText,
-                chunk.activeTags
-              );
-              let callResp: Response;
-              try {
-                callResp = await fetch(`${spec.baseUrl}${spec.endpointPath}`, {
-                  method: 'POST',
-                  headers: getOptionalHfTokenHeaders({ 'Content-Type': 'application/json' }),
-                  body: JSON.stringify({ data: payloadData }),
-                  signal: callTimer.signal
-                });
-              } finally {
-                callTimer.cleanup();
-              }
-
-              if (!callResp.ok) {
-                const errTxt = await callResp.text().catch(() => '');
-                if (callResp.status === 429 || /quota/i.test(errTxt)) {
-                  if (spec.isZeroGpuShared) {
-                    zeroGpuBackendCooldownUntil.set(spec.id, Date.now() + ZERO_GPU_QUOTA_COOLDOWN_MS);
-                  }
-                  throw new QuotaExhaustedError(
-                    `Shared ZeroGPU queue quota reached on ${spec.shortLabel} (chunk ${i + 1}/${chunks.length}).`
-                  );
-                }
-                if (callResp.status === 404 || /no such file|not found/i.test(errTxt)) {
-                  needsRefReupload = true;
-                }
-                throw new LocalNeuralNodeError(
-                  `${spec.shortLabel} queue rejected chunk ${i + 1}/${chunks.length} (HTTP ${callResp.status}): ${errTxt}`,
-                  422,
-                  'BUILTIN_ZERO_SHOT_ERROR'
-                );
-              }
-
-              const callJson: any = await callResp.json();
-              const eventId = callJson?.event_id;
-              if (!eventId) {
-                throw new LocalNeuralNodeError(
-                  `${spec.shortLabel} queue did not return an event_id on chunk ${i + 1}/${chunks.length}.`,
-                  422,
-                  'BUILTIN_ZERO_SHOT_ERROR'
-                );
-              }
-
-              const sseTimer = createTimedAbortControl(spec.sseTimeoutMs, specAbortCtrl.signal);
-              let sseText = '';
-              let sseOk = true;
-              let sseStatus = 200;
-              try {
-                const evtResp = await fetch(`${spec.baseUrl}${spec.endpointPath}/${eventId}`, {
-                  method: 'GET',
-                  headers: getOptionalHfTokenHeaders(),
-                  signal: sseTimer.signal
-                });
-                sseOk = evtResp.ok;
-                sseStatus = evtResp.status;
-                sseText = await evtResp.text();
-              } catch (sseErr: any) {
-                if (abortSignal?.aborted) {
-                  throw new LocalNeuralNodeError('Voice cloning job was cancelled.', 499, 'JOB_CANCELLED');
-                }
-                if (specAbortCtrl.signal.aborted) return;
-                throw new LocalNeuralNodeError(
-                  sseTimer.wasTimedOut()
-                    ? `${spec.shortLabel} timed out waiting for chunk ${i + 1}/${chunks.length} (${Math.round(spec.sseTimeoutMs / 1000)}s).`
-                    : `${spec.shortLabel} SSE stream interrupted on chunk ${i + 1}/${chunks.length}: ${sseErr?.message || 'stream reset'}`,
-                  422,
-                  'BUILTIN_ZERO_SHOT_STREAM_INTERRUPTED'
-                );
-              } finally {
-                sseTimer.cleanup();
-              }
-
-              if (!sseOk && sseStatus === 404) {
-                needsRefReupload = true;
-              }
-
-              const parsed = parseGradioSseResult(sseText);
-
-              if (parsed.errorMessage) {
-                if (parsed.isExplicitQuotaError || /exceeded.*gpu.*quota|rate limit|429/i.test(parsed.errorMessage)) {
-                  if (spec.isZeroGpuShared) {
-                    zeroGpuBackendCooldownUntil.set(spec.id, Date.now() + ZERO_GPU_QUOTA_COOLDOWN_MS);
-                  }
-                  throw new QuotaExhaustedError(
-                    `Shared HuggingFace ZeroGPU daily limit reached on ${spec.shortLabel}.`
-                  );
-                }
-                // For generic null ZeroGPU dispatch glitches, allow 1 retry before short 45s cooldown failover
-                if (parsed.isNullZeroGpuError || /zerogpu|quota/i.test(parsed.errorMessage)) {
-                  if (spec.isZeroGpuShared && attempt >= MAX_CHUNK_ATTEMPTS) {
-                    zeroGpuBackendCooldownUntil.set(spec.id, Date.now() + ZERO_GPU_TRANSIENT_COOLDOWN_MS);
-                    throw new QuotaExhaustedError(
-                      `Shared HuggingFace ZeroGPU queue busy on ${spec.shortLabel}.`
-                    );
-                  }
-                  throw new LocalNeuralNodeError(
-                    `${spec.shortLabel} ZeroGPU slot busy on chunk ${i + 1}/${chunks.length}`,
-                    422,
-                    'ZEROGPU_TRANSIENT_BUSY'
-                  );
-                }
-                if (/no such file|file not found|tmp\/gradio/i.test(parsed.errorMessage)) {
-                  needsRefReupload = true;
-                }
-                throw new LocalNeuralNodeError(
-                  `${spec.shortLabel} failed on chunk ${i + 1}/${chunks.length}: ${parsed.errorMessage}`,
-                  422,
-                  'BUILTIN_ZERO_SHOT_ERROR'
-                );
-              }
-
-              const candidateFileObj = parsed.completedData?.[0];
-              const remoteAudioPath = candidateFileObj?.path;
-              if (!remoteAudioPath || typeof remoteAudioPath !== 'string') {
-                throw new LocalNeuralNodeError(
-                  `${spec.shortLabel} returned no audio file on chunk ${i + 1}/${chunks.length}.`,
-                  422,
-                  'BUILTIN_ZERO_SHOT_EMPTY'
-                );
-              }
-
-              fileObj = candidateFileObj;
-              break;
-            } catch (err: any) {
-              if (abortSignal?.aborted || err?.code === 'JOB_CANCELLED') {
-                throw err instanceof Error ? err : new Error(String(err));
-              }
-              if (specAbortCtrl.signal.aborted) return;
-              lastChunkErr = err instanceof Error ? err : new Error(String(err));
-              if (err instanceof QuotaExhaustedError) {
-                throw err;
-              }
-            }
-          }
-
-          if (!fileObj) {
-            throw (
-              lastChunkErr ||
-              new LocalNeuralNodeError(
-                `Chunk ${i + 1}/${chunks.length} failed after ${MAX_CHUNK_ATTEMPTS} attempts.`,
-                422,
-                'CHUNK_SYNTHESIS_FAILED'
+          for (let partIdx = 0; partIdx < totalParts; partIdx++) {
+            const partSuffix = totalParts > 1 ? ` (part ${partIdx + 1}/${totalParts})` : '';
+            const pieceLabel = `chunk ${i + 1}/${chunks.length}${partSuffix}`;
+            const progressPctEstimate = Math.min(
+              99,
+              Math.max(
+                lastKnownProgressPct ?? 0,
+                Math.round(((completedUnits + partIdx / totalParts) / chunks.length) * 100)
               )
             );
+            lastKnownProgressPct = progressPctEstimate;
+            onProgress?.({
+              stageIndex: 1,
+              stageLabel: isCpuFallback
+                ? `Synthesizing ${pieceLabel} on ${spec.shortLabel} (${tagSummary})...`
+                : `Cloning chunk ${i + 1} of ${chunks.length} via ${spec.shortLabel} (${tagSummary})...`,
+              stageDetail: `Chunk ${i + 1}/${chunks.length}${partSuffix} · ${tagSummary}`,
+              progressPct: progressPctEstimate,
+              progressSource: 'backend-chunks',
+              completedUnits,
+              totalUnits: chunks.length
+            });
+
+            const partBuf = await synthesizeRemoteAudioPiece({
+              chunkIdx: i,
+              spokenPiece: subPieces[partIdx],
+              activeTags: chunk.activeTags,
+              pieceLabel,
+              progressPctEstimate
+            });
+            downloadedParts.push(partBuf);
           }
+          specChunkSynthesisMs.push(Date.now() - chunkStartMs);
 
-          // Immediately release ZeroGPU slot & run download + FFmpeg decode + prosody shaping in background!
-          const chunkIdxCopy = i;
-          const fileObjCopy = fileObj;
           const activeTagsCopy = chunk.activeTags;
-          postProcessPromises.push(
-            (async () => {
-              const remoteAudioPath = fileObjCopy.path;
-              const safeDownloadUrl = `${spec.baseUrl}/gradio_api/file=${encodeURI(remoteAudioPath)}`;
-              const dlTimer = createTimedAbortControl(35_000, specAbortCtrl.signal);
-              let audioResp: Response;
-              try {
-                audioResp = await fetch(safeDownloadUrl, {
-                  headers: getOptionalHfTokenHeaders(),
-                  signal: dlTimer.signal
-                });
-                if (
-                  !audioResp.ok &&
-                  typeof fileObjCopy?.url === 'string' &&
-                  fileObjCopy.url.startsWith(`${spec.baseUrl}/`)
-                ) {
-                  audioResp = await fetch(fileObjCopy.url, {
-                    headers: getOptionalHfTokenHeaders(),
-                    signal: dlTimer.signal
-                  });
-                }
-              } finally {
-                dlTimer.cleanup();
-              }
+          let sourceRawWavPath: string | null = null;
+          const tempPartPaths: string[] = [];
+          let combinedBuffer: Buffer | null = null;
 
-              if (!audioResp.ok) {
-                throw new LocalNeuralNodeError(
-                  `Failed to download cloned audio chunk ${chunkIdxCopy + 1}/${chunks.length} (HTTP ${audioResp.status}).`,
-                  422,
-                  'BUILTIN_ZERO_SHOT_DOWNLOAD_FAILED'
-                );
+          try {
+            if (downloadedParts.length === 1) {
+              combinedBuffer = downloadedParts[0];
+            } else {
+              for (let p = 0; p < downloadedParts.length; p++) {
+                const partPath = `${cachedWavPath}.part_${p}.wav`;
+                await fs.promises.writeFile(partPath, downloadedParts[p]);
+                tempPartPaths.push(partPath);
               }
+              sourceRawWavPath = `${cachedWavPath}.joined.wav`;
+              await concatenateWavChunksWithCrossfade(tempPartPaths, sourceRawWavPath, 105);
+              combinedBuffer = await fs.promises.readFile(sourceRawWavPath);
+            }
 
-              const downloadedBuf = Buffer.from(await audioResp.arrayBuffer());
-              if (downloadedBuf.length < 200) {
-                throw new LocalNeuralNodeError(
-                  `${spec.shortLabel} returned an empty WAV buffer on chunk ${chunkIdxCopy + 1}/${chunks.length}.`,
-                  422,
-                  'BUILTIN_ZERO_SHOT_EMPTY'
-                );
-              }
-
+            const prosodyFilters = buildChunkEmotionProsodyFilters(activeTagsCopy, {
+              skipTempoShaping: Boolean(spec.handlesNativeSpeed)
+            });
+            if (prosodyFilters.length === 0 && isCanonical24kMonoPcmWavBuffer(combinedBuffer)) {
+              await fs.promises.writeFile(cachedWavPath, combinedBuffer);
+            } else {
               const rawDownloadPath = `${cachedWavPath}.raw`;
-              await fs.promises.writeFile(rawDownloadPath, downloadedBuf);
+              await fs.promises.writeFile(rawDownloadPath, combinedBuffer);
               try {
-                await execFileAsync(
-                  'ffmpeg',
-                  [
-                    '-y',
-                    '-i',
-                    rawDownloadPath,
-                    '-ar',
-                    '24000',
-                    '-ac',
-                    '1',
-                    '-c:a',
-                    'pcm_s16le',
-                    cachedWavPath
-                  ],
-                  { timeout: 15000 }
-                );
+                const ffmpegArgs = ['-y', '-i', rawDownloadPath];
+                if (prosodyFilters.length > 0) {
+                  ffmpegArgs.push('-af', prosodyFilters.join(','));
+                }
+                ffmpegArgs.push('-ar', '24000', '-ac', '1', '-c:a', 'pcm_s16le', cachedWavPath);
+                await execFileAsync('ffmpeg', ffmpegArgs, { timeout: 15000 });
               } finally {
                 await fs.promises.unlink(rawDownloadPath).catch(() => {});
               }
+            }
+          } finally {
+            for (const tp of tempPartPaths) {
+              await fs.promises.unlink(tp).catch(() => {});
+            }
+            if (sourceRawWavPath) {
+              await fs.promises.unlink(sourceRawWavPath).catch(() => {});
+            }
+          }
 
-              await applyChunkEmotionProsodyShaping(cachedWavPath, activeTagsCopy);
-              let chunkDurationSec = 1.0;
-              try {
-                const stat = await fs.promises.stat(cachedWavPath);
-                chunkDurationSec = Number(Math.max(0.1, (stat.size - 44) / (24000 * 2)).toFixed(2));
-              } catch {
-                chunkDurationSec = 1.0;
-              }
-              recordCompletedStatus(chunkIdxCopy, chunkDurationSec);
-            })()
-          );
+          let chunkDurationSec = 1.0;
+          try {
+            const stat = await fs.promises.stat(cachedWavPath);
+            chunkDurationSec = Number(Math.max(0.1, (stat.size - 44) / (24000 * 2)).toFixed(2));
+          } catch {
+            chunkDurationSec = 1.0;
+          }
+          recordCompletedStatus(i, chunkDurationSec);
         }
       };
 
@@ -2318,7 +2894,6 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
             }
           })
         );
-        await Promise.all(postProcessPromises);
       } finally {
         if (abortSignal) {
           abortSignal.removeEventListener('abort', onParentAbort);
@@ -2329,12 +2904,17 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
         throw fatalWorkerError;
       }
 
+      const modelInferenceMs = Date.now() - specInferenceStartMs;
+      const concatStartMs = Date.now();
+      const chunkPreserveRelativeGain = chunks.map((c) => shouldPreserveChunkRelativeGain(c.activeTags));
       const concatInfo = await concatenateWavChunksWithCrossfade(
         chunkPaths,
         outputRawWavPath,
-        180,
-        chunkTimings
+        185,
+        chunkTimings,
+        chunkPreserveRelativeGain
       );
+      const chunkConcatMs = Date.now() - concatStartMs;
       for (const offset of concatInfo.chunkOffsets) {
         const statusEntry = chunkStatuses[offset.chunkIndex];
         if (statusEntry) {
@@ -2349,7 +2929,10 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
       return {
         modelCheckpoint: spec.modelCheckpoint,
         meanEcapaCosineSimilarity: null,
-        chunkStatuses
+        chunkStatuses,
+        modelInferenceMs,
+        chunkSynthesisMs: specChunkSynthesisMs,
+        chunkConcatMs
       };
     } catch (backendErr: any) {
       if (abortSignal?.aborted || backendErr?.code === 'JOB_CANCELLED') {
@@ -2364,9 +2947,9 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
         onProgress?.({
           stageIndex: 1,
           stageLabel: `${spec.shortLabel} queue busy — switching seamlessly to ${nextSpec.shortLabel}...`,
-          progressPct: 0,
-          progressSource: 'backend-chunks',
-          completedUnits: 0,
+          progressPct: lastKnownProgressPct,
+          progressSource: lastKnownProgressPct !== null ? 'backend-chunks' : 'indeterminate-inference',
+          completedUnits: lastKnownCompletedUnits,
           totalUnits: chunks.length
         });
         continue;
@@ -2435,12 +3018,13 @@ export async function executeSameLanguageVoiceCloning(options: {
     onProgress
   } = options;
 
+  const pipelineStartMs = Date.now();
   const effectiveAudioQuality: VoiceAudioQualityMode =
     audioQuality === 'standard' || audioQuality === 'studio_plus' ? audioQuality : 'studio';
 
   onProgress?.({
     stageIndex: 0,
-    stageLabel: 'Parsing emotion tags & validating same-language script...',
+    stageLabel: 'Parsing emotion tags & normalizing Bengali pronunciation...',
     progressPct: null,
     progressSource: 'indeterminate-inference'
   });
@@ -2471,7 +3055,7 @@ export async function executeSameLanguageVoiceCloning(options: {
 
   const langConfig = CLONING_LANGUAGES[language];
 
-  // Build sentence-aware, emotion-preserving chunks (<= 300 chars per chunk cuts multi-chunk latency ~35% while staying within neural limits)
+  // Build sentence-aware, emotion-preserving coalesced chunks (<= 420 chars per chunk cuts multi-chunk round-trips ~2-2.5x)
   const scriptChunks = buildEmotionPreservingChunks(
     parsedScript,
     splitTextIntoLinguisticSentences,
@@ -2480,6 +3064,8 @@ export async function executeSameLanguageVoiceCloning(options: {
   if (scriptChunks.length === 0) {
     throw new Error('Please enter spoken text in addition to emotion or pause tags.');
   }
+  const preprocessingMs = Date.now() - pipelineStartMs;
+  const promptPrepStartMs = Date.now();
 
   if (!referenceFilePath || !fs.existsSync(referenceFilePath)) {
     throw new LocalNeuralNodeError(
@@ -2537,14 +3123,19 @@ export async function executeSameLanguageVoiceCloning(options: {
     }
   }
 
-  // Fast-path canonical 24kHz mono PCM16 WAVs (e.g., Saved Voice Vault & studio samples) without spawning FFmpeg
+  // Fast-path canonical 24kHz mono PCM16 WAVs (e.g., Saved Voice Vault & studio samples) with in-memory caching
   let refBytes: Buffer;
+  let referenceSha256: string;
+  let cachedRefBase64: string | null = null;
   const isCanonical24kMonoWav =
     referenceAnalysis.sampleRateHz === 24000 &&
     referenceAnalysis.channels === 1 &&
     (referenceAnalysis.codecName === 'pcm_s16le' || referenceAnalysis.formatName === 'wav');
   if (isCanonical24kMonoWav) {
-    refBytes = await fs.promises.readFile(referenceFilePath);
+    const cachedRef = await loadCachedVaultAudioFile(referenceFilePath);
+    refBytes = cachedRef.bytes;
+    referenceSha256 = cachedRef.sha256;
+    cachedRefBase64 = cachedRef.base64;
   } else {
     const normalizedRefWavPath = path.join(outputDir, `${jobId}_ref_norm.wav`);
     try {
@@ -2570,48 +3161,86 @@ export async function executeSameLanguageVoiceCloning(options: {
     } finally {
       await fs.promises.unlink(normalizedRefWavPath).catch(() => {});
     }
-  }
-
-  let referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
-  // Guarantee <= 10.0s reference conditioning even for legacy Saved Voices or direct paths
-  if (refBytes.length > 44 + 24000 * 2 * 10.1) {
-    refBytes = await trimReferenceAudioForZeroShot(refBytes, outputDir, referenceSha256);
     referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
   }
+
   let preConditionedPromptBytes: Buffer | undefined;
+  let speakerPromptSha256 = referenceSha256;
   if (preConditionedPromptPath && fs.existsSync(preConditionedPromptPath)) {
     try {
-      const promptBuf = await fs.promises.readFile(preConditionedPromptPath);
-      if (promptBuf.length > 1000) {
-        preConditionedPromptBytes = promptBuf;
+      const cachedPrompt = await loadCachedVaultAudioFile(preConditionedPromptPath);
+      if (cachedPrompt.bytes.length > 1000) {
+        preConditionedPromptBytes = cachedPrompt.bytes;
+        speakerPromptSha256 = cachedPrompt.sha256;
       }
     } catch {
       preConditionedPromptBytes = undefined;
     }
   }
-  const speakerPromptSha256 = crypto
-    .createHash('sha256')
-    .update(preConditionedPromptBytes || refBytes)
-    .digest('hex');
 
-  const promptPrep = await maybeCleanTransientNoisyPrompt({
-    promptBytes: preConditionedPromptBytes || refBytes,
-    referenceAnalysis,
-    audioQuality: effectiveAudioQuality,
-    outputDir,
-    baseSha256: preConditionedPromptBytes ? speakerPromptSha256 : referenceSha256
-  });
+  // Only trim reference audio if no pre-conditioned prompt exists AND reference exceeds 9.8s
+  if (!preConditionedPromptBytes && refBytes.length > 44 + 24000 * 2 * 9.8) {
+    refBytes = await trimReferenceAudioForZeroShot(refBytes, outputDir, referenceSha256);
+    referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
+    speakerPromptSha256 = referenceSha256;
+    cachedRefBase64 = null;
+  }
+
+  let resolvedRefTranscript =
+    (referenceTranscript || '').trim() ||
+    (referenceAnalysis.detectedSpokenLanguage?.transcriptExcerpt || '').trim();
+
+  const needsRefTranscript =
+    Boolean(activeLocalUrlRaw) ||
+    (BUILTIN_ZERO_SHOT_BACKENDS[language] || []).some(
+      (s) => Boolean(s.requiresRefTranscript) && (!s.isZeroGpuShared || !isZeroGpuBackendInCooldown(s.id))
+    );
+
+  // Run prompt denoising & ref_text ASR (only when an active backend uses ref_text) in parallel
+  const [promptPrep, parallelAsrTranscript] = await Promise.all([
+    maybeCleanTransientNoisyPrompt({
+      promptBytes: preConditionedPromptBytes || refBytes,
+      referenceAnalysis,
+      audioQuality: effectiveAudioQuality,
+      outputDir,
+      baseSha256: preConditionedPromptBytes ? speakerPromptSha256 : referenceSha256
+    }),
+    !resolvedRefTranscript && needsRefTranscript && resolveRuntimeGeminiApiKey()
+      ? (async () => {
+          try {
+            const ai = getGenAIClient();
+            const trResp = await ai.models.generateContent({
+              model: 'gemini-3.5-transcribe',
+              contents: {
+                parts: [
+                  { inlineData: { mimeType: 'audio/wav', data: (cachedRefBase64 || refBytes.toString('base64')) } },
+                  {
+                    text: `Transcribe the spoken ${langConfig.englishName} reference audio verbatim in ${langConfig.scriptName} script. Output ONLY the spoken transcript.`
+                  }
+                ]
+              },
+              config: { abortSignal: AbortSignal.timeout(4500) }
+            });
+            return extractPlainTextFromAsrResponse(trResp);
+          } catch {
+            return '';
+          }
+        })()
+      : Promise.resolve('')
+  ]);
+
+  if (!resolvedRefTranscript && parallelAsrTranscript) {
+    resolvedRefTranscript = parallelAsrTranscript;
+  }
+
   const neuralRefBytes = promptPrep.cleaned && !preConditionedPromptBytes ? promptPrep.bytes : refBytes;
   const neuralPreConditionedPromptBytes = promptPrep.cleaned
     ? promptPrep.bytes
     : preConditionedPromptBytes;
   const neuralRefSha256 = promptPrep.cleaned ? promptPrep.cacheSha256 : referenceSha256;
-
-  const referenceBase64 = neuralRefBytes.toString('base64');
-  const resolvedRefTranscript =
-    (referenceTranscript || '').trim() ||
-    referenceAnalysis.detectedSpokenLanguage?.transcriptExcerpt ||
-    parsedScript.spokenText;
+  const referenceBase64 =
+    !promptPrep.cleaned && cachedRefBase64 ? cachedRefBase64 : neuralRefBytes.toString('base64');
+  const promptPrepMs = Date.now() - promptPrepStartMs;
 
   const rawWavPath = path.join(outputDir, `${jobId}_raw.wav`);
   const finalWavPath = path.join(outputDir, `${jobId}.wav`);
@@ -2652,24 +3281,26 @@ export async function executeSameLanguageVoiceCloning(options: {
       stageIndex: 2,
       stageLabel:
         effectiveAudioQuality === 'standard'
-          ? 'Finalizing lossless 24kHz WAV/MP3 loudness & anti-clipping mastering...'
+          ? 'Finalizing transparent 24kHz raw neural identity WAV/MP3...'
           : effectiveAudioQuality === 'studio_plus'
-          ? 'Applying Studio Plus 48kHz broadcast voice mastering (de-noise, EQ, de-ess, R128)...'
-          : 'Applying adaptive 48kHz Studio voice mastering (de-noise, EQ, de-ess, R128)...',
+          ? 'Applying Studio Plus 48kHz clean natural presence & R128 mastering...'
+          : 'Applying natural 48kHz Studio speaker-fidelity mastering...',
       progressPct: null,
       progressSource: 'indeterminate-inference'
     });
 
-    // Preserve genuine zero-shot neural speaker identity intact while applying adaptive broadcast voice mastering
+    const postProcessStartMs = Date.now();
+    // Preserve genuine zero-shot neural speaker identity intact with conservative speaker-anchored mastering
     const dspResult = await applyReferenceAcousticIdentityAndExport({
       rawSynthesizedWavPath: rawWavPath,
       referenceAnalysis,
       audioQuality: effectiveAudioQuality,
-      preservePitchContour: false,
-      preserveSpectralTimbre: false,
+      preservePitchContour: true,
+      preserveSpectralTimbre: true,
       outputWavPath: finalWavPath,
       outputMp3Path: finalMp3Path
     });
+    const postProcessingMs = Date.now() - postProcessStartMs;
 
     onProgress?.({
       stageIndex: 3,
@@ -2802,9 +3433,30 @@ export async function executeSameLanguageVoiceCloning(options: {
           0
         ),
         zeroLiteralTagsInAudioVerified: literalTagCheck.verified,
-        modelEmotionSupportMode: 'Mode 2 Neural Node + Prosody Volume/Tempo/Pause Shaping'
+        modelEmotionSupportMode: 'Chunk-Isolated Natural Pace, Intonation & Pause Conditioning',
+        honestCapabilityNote:
+          parsedScript.recognizedTagsUsed.length === 0
+            ? undefined
+            : parsedScript.recognizedTagsUsed.includes('happy')
+            ? 'Active emotion tags gently shape speaking pace, natural soft/emphatic shading, and pause timing without altering the speaker’s core vocal timbre or speaking bracket instructions aloud.'
+            : 'Active emotion/delivery tags are isolated per chunk and applied via gentle cadence, subtle soft/emphatic dynamics, and exact pause gaps—preserving original speaker timbre and never spoken aloud.'
       },
       audioEnhancementReport: dspResult.audioEnhancementReport,
+      timingBreakdownMs: {
+        totalMs: Date.now() - pipelineStartMs,
+        preprocessingMs,
+        promptPrepMs,
+        modelInferenceMs: mode2Outcome.modelInferenceMs,
+        chunkSynthesisMs: mode2Outcome.chunkSynthesisMs,
+        chunkConcatMs: mode2Outcome.chunkConcatMs,
+        postProcessingMs,
+        realtimeFactor: Number(
+          (
+            (Date.now() - pipelineStartMs) /
+            Math.max(100, dspResult.outputDurationSec * 1000)
+          ).toFixed(2)
+        )
+      },
       referenceDurationSec: referenceAnalysis.durationSeconds,
       outputDurationSec: dspResult.outputDurationSec,
       wavUrl: `/api/audio/generated/${jobId}.wav`,
@@ -3169,18 +3821,44 @@ interface CachedSrtChunkEntry {
   status: 'completed' | 'recovered';
 }
 
-const SRT_CHUNK_CACHE_TTL_MS = 30 * 60 * 1000;
-const SRT_CHUNK_CACHE_MAX_ENTRIES = 400;
+const SRT_CHUNK_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const SRT_CHUNK_CACHE_MAX_ENTRIES = 600;
+const SRT_CHUNK_CACHE_DIR = resolveVoiceLabStoragePaths().srtChunkCacheDir;
 const srtChunkTranscriptCache = new Map<string, CachedSrtChunkEntry>();
 
+function getSrtChunkCacheDiskPath(cacheKey: string): string {
+  const keyHash = crypto.createHash('sha256').update(cacheKey).digest('hex');
+  return path.join(SRT_CHUNK_CACHE_DIR, `${keyHash}.json`);
+}
+
 function getCachedSrtChunk(cacheKey: string): CachedSrtChunkEntry | null {
+  const now = Date.now();
   const entry = srtChunkTranscriptCache.get(cacheKey);
-  if (!entry) return null;
-  if (Date.now() - entry.cachedAtMs > SRT_CHUNK_CACHE_TTL_MS) {
-    srtChunkTranscriptCache.delete(cacheKey);
+  if (entry) {
+    if (now - entry.cachedAtMs > SRT_CHUNK_CACHE_TTL_MS) {
+      srtChunkTranscriptCache.delete(cacheKey);
+    } else {
+      return entry;
+    }
+  }
+  // Disk read-through so completed chunks survive server restarts and transient retries
+  try {
+    const diskPath = getSrtChunkCacheDiskPath(cacheKey);
+    if (!fs.existsSync(diskPath)) return null;
+    const raw = fs.readFileSync(diskPath, 'utf8');
+    const parsed = JSON.parse(raw) as CachedSrtChunkEntry;
+    if (!parsed || typeof parsed.cachedAtMs !== 'number' || !Array.isArray(parsed.canonicalTexts)) {
+      return null;
+    }
+    if (now - parsed.cachedAtMs > SRT_CHUNK_CACHE_TTL_MS) {
+      fs.unlinkSync(diskPath);
+      return null;
+    }
+    srtChunkTranscriptCache.set(cacheKey, parsed);
+    return parsed;
+  } catch {
     return null;
   }
-  return entry;
 }
 
 function setCachedSrtChunk(cacheKey: string, entry: CachedSrtChunkEntry): void {
@@ -3189,6 +3867,16 @@ function setCachedSrtChunk(cacheKey: string, entry: CachedSrtChunkEntry): void {
     if (oldestKey) srtChunkTranscriptCache.delete(oldestKey);
   }
   srtChunkTranscriptCache.set(cacheKey, entry);
+  // Best-effort atomic write-through to disk so long-audio chunks persist across retries/restarts
+  try {
+    fs.mkdirSync(SRT_CHUNK_CACHE_DIR, { recursive: true });
+    const diskPath = getSrtChunkCacheDiskPath(cacheKey);
+    const tmpPath = `${diskPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(entry), 'utf8');
+    fs.renameSync(tmpPath, diskPath);
+  } catch {
+    // RAM cache remains active even if disk write fails
+  }
 }
 
 function stripJsonCodeFences(raw: string): string {
@@ -3237,6 +3925,11 @@ export async function executeMultilingualSrtPipeline(options: {
   audioPreviewUrl: string;
   signal?: AbortSignal;
   onProgress?: (event: BackendPipelineProgressEvent) => void;
+  _testAsrOverride?: (params: {
+    chunkIndex: number;
+    model: string;
+    isStructured: boolean;
+  }) => Promise<string | null>;
 }): Promise<SrtTranscriptionResult> {
   const startWallTime = Date.now();
   const {
@@ -3247,14 +3940,15 @@ export async function executeMultilingualSrtPipeline(options: {
     requestedLanguage,
     audioPreviewUrl,
     signal,
-    onProgress
+    onProgress,
+    _testAsrOverride
   } = options;
 
   if (!filePath || !fs.existsSync(filePath)) {
     throw new Error('Uploaded audio file could not be found on server for transcription.');
   }
 
-  const ai = getGenAIClient();
+  const ai = _testAsrOverride ? null : getGenAIClient();
 
   onProgress?.({
     stageIndex: 0,
@@ -3270,15 +3964,22 @@ export async function executeMultilingualSrtPipeline(options: {
     22
   );
 
-  const allChunkSegments: SrtSegment[] = [];
-  const chunksProcessed: SrtTranscriptionResult['chunksProcessed'] = [];
+  interface PerChunkSrtOutcome {
+    chunkIndex: number;
+    startSec: number;
+    endSec: number;
+    languageCode: string;
+    languageName: string;
+    nativeScriptName: string;
+    canonicalTexts: string[];
+    segments: SrtSegment[];
+    status: 'completed' | 'recovered';
+  }
+
+  const perChunkOutcomes: Array<PerChunkSrtOutcome | null> = new Array(chunks.length).fill(null);
   const initialLangMeta = detectLanguageAndScriptFromText('', requestedLanguage);
-  let detectedLanguageCode = initialLangMeta.code;
-  let detectedLanguageName = initialLangMeta.name;
-  let nativeScriptName = initialLangMeta.script;
-  let languageResolvedFromSpeech = false;
-  const canonicalTranscriptParts: string[] = [];
   let lastAsrError: any = null;
+  let completedChunksCount = 0;
 
   const langHintObj = SRT_SUPPORTED_LANGUAGES.find((l) => l.code === requestedLanguage);
   const languageDirective =
@@ -3292,160 +3993,176 @@ export async function executeMultilingualSrtPipeline(options: {
           langHintObj?.nativeLabel || ''
         }). NEVER translate into another language.`;
 
-  try {
-    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-      if (signal?.aborted) {
-        throw createAbortError();
-      }
+  const isMultiChunk = chunks.length > 1;
+  const workerCount = chunks.length > 1 ? Math.min(2, chunks.length) : 1;
+  const pipelineAbortCtrl = new AbortController();
+  const onExternalAbort = () => {
+    pipelineAbortCtrl.abort(signal?.reason || createAbortError());
+  };
+  if (signal) {
+    if (signal.aborted) {
+      throw createAbortError();
+    }
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
 
-      const chunk = chunks[cIdx];
-      const isMultiChunk = chunks.length > 1;
-      onProgress?.({
-        stageIndex: 1,
-        stageLabel: isMultiChunk
-          ? `Transcribing audio chunk ${cIdx + 1} of ${chunks.length} with Gemini ASR...`
-          : 'Transcribing speech audio with Gemini Multilingual ASR...',
-        stageDetail: isMultiChunk ? `Chunk ${cIdx + 1}/${chunks.length}` : undefined,
-        progressPct: isMultiChunk ? Math.round((cIdx / chunks.length) * 100) : null,
-        progressSource: isMultiChunk ? 'backend-chunks' : 'indeterminate-inference',
-        completedUnits: isMultiChunk ? cIdx : undefined,
-        totalUnits: isMultiChunk ? chunks.length : undefined
-      });
-      const chunkDuration = Number((chunk.endSec - chunk.startSec).toFixed(2));
-      const [chunkBytes, acousticProfile] = await Promise.all([
-        fs.promises.readFile(chunk.chunkFilePath),
-        extractChunkAcousticTimingProfile(chunk.chunkFilePath)
-      ]);
+  let nextChunkCursor = 0;
+  let fatalWorkerErr: any = null;
 
-      const chunkCacheKey = crypto
-        .createHash('sha256')
-        .update(chunkBytes)
-        .update(`|${requestedLanguage}`)
-        .digest('hex');
-      const cachedChunk = getCachedSrtChunk(chunkCacheKey);
+  const processSingleChunk = async (cIdx: number) => {
+    if (pipelineAbortCtrl.signal.aborted || signal?.aborted) {
+      throw createAbortError();
+    }
 
-      if (cachedChunk) {
-        if (!languageResolvedFromSpeech) {
-          detectedLanguageCode = cachedChunk.languageCode;
-          detectedLanguageName = cachedChunk.languageName;
-          nativeScriptName = cachedChunk.nativeScriptName;
-          languageResolvedFromSpeech = true;
-        }
-        canonicalTranscriptParts.push(...cachedChunk.canonicalTexts);
+    const chunk = chunks[cIdx];
+    const chunkDuration = Number((chunk.endSec - chunk.startSec).toFixed(2));
+    const [chunkBytes, acousticProfile] = await Promise.all([
+      fs.promises.readFile(chunk.chunkFilePath),
+      extractChunkAcousticTimingProfile(chunk.chunkFilePath)
+    ]);
 
-        const cachedRawSegs: RawAsrSegmentInput[] = cachedChunk.rawSegments
-          ? cachedChunk.rawSegments
-          : cachedChunk.fallbackText
-          ? [
-              {
-                startSec: acousticProfile.activeSpeechStartMs / 1000,
-                endSec: acousticProfile.activeSpeechEndMs / 1000,
-                text: cachedChunk.fallbackText
-              }
-            ]
+    const chunkCacheKey = crypto
+      .createHash('sha256')
+      .update(chunkBytes)
+      .update(`|${requestedLanguage}`)
+      .digest('hex');
+    const cachedChunk = getCachedSrtChunk(chunkCacheKey);
+
+    if (cachedChunk) {
+      const cachedRawSegs: RawAsrSegmentInput[] = cachedChunk.rawSegments
+        ? cachedChunk.rawSegments
+        : cachedChunk.fallbackText
+        ? [
+            {
+              startSec: acousticProfile.activeSpeechStartMs / 1000,
+              endSec: acousticProfile.activeSpeechEndMs / 1000,
+              text: cachedChunk.fallbackText
+            }
+          ]
+        : [];
+
+      const segmentedCachedBlocks =
+        cachedRawSegs.length > 0
+          ? segmentChunkAsrIntoReadableSrtBlocks({
+              rawSegments: cachedRawSegs,
+              chunkStartSec: chunk.startSec,
+              chunkEndSec: chunk.endSec,
+              acousticProfile,
+              languageCode: cachedChunk.languageCode || initialLangMeta.code
+            })
           : [];
 
-        const segmentedCachedBlocks =
-          cachedRawSegs.length > 0
-            ? segmentChunkAsrIntoReadableSrtBlocks({
-                rawSegments: cachedRawSegs,
-                chunkStartSec: chunk.startSec,
-                chunkEndSec: chunk.endSec,
-                acousticProfile,
-                languageCode: detectedLanguageCode
-              })
-            : [];
+      perChunkOutcomes[cIdx] = {
+        chunkIndex: chunk.chunkIndex,
+        startSec: chunk.startSec,
+        endSec: chunk.endSec,
+        languageCode: cachedChunk.languageCode || initialLangMeta.code,
+        languageName: cachedChunk.languageName || initialLangMeta.name,
+        nativeScriptName: cachedChunk.nativeScriptName || initialLangMeta.script,
+        canonicalTexts: cachedChunk.canonicalTexts,
+        segments: segmentedCachedBlocks,
+        status: cachedChunk.status
+      };
 
-        allChunkSegments.push(...segmentedCachedBlocks);
-        chunksProcessed.push({
-          chunkIndex: chunk.chunkIndex,
-          startSec: chunk.startSec,
-          endSec: chunk.endSec,
-          segmentCount: segmentedCachedBlocks.length,
-          status: cachedChunk.status
+      completedChunksCount++;
+      if (isMultiChunk) {
+        onProgress?.({
+          stageIndex: 1,
+          stageLabel: `Restored verified chunk ${completedChunksCount} of ${chunks.length} from cache`,
+          stageDetail: `Chunk ${cIdx + 1}/${chunks.length} (cached)`,
+          progressPct: Math.min(98, Math.round((completedChunksCount / chunks.length) * 100)),
+          progressSource: 'backend-chunks',
+          completedUnits: completedChunksCount,
+          totalUnits: chunks.length
         });
-
-        if (isMultiChunk) {
-          onProgress?.({
-            stageIndex: 1,
-            stageLabel: `Restored verified chunk ${cIdx + 1} of ${chunks.length} from cache`,
-            stageDetail: `Chunk ${cIdx + 1}/${chunks.length} (cached)`,
-            progressPct: Math.round(((cIdx + 1) / chunks.length) * 100),
-            progressSource: 'backend-chunks',
-            completedUnits: cIdx + 1,
-            totalUnits: chunks.length
-          });
-        }
-        continue;
       }
+      return;
+    }
 
-      // Gentle pacing between consecutive non-cached ASR requests to reduce burst 503 spikes
-      if (isMultiChunk && cIdx > 0) {
-        await sleepWithAbort(120, signal);
-      }
+    onProgress?.({
+      stageIndex: 1,
+      stageLabel: isMultiChunk
+        ? `Transcribing chunk ${cIdx + 1}/${chunks.length} (${completedChunksCount}/${chunks.length} ready) with Gemini ASR...`
+        : 'Transcribing speech audio with Gemini Multilingual ASR...',
+      stageDetail: isMultiChunk ? `Chunk ${cIdx + 1}/${chunks.length}` : undefined,
+      progressPct: isMultiChunk
+        ? Math.min(98, Math.round((completedChunksCount / chunks.length) * 100))
+        : null,
+      progressSource: isMultiChunk ? 'backend-chunks' : 'indeterminate-inference',
+      completedUnits: isMultiChunk ? completedChunksCount : undefined,
+      totalUnits: isMultiChunk ? chunks.length : undefined
+    });
 
-      const base64Chunk = chunkBytes.toString('base64');
+    const base64Chunk = chunkBytes.toString('base64');
+    const pauseHints = acousticProfile.pauses.slice(0, 35).map((p) => ({
+      pauseStartSec: Number((p.startMs / 1000).toFixed(2)),
+      pauseEndSec: Number((p.endMs / 1000).toFixed(2))
+    }));
 
-      const pauseHints = acousticProfile.pauses.slice(0, 35).map((p) => ({
-        pauseStartSec: Number((p.startMs / 1000).toFixed(2)),
-        pauseEndSec: Number((p.endMs / 1000).toFixed(2))
-      }));
+    const pauseHintText =
+      pauseHints.length > 0
+        ? `Acoustic analysis detected speech from ${(
+            acousticProfile.activeSpeechStartMs / 1000
+          ).toFixed(2)}s to ${(acousticProfile.activeSpeechEndMs / 1000).toFixed(
+            2
+          )}s with natural acoustic pauses at: ${JSON.stringify(
+            pauseHints
+          )}. Split every sentence into its own separate subtitle segment aligned to these speech boundaries within [0, ${chunkDuration}].`
+        : `Active speech spans ${(acousticProfile.activeSpeechStartMs / 1000).toFixed(2)}s to ${(
+            acousticProfile.activeSpeechEndMs / 1000
+          ).toFixed(
+            2
+          )}s within this ${chunkDuration}s clip. Split every individual sentence into its own separate subtitle segment.`;
 
-      const pauseHintText =
-        pauseHints.length > 0
-          ? `Acoustic analysis detected speech from ${(
-              acousticProfile.activeSpeechStartMs / 1000
-            ).toFixed(2)}s to ${(acousticProfile.activeSpeechEndMs / 1000).toFixed(
-              2
-            )}s with natural acoustic pauses at: ${JSON.stringify(
-              pauseHints
-            )}. Split every sentence into its own separate subtitle segment aligned to these speech boundaries within [0, ${chunkDuration}].`
-          : `Active speech spans ${(acousticProfile.activeSpeechStartMs / 1000).toFixed(2)}s to ${(
-              acousticProfile.activeSpeechEndMs / 1000
-            ).toFixed(
-              2
-            )}s within this ${chunkDuration}s clip. Split every individual sentence into its own separate subtitle segment.`;
+    const structuredAsrModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
+    let structuredSucceeded = false;
 
-      // Active @google/genai multimodal models for structured word/sentence timestamp ASR
-      const structuredAsrModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
-      let structuredSucceeded = false;
-
-      for (const asrModel of structuredAsrModels) {
-        try {
-          const response = await callWithTransientBackoff({
-            maxAttempts: 2,
-            baseDelayMs: 1200,
-            maxDelayMs: 6000,
-            signal,
-            onRetry: (attempt, maxAttempts, waitMs, classified) => {
-              onProgress?.({
-                stageIndex: 1,
-                stageLabel: isMultiChunk
-                  ? `Chunk ${cIdx + 1}/${chunks.length} transient ${classified.httpStatus || 'network'} on ${asrModel} — retrying (${attempt + 1}/${maxAttempts}) in ${(waitMs / 1000).toFixed(1)}s...`
-                  : `Temporary ${classified.httpStatus || 'network'} on ${asrModel} — retrying (${attempt + 1}/${maxAttempts})...`,
-                stageDetail: isMultiChunk
-                  ? `Chunk ${cIdx + 1}/${chunks.length} retry ${attempt + 1}/${maxAttempts}`
-                  : undefined,
-                progressPct: isMultiChunk ? Math.round((cIdx / chunks.length) * 100) : null,
-                progressSource: isMultiChunk ? 'backend-chunks' : 'indeterminate-inference',
-                completedUnits: isMultiChunk ? cIdx : undefined,
-                totalUnits: isMultiChunk ? chunks.length : undefined
+    for (const asrModel of structuredAsrModels) {
+      try {
+        const response = await callWithTransientBackoff({
+          maxAttempts: 2,
+          baseDelayMs: 1200,
+          maxDelayMs: 6000,
+          signal: pipelineAbortCtrl.signal,
+          onRetry: (attempt, maxAttempts, waitMs, classified) => {
+            onProgress?.({
+              stageIndex: 1,
+              stageLabel: isMultiChunk
+                ? `Chunk ${cIdx + 1}/${chunks.length} transient ${classified.httpStatus || 'network'} on ${asrModel} — retrying (${attempt + 1}/${maxAttempts}) in ${(waitMs / 1000).toFixed(1)}s...`
+                : `Temporary ${classified.httpStatus || 'network'} on ${asrModel} — retrying (${attempt + 1}/${maxAttempts})...`,
+              stageDetail: isMultiChunk
+                ? `Chunk ${cIdx + 1}/${chunks.length} retry ${attempt + 1}/${maxAttempts}`
+                : undefined,
+              progressPct: isMultiChunk
+                ? Math.min(98, Math.round((completedChunksCount / chunks.length) * 100))
+                : null,
+              progressSource: isMultiChunk ? 'backend-chunks' : 'indeterminate-inference',
+              completedUnits: isMultiChunk ? completedChunksCount : undefined,
+              totalUnits: isMultiChunk ? chunks.length : undefined
+            });
+          },
+          operation: async () => {
+            if (_testAsrOverride) {
+              const mockedText = await _testAsrOverride({
+                chunkIndex: cIdx,
+                model: asrModel,
+                isStructured: true
               });
-            },
-            operation: () =>
-              withPromiseTimeout(
-                ai.models.generateContent({
-                  model: asrModel,
-                  contents: {
-                    parts: [
-                      {
-                        inlineData: {
-                          mimeType: 'audio/wav',
-                          data: base64Chunk
-                        }
-                      },
-                      {
-                        text: `You are a precision multilingual Automatic Speech Recognition (ASR) and SubRip (SRT) subtitle alignment engine.
+              return { text: mockedText ?? '{}' } as any;
+            }
+            return withPromiseTimeout(
+              ai!.models.generateContent({
+                model: asrModel,
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: 'audio/wav',
+                        data: base64Chunk
+                      }
+                    },
+                    {
+                      text: `You are a precision multilingual Automatic Speech Recognition (ASR) and SubRip (SRT) subtitle alignment engine.
 ${languageDirective}
 ${pauseHintText}
 
@@ -3455,128 +4172,259 @@ Requirements:
 3. Keep each segment concise (1 to 5 seconds, max 2 lines) and split only at natural grammatical clause boundaries.
 4. Provide accurate numeric decimal seconds (e.g., 1.42, 4.85 — NEVER MM:SS strings) for startSec and endSec strictly within [0, ${chunkDuration}] relative to the start of THIS audio clip, matching exact audible speech boundaries with zero artificial gaps across continuous speech, and include word-level timestamps in 'words' when possible.
 5. Preserve every spoken word and native Unicode punctuation verbatim without omission or translation.`
-                      }
-                    ]
-                  },
-                  config: {
-                    responseMimeType: 'application/json',
-                    responseSchema: {
-                      type: Type.OBJECT,
-                      properties: {
-                        detectedLanguageCode: {
-                          type: Type.STRING,
-                          description: "ISO-639-1 code of the spoken language, e.g. 'bn', 'hi', 'en', 'ar'"
-                        },
-                        detectedLanguageName: {
-                          type: Type.STRING,
-                          description: 'Language name, e.g. Bengali (বাংলা), Hindi (हिन्दी), English'
-                        },
-                        nativeScriptName: {
-                          type: Type.STRING,
-                          description: 'Script used, e.g. Bengali Unicode, Devanagari, Latin'
-                        },
-                        segments: {
-                          type: Type.ARRAY,
-                          items: {
-                            type: Type.OBJECT,
-                            properties: {
-                              startSec: {
-                                type: Type.NUMBER,
-                                description: 'Segment start time in seconds relative to chunk start'
-                              },
-                              endSec: {
-                                type: Type.NUMBER,
-                                description: 'Segment end time in seconds relative to chunk start'
-                              },
-                              text: {
-                                type: Type.STRING,
-                                description: 'Verbatim transcript of this single sentence/clause in original script'
-                              },
-                              words: {
-                                type: Type.ARRAY,
-                                items: {
-                                  type: Type.OBJECT,
-                                  properties: {
-                                    word: { type: Type.STRING },
-                                    startSec: { type: Type.NUMBER },
-                                    endSec: { type: Type.NUMBER }
-                                  },
-                                  required: ['word', 'startSec', 'endSec']
-                                }
-                              }
+                    }
+                  ]
+                },
+                config: {
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      detectedLanguageCode: {
+                        type: Type.STRING,
+                        description: "ISO-639-1 code of the spoken language, e.g. 'bn', 'hi', 'en', 'ar'"
+                      },
+                      detectedLanguageName: {
+                        type: Type.STRING,
+                        description: 'Language name, e.g. Bengali (বাংলা), Hindi (हिन्दी), English'
+                      },
+                      nativeScriptName: {
+                        type: Type.STRING,
+                        description: 'Script used, e.g. Bengali Unicode, Devanagari, Latin'
+                      },
+                      segments: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            startSec: {
+                              type: Type.NUMBER,
+                              description: 'Segment start time in seconds relative to chunk start'
                             },
-                            required: ['startSec', 'endSec', 'text']
-                          }
+                            endSec: {
+                              type: Type.NUMBER,
+                              description: 'Segment end time in seconds relative to chunk start'
+                            },
+                            text: {
+                              type: Type.STRING,
+                              description: 'Verbatim transcript of this single sentence/clause in original script'
+                            },
+                            words: {
+                              type: Type.ARRAY,
+                              items: {
+                                type: Type.OBJECT,
+                                properties: {
+                                  word: { type: Type.STRING },
+                                  startSec: { type: Type.NUMBER },
+                                  endSec: { type: Type.NUMBER }
+                                },
+                                required: ['word', 'startSec', 'endSec']
+                              }
+                            }
+                          },
+                          required: ['startSec', 'endSec', 'text']
+                        }
+                      }
+                    },
+                    required: ['detectedLanguageCode', 'detectedLanguageName', 'nativeScriptName', 'segments']
+                  }
+                }
+              }),
+              22_000,
+              asrModel
+            );
+          }
+        });
+
+        const parsed = JSON.parse(stripJsonCodeFences(response.text ?? '{}'));
+        const rawSegs: RawAsrSegmentInput[] = Array.isArray(parsed.segments) ? parsed.segments : [];
+        const cleanRawSegs = sanitizeRawAsrSegmentsOverlap(rawSegs);
+
+        if (cleanRawSegs.length === 0) {
+          continue;
+        }
+
+        const combinedChunkText = cleanRawSegs.map((s) => s.text).join(' ');
+        const inferredMeta = detectLanguageAndScriptFromText(combinedChunkText, requestedLanguage);
+        const resolvedLangCode = (parsed.detectedLanguageCode || inferredMeta.code).toLowerCase();
+        const resolvedLangName = parsed.detectedLanguageName || inferredMeta.name;
+        const resolvedScriptName = parsed.nativeScriptName || inferredMeta.script;
+
+        const chunkCanonicalTexts: string[] = [];
+        for (const rs of cleanRawSegs) {
+          if (rs.text && String(rs.text).trim()) {
+            const cleanPiece = String(rs.text).replace(/\s+/g, ' ').trim();
+            chunkCanonicalTexts.push(cleanPiece);
+          }
+        }
+
+        const segmentedChunkBlocks = segmentChunkAsrIntoReadableSrtBlocks({
+          rawSegments: cleanRawSegs,
+          chunkStartSec: chunk.startSec,
+          chunkEndSec: chunk.endSec,
+          acousticProfile,
+          languageCode: resolvedLangCode
+        });
+
+        perChunkOutcomes[cIdx] = {
+          chunkIndex: chunk.chunkIndex,
+          startSec: chunk.startSec,
+          endSec: chunk.endSec,
+          languageCode: resolvedLangCode,
+          languageName: resolvedLangName,
+          nativeScriptName: resolvedScriptName,
+          canonicalTexts: chunkCanonicalTexts,
+          segments: segmentedChunkBlocks,
+          status: 'completed'
+        };
+
+        setCachedSrtChunk(chunkCacheKey, {
+          cachedAtMs: Date.now(),
+          languageCode: resolvedLangCode,
+          languageName: resolvedLangName,
+          nativeScriptName: resolvedScriptName,
+          canonicalTexts: chunkCanonicalTexts,
+          rawSegments: cleanRawSegs,
+          status: 'completed'
+        });
+
+        structuredSucceeded = true;
+        break;
+      } catch (err: any) {
+        if (err instanceof QuotaExhaustedError || err?.name === 'AbortError') {
+          throw err;
+        }
+        lastAsrError = err;
+      }
+    }
+
+    if (!structuredSucceeded) {
+      const fallbackCandidates: {
+        model: string;
+        maxAttempts: number;
+        timeoutMs: number;
+        promptText: string;
+      }[] = [
+        {
+          model: 'gemini-3.5-transcribe',
+          maxAttempts: 4,
+          timeoutMs: 30_000,
+          promptText: `${languageDirective} Transcribe this audio verbatim in its original spoken language and native script with accurate sentence punctuation. Do not translate.`
+        },
+        {
+          model: 'gemini-4-hydrogen',
+          maxAttempts: 3,
+          timeoutMs: 28_000,
+          promptText: `${languageDirective} Output ONLY the verbatim spoken transcription text in its original spoken language and native script with accurate sentence punctuation. Do not translate, do not add timestamps, labels, markdown, or commentary.`
+        },
+        {
+          model: 'gemini-3.1-flash-lite',
+          maxAttempts: 2,
+          timeoutMs: 25_000,
+          promptText: `${languageDirective} Output ONLY the verbatim spoken transcription text in its original spoken language and native script with accurate sentence punctuation. Do not translate, do not add timestamps, labels, markdown, or commentary.`
+        }
+      ];
+
+      let fallbackSucceeded = false;
+
+      for (const candidate of fallbackCandidates) {
+        try {
+          const fallbackResp = await callWithTransientBackoff({
+            maxAttempts: candidate.maxAttempts,
+            baseDelayMs: 1400,
+            maxDelayMs: 12_000,
+            signal: pipelineAbortCtrl.signal,
+            onRetry: (attempt, maxAttempts, waitMs, classified) => {
+              onProgress?.({
+                stageIndex: 1,
+                stageLabel: isMultiChunk
+                  ? `Chunk ${cIdx + 1}/${chunks.length}: ${candidate.model} busy (HTTP ${classified.httpStatus || 'retry'}) — retrying attempt ${attempt + 1}/${maxAttempts} in ${(waitMs / 1000).toFixed(1)}s...`
+                  : `${candidate.model} busy (HTTP ${classified.httpStatus || 'retry'}) — retrying attempt ${attempt + 1}/${maxAttempts} in ${(waitMs / 1000).toFixed(1)}s...`,
+                stageDetail: isMultiChunk
+                  ? `Chunk ${cIdx + 1}/${chunks.length} retry ${attempt + 1}/${maxAttempts}`
+                  : undefined,
+                progressPct: isMultiChunk
+                  ? Math.min(98, Math.round((completedChunksCount / chunks.length) * 100))
+                  : null,
+                progressSource: isMultiChunk ? 'backend-chunks' : 'indeterminate-inference',
+                completedUnits: isMultiChunk ? completedChunksCount : undefined,
+                totalUnits: isMultiChunk ? chunks.length : undefined
+              });
+            },
+            operation: async () => {
+              if (_testAsrOverride) {
+                const mockedText = await _testAsrOverride({
+                  chunkIndex: cIdx,
+                  model: candidate.model,
+                  isStructured: false
+                });
+                return { text: mockedText ?? '' } as any;
+              }
+              return withPromiseTimeout(
+                ai!.models.generateContent({
+                  model: candidate.model,
+                  contents: {
+                    parts: [
+                      {
+                        inlineData: {
+                          mimeType: 'audio/wav',
+                          data: base64Chunk
                         }
                       },
-                      required: ['detectedLanguageCode', 'detectedLanguageName', 'nativeScriptName', 'segments']
-                    }
+                      {
+                        text: candidate.promptText
+                      }
+                    ]
                   }
                 }),
-                22_000,
-                asrModel
-              )
-          });
-
-          const parsed = JSON.parse(stripJsonCodeFences(response.text ?? '{}'));
-          const rawSegs: RawAsrSegmentInput[] = Array.isArray(parsed.segments) ? parsed.segments : [];
-          const cleanRawSegs = sanitizeRawAsrSegmentsOverlap(rawSegs);
-
-          if (cleanRawSegs.length === 0) {
-            continue;
-          }
-
-          const combinedChunkText = cleanRawSegs.map((s) => s.text).join(' ');
-          const inferredMeta = detectLanguageAndScriptFromText(combinedChunkText, requestedLanguage);
-          const resolvedLangCode = (parsed.detectedLanguageCode || inferredMeta.code).toLowerCase();
-          const resolvedLangName = parsed.detectedLanguageName || inferredMeta.name;
-          const resolvedScriptName = parsed.nativeScriptName || inferredMeta.script;
-
-          if (!languageResolvedFromSpeech) {
-            detectedLanguageCode = resolvedLangCode;
-            detectedLanguageName = resolvedLangName;
-            nativeScriptName = resolvedScriptName;
-            languageResolvedFromSpeech = true;
-          }
-
-          const chunkCanonicalTexts: string[] = [];
-          for (const rs of cleanRawSegs) {
-            if (rs.text && String(rs.text).trim()) {
-              const cleanPiece = String(rs.text).replace(/\s+/g, ' ').trim();
-              chunkCanonicalTexts.push(cleanPiece);
-              canonicalTranscriptParts.push(cleanPiece);
+                candidate.timeoutMs,
+                candidate.model
+              );
             }
-          }
-
-          const segmentedChunkBlocks = segmentChunkAsrIntoReadableSrtBlocks({
-            rawSegments: cleanRawSegs,
-            chunkStartSec: chunk.startSec,
-            chunkEndSec: chunk.endSec,
-            acousticProfile,
-            languageCode: detectedLanguageCode
           });
 
-          allChunkSegments.push(...segmentedChunkBlocks);
+          const fallbackText = extractPlainTextFromAsrResponse(fallbackResp);
+          let fallbackBlocks: SrtSegment[] = [];
+          let resolvedMeta = initialLangMeta;
+          if (fallbackText) {
+            resolvedMeta = detectLanguageAndScriptFromText(fallbackText, requestedLanguage);
+            fallbackBlocks = segmentChunkAsrIntoReadableSrtBlocks({
+              rawSegments: [
+                {
+                  startSec: acousticProfile.activeSpeechStartMs / 1000,
+                  endSec: acousticProfile.activeSpeechEndMs / 1000,
+                  text: fallbackText
+                }
+              ],
+              chunkStartSec: chunk.startSec,
+              chunkEndSec: chunk.endSec,
+              acousticProfile,
+              languageCode: resolvedMeta.code
+            });
 
-          chunksProcessed.push({
+            setCachedSrtChunk(chunkCacheKey, {
+              cachedAtMs: Date.now(),
+              languageCode: resolvedMeta.code,
+              languageName: resolvedMeta.name,
+              nativeScriptName: resolvedMeta.script,
+              canonicalTexts: [fallbackText],
+              fallbackText,
+              status: 'recovered'
+            });
+          }
+
+          perChunkOutcomes[cIdx] = {
             chunkIndex: chunk.chunkIndex,
             startSec: chunk.startSec,
             endSec: chunk.endSec,
-            segmentCount: segmentedChunkBlocks.length,
-            status: 'completed'
-          });
-
-          setCachedSrtChunk(chunkCacheKey, {
-            cachedAtMs: Date.now(),
-            languageCode: resolvedLangCode,
-            languageName: resolvedLangName,
-            nativeScriptName: resolvedScriptName,
-            canonicalTexts: chunkCanonicalTexts,
-            rawSegments: cleanRawSegs,
-            status: 'completed'
-          });
-
-          structuredSucceeded = true;
+            languageCode: resolvedMeta.code,
+            languageName: resolvedMeta.name,
+            nativeScriptName: resolvedMeta.script,
+            canonicalTexts: fallbackText ? [fallbackText] : [],
+            segments: fallbackBlocks,
+            status: 'recovered'
+          };
+          fallbackSucceeded = true;
           break;
         } catch (err: any) {
           if (err instanceof QuotaExhaustedError || err?.name === 'AbortError') {
@@ -3586,171 +4434,125 @@ Requirements:
         }
       }
 
-      if (!structuredSucceeded) {
-        // Resilient failover pool: dedicated ASR (gemini-3.5-transcribe) with exponential backoff,
-        // then general multimodal ASR models (gemini-4-hydrogen, gemini-3.1-flash-lite) in case
-        // gemini-3.5-transcribe suffers a prolonged 503 demand spike.
-        const fallbackCandidates: {
-          model: string;
-          maxAttempts: number;
-          timeoutMs: number;
-          promptText: string;
-        }[] = [
-          {
-            model: 'gemini-3.5-transcribe',
-            maxAttempts: 4,
-            timeoutMs: 30_000,
-            promptText: `${languageDirective} Transcribe this audio verbatim in its original spoken language and native script with accurate sentence punctuation. Do not translate.`
-          },
-          {
-            model: 'gemini-4-hydrogen',
-            maxAttempts: 3,
-            timeoutMs: 28_000,
-            promptText: `${languageDirective} Output ONLY the verbatim spoken transcription text in its original spoken language and native script with accurate sentence punctuation. Do not translate, do not add timestamps, labels, markdown, or commentary.`
-          },
-          {
-            model: 'gemini-3.1-flash-lite',
-            maxAttempts: 2,
-            timeoutMs: 25_000,
-            promptText: `${languageDirective} Output ONLY the verbatim spoken transcription text in its original spoken language and native script with accurate sentence punctuation. Do not translate, do not add timestamps, labels, markdown, or commentary.`
-          }
-        ];
-
-        let fallbackSucceeded = false;
-
-        for (const candidate of fallbackCandidates) {
-          try {
-            const fallbackResp = await callWithTransientBackoff({
-              maxAttempts: candidate.maxAttempts,
-              baseDelayMs: 1400,
-              maxDelayMs: 12_000,
-              signal,
-              onRetry: (attempt, maxAttempts, waitMs, classified) => {
-                onProgress?.({
-                  stageIndex: 1,
-                  stageLabel: isMultiChunk
-                    ? `Chunk ${cIdx + 1}/${chunks.length}: ${candidate.model} busy (HTTP ${classified.httpStatus || 'retry'}) — retrying attempt ${attempt + 1}/${maxAttempts} in ${(waitMs / 1000).toFixed(1)}s...`
-                    : `${candidate.model} busy (HTTP ${classified.httpStatus || 'retry'}) — retrying attempt ${attempt + 1}/${maxAttempts} in ${(waitMs / 1000).toFixed(1)}s...`,
-                  stageDetail: isMultiChunk
-                    ? `Chunk ${cIdx + 1}/${chunks.length} retry ${attempt + 1}/${maxAttempts}`
-                    : undefined,
-                  progressPct: isMultiChunk ? Math.round((cIdx / chunks.length) * 100) : null,
-                  progressSource: isMultiChunk ? 'backend-chunks' : 'indeterminate-inference',
-                  completedUnits: isMultiChunk ? cIdx : undefined,
-                  totalUnits: isMultiChunk ? chunks.length : undefined
-                });
-              },
-              operation: () =>
-                withPromiseTimeout(
-                  ai.models.generateContent({
-                    model: candidate.model,
-                    contents: {
-                      parts: [
-                        {
-                          inlineData: {
-                            mimeType: 'audio/wav',
-                            data: base64Chunk
-                          }
-                        },
-                        {
-                          text: candidate.promptText
-                        }
-                      ]
-                    }
-                  }),
-                  candidate.timeoutMs,
-                  candidate.model
-                )
-            });
-
-            const fallbackText = extractPlainTextFromAsrResponse(fallbackResp);
-            let fallbackBlocks: SrtSegment[] = [];
-            if (fallbackText) {
-              const inferredMeta = detectLanguageAndScriptFromText(fallbackText, requestedLanguage);
-              if (!languageResolvedFromSpeech) {
-                detectedLanguageCode = inferredMeta.code;
-                detectedLanguageName = inferredMeta.name;
-                nativeScriptName = inferredMeta.script;
-                languageResolvedFromSpeech = true;
-              }
-
-              canonicalTranscriptParts.push(fallbackText);
-
-              fallbackBlocks = segmentChunkAsrIntoReadableSrtBlocks({
-                rawSegments: [
-                  {
-                    startSec: acousticProfile.activeSpeechStartMs / 1000,
-                    endSec: acousticProfile.activeSpeechEndMs / 1000,
-                    text: fallbackText
-                  }
-                ],
-                chunkStartSec: chunk.startSec,
-                chunkEndSec: chunk.endSec,
-                acousticProfile,
-                languageCode: detectedLanguageCode
-              });
-              allChunkSegments.push(...fallbackBlocks);
-
-              setCachedSrtChunk(chunkCacheKey, {
-                cachedAtMs: Date.now(),
-                languageCode: inferredMeta.code,
-                languageName: inferredMeta.name,
-                nativeScriptName: inferredMeta.script,
-                canonicalTexts: [fallbackText],
-                fallbackText,
-                status: 'recovered'
-              });
-            }
-
-            chunksProcessed.push({
-              chunkIndex: chunk.chunkIndex,
-              startSec: chunk.startSec,
-              endSec: chunk.endSec,
-              segmentCount: fallbackBlocks.length,
-              status: 'recovered'
-            });
-            fallbackSucceeded = true;
-            break;
-          } catch (err: any) {
-            if (err instanceof QuotaExhaustedError || err?.name === 'AbortError') {
-              throw err;
-            }
-            lastAsrError = err;
+      if (!fallbackSucceeded) {
+        const classified = classifyGeminiAsrError(lastAsrError);
+        const partialOutcomes = perChunkOutcomes.filter(
+          (item): item is PerChunkSrtOutcome => item !== null
+        );
+        const completedCount = partialOutcomes.length;
+        const preservedHint =
+          chunks.length > 1 && completedCount > 0
+            ? ` ${completedCount} of ${chunks.length} completed chunk(s) are safely cached on disk — click Retry to resume cleanly without losing progress.`
+            : '';
+        const failureErr: any = new Error(
+          `${formatGeminiApiError(
+            lastAsrError,
+            `Speech recognition failed on audio chunk ${chunk.chunkIndex + 1} of ${chunks.length} after retries and model failover`
+          )}${preservedHint}`
+        );
+        if (classified.isDailyQuotaExhausted || classified.httpStatus === 429) {
+          failureErr.httpStatus = 429;
+        } else if (classified.isTransientRetryable || classified.httpStatus === 503) {
+          failureErr.httpStatus = 503;
+        }
+        if (completedCount > 0) {
+          failureErr.cachedCompletedChunks = completedCount;
+          failureErr.totalChunks = chunks.length;
+          // Export partial verified SRT segments in chronological order if available
+          const partialRawSegments = partialOutcomes.flatMap((o) => o.segments);
+          const partialTranscript = partialOutcomes
+            .flatMap((o) => o.canonicalTexts)
+            .join(' ')
+            .trim();
+          if (partialRawSegments.length > 0 && partialTranscript) {
+            const partialEnforced = enforceAndValidateSrtTimelineIntegrity(
+              partialRawSegments,
+              durationSeconds,
+              partialTranscript
+            );
+            failureErr.partialSegments = partialEnforced.segments;
+            failureErr.partialSrtContent = formatSegmentsToSrt(partialEnforced.segments);
           }
         }
-
-        if (!fallbackSucceeded) {
-          const classified = classifyGeminiAsrError(lastAsrError);
-          const failureErr: any = new Error(
-            formatGeminiApiError(
-              lastAsrError,
-              `Speech recognition failed on audio chunk ${chunk.chunkIndex + 1} after retries and model failover`
-            )
-          );
-          if (classified.isTransientRetryable || classified.httpStatus === 503) {
-            failureErr.httpStatus = 503;
-          }
-          throw failureErr;
-        }
-      }
-
-      if (chunks.length > 1) {
-        onProgress?.({
-          stageIndex: 1,
-          stageLabel: `Completed ASR chunk ${cIdx + 1} of ${chunks.length}`,
-          stageDetail: `Chunk ${cIdx + 1}/${chunks.length}`,
-          progressPct: Math.round(((cIdx + 1) / chunks.length) * 100),
-          progressSource: 'backend-chunks',
-          completedUnits: cIdx + 1,
-          totalUnits: chunks.length
-        });
+        throw failureErr;
       }
     }
+
+    completedChunksCount++;
+    if (chunks.length > 1) {
+      onProgress?.({
+        stageIndex: 1,
+        stageLabel: `Completed ASR chunk ${completedChunksCount} of ${chunks.length}`,
+        stageDetail: `Chunk ${cIdx + 1}/${chunks.length}`,
+        progressPct: Math.min(98, Math.round((completedChunksCount / chunks.length) * 100)),
+        progressSource: 'backend-chunks',
+        completedUnits: completedChunksCount,
+        totalUnits: chunks.length
+      });
+    }
+  };
+
+  try {
+    const runSrtWorker = async (workerId: number) => {
+      if (workerId > 0) {
+        await sleepWithAbort(workerId * 300, pipelineAbortCtrl.signal);
+      }
+      while (!fatalWorkerErr && !pipelineAbortCtrl.signal.aborted) {
+        const myIdx = nextChunkCursor++;
+        if (myIdx >= chunks.length) return;
+        try {
+          await processSingleChunk(myIdx);
+        } catch (err) {
+          if (!fatalWorkerErr) {
+            fatalWorkerErr = err;
+            pipelineAbortCtrl.abort(err);
+          }
+          return;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, (_, wIdx) => runSrtWorker(wIdx)));
+    if (fatalWorkerErr) {
+      throw fatalWorkerErr;
+    }
   } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
     // Clean up temporary chunk WAV files
     for (const chunk of chunks) {
       await fs.promises.unlink(chunk.chunkFilePath).catch(() => {});
     }
+  }
+
+  // Deterministic chronological assembly across all chunks (zero duplicates, strict chunk index ordering)
+  const allChunkSegments: SrtSegment[] = [];
+  const chunksProcessed: SrtTranscriptionResult['chunksProcessed'] = [];
+  const canonicalTranscriptParts: string[] = [];
+  let detectedLanguageCode = initialLangMeta.code;
+  let detectedLanguageName = initialLangMeta.name;
+  let nativeScriptName = initialLangMeta.script;
+  let languageResolvedFromSpeech = false;
+
+  for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+    const outcome = perChunkOutcomes[cIdx];
+    if (!outcome) continue;
+    if (!languageResolvedFromSpeech && outcome.canonicalTexts.length > 0) {
+      detectedLanguageCode = outcome.languageCode;
+      detectedLanguageName = outcome.languageName;
+      nativeScriptName = outcome.nativeScriptName;
+      languageResolvedFromSpeech = true;
+    }
+    canonicalTranscriptParts.push(...outcome.canonicalTexts);
+    allChunkSegments.push(...outcome.segments);
+    chunksProcessed.push({
+      chunkIndex: outcome.chunkIndex,
+      startSec: outcome.startSec,
+      endSec: outcome.endSec,
+      segmentCount: outcome.segments.length,
+      status: outcome.status
+    });
   }
 
   const canonicalOriginalTranscript = canonicalTranscriptParts.join(' ').trim();

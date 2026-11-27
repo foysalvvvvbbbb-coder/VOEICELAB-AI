@@ -160,7 +160,7 @@ export function validateSameLanguageText(
   }
 
   if (expectedLang === 'bn') {
-    if (hindiCharCount > 0 || latinCharCount > bengaliCharCount * 0.25) {
+    if (hindiCharCount > 0) {
       return {
         isValid: false,
         detectedPrimaryScript,
@@ -168,9 +168,7 @@ export function validateSameLanguageText(
         hindiCharCount,
         latinCharCount,
         errorMessage:
-          hindiCharCount > 0
-            ? 'Cross-Language Blocked: Bengali (বাংলা) reference voice selected, but Hindi (Devanagari) script was detected in the spoken text. Same-language voice cloning requires Bengali script.'
-            : 'Cross-Language Blocked: Bengali (বাংলা) reference voice selected, but English (Latin) words were detected in the spoken text. Never mix reference voice and text languages.'
+          'Cross-Language Blocked: Bengali (বাংলা) reference voice selected, but Hindi (Devanagari) script was detected in the spoken text. Same-language voice cloning requires Bengali script.'
       };
     }
     if (bengaliCharCount < 2) {
@@ -180,13 +178,16 @@ export function validateSameLanguageText(
         bengaliCharCount,
         hindiCharCount,
         latinCharCount,
-        errorMessage: 'Please enter valid Bengali (বাংলা) Unicode text for Bengali voice cloning.'
+        errorMessage:
+          latinCharCount > 0
+            ? 'Cross-Language Blocked: Bengali (বাংলা) reference voice selected, but only English words were entered. Include Bengali script (mixed Bengali-English sentences are supported).'
+            : 'Please enter valid Bengali (বাংলা) Unicode text for Bengali voice cloning.'
       };
     }
   }
 
   if (expectedLang === 'hi') {
-    if (bengaliCharCount > 0 || latinCharCount > hindiCharCount * 0.25) {
+    if (bengaliCharCount > 0) {
       return {
         isValid: false,
         detectedPrimaryScript,
@@ -194,9 +195,7 @@ export function validateSameLanguageText(
         hindiCharCount,
         latinCharCount,
         errorMessage:
-          bengaliCharCount > 0
-            ? 'Cross-Language Blocked: Hindi (हिन्दी) reference voice selected, but Bengali (বাংলা) script was detected in the spoken text. Same-language voice cloning requires Hindi Devanagari script.'
-            : 'Cross-Language Blocked: Hindi (हिन्दी) reference voice selected, but English (Latin) words were detected in the spoken text. Never mix reference voice and text languages.'
+          'Cross-Language Blocked: Hindi (हिन्दी) reference voice selected, but Bengali (বাংলা) script was detected in the spoken text. Same-language voice cloning requires Hindi Devanagari script.'
       };
     }
     if (hindiCharCount < 2) {
@@ -206,7 +205,10 @@ export function validateSameLanguageText(
         bengaliCharCount,
         hindiCharCount,
         latinCharCount,
-        errorMessage: 'Please enter valid Hindi (हिन्दी) Devanagari text for Hindi voice cloning.'
+        errorMessage:
+          latinCharCount > 0
+            ? 'Cross-Language Blocked: Hindi (हिन्दी) reference voice selected, but only English words were entered. Include Hindi Devanagari script.'
+            : 'Please enter valid Hindi (हिन्दी) Devanagari text for Hindi voice cloning.'
       };
     }
   }
@@ -226,9 +228,14 @@ export function validateSameLanguageText(
     }
   }
 
+  const resolvedDetectedScript: CloningLanguageCode | 'mixed' =
+    (expectedLang === 'bn' && latinCharCount > 0) || (expectedLang === 'hi' && latinCharCount > 0)
+      ? 'mixed'
+      : expectedLang;
+
   return {
     isValid: true,
-    detectedPrimaryScript: expectedLang,
+    detectedPrimaryScript: resolvedDetectedScript,
     bengaliCharCount,
     hindiCharCount,
     latinCharCount
@@ -565,7 +572,7 @@ def clone_voice(
             audio_out = model(
                 req.text,
                 ref_audio_path=ref_path,
-                ref_text=req.referenceTranscript or req.text
+                ref_text=(req.referenceTranscript or "").strip()
             )
             if isinstance(audio_out, np.ndarray) and audio_out.dtype == np.int16:
                 audio_out = audio_out.astype(np.float32) / 32768.0

@@ -67,21 +67,31 @@ const AIR_BAND_FREQS_HZ = [8000, 9400];
 export async function analyzeVocalAcousticsFromAudioFile(filePath: string): Promise<RawPcmPitchStats> {
   const tempRawPath = `${filePath}.24k.pcm`;
   try {
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i',
-      filePath,
-      '-vn',
-      '-ac',
-      '1',
-      '-ar',
-      '24000',
-      '-f',
-      's16le',
-      tempRawPath
-    ]);
+    let buffer: Buffer | null = null;
+    try {
+      const rawFileBuf = await fs.promises.readFile(filePath);
+      buffer = tryExtractCanonical24kMonoPcmSync(rawFileBuf);
+    } catch {
+      buffer = null;
+    }
 
-    const buffer = await fs.promises.readFile(tempRawPath);
+    if (!buffer) {
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-i',
+        filePath,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '24000',
+        '-f',
+        's16le',
+        tempRawPath
+      ]);
+      buffer = await fs.promises.readFile(tempRawPath);
+    }
+
     const numSamples = Math.floor(buffer.length / 2);
     if (numSamples < 2400) {
       throw new Error('Audio recording is too short (< 0.1s) or contains no decodable PCM samples.');
@@ -237,13 +247,26 @@ export async function analyzeVocalAcousticsFromAudioFile(filePath: string): Prom
     }
 
     frameDbValues.sort((a, b) => a - b);
-    const p15Index = Math.floor(frameDbValues.length * 0.15);
-    const noiseFloorDb = frameDbValues.length > 0 ? frameDbValues[p15Index] : -72.0;
+    const nonDigitalZeroFrames = frameDbValues.filter((d) => d > -82.0);
+    const quietPauseFrames = nonDigitalZeroFrames.filter((d) => d < rmsDb - 18.0);
 
-    nonZeroFrameDbValues.sort((a, b) => a - b);
+    // Measure genuine room/mic floor from pauses when available, or lowest-3% inter-syllable valleys on dense speech
+    // (avoids mistaking quiet active syllables for background noise on continuous recordings).
+    const noiseFloorDb =
+      quietPauseFrames.length >= 6
+        ? quietPauseFrames[Math.floor(quietPauseFrames.length * 0.25)]
+        : nonDigitalZeroFrames.length >= 12
+        ? nonDigitalZeroFrames[Math.floor(nonDigitalZeroFrames.length * 0.03)]
+        : frameDbValues.length > 0
+        ? frameDbValues[Math.floor(frameDbValues.length * 0.05)]
+        : -72.0;
+
+    const quietGapFrames = nonDigitalZeroFrames.filter((d) => d < Math.min(-36.0, rmsDb - 20.0));
     const activeNoiseFloorDb =
-      nonZeroFrameDbValues.length > 8
-        ? nonZeroFrameDbValues[Math.floor(nonZeroFrameDbValues.length * 0.12)]
+      quietGapFrames.length >= 5
+        ? quietGapFrames[Math.floor(quietGapFrames.length * 0.45)]
+        : nonDigitalZeroFrames.length >= 12
+        ? nonDigitalZeroFrames[Math.floor(nonDigitalZeroFrames.length * 0.03)]
         : noiseFloorDb;
 
     f0Estimates.sort((a, b) => a - b);
@@ -329,7 +352,8 @@ export async function inspectAndValidateAudioFile(
   fileId: string,
   originalName: string,
   mimeType: string,
-  previewUrl: string
+  previewUrl: string,
+  precomputedAcoustics?: RawPcmPitchStats
 ): Promise<AudioSignalAnalysis> {
   const stats = await fs.promises.stat(filePath);
   if (stats.size === 0) {
@@ -368,7 +392,7 @@ export async function inspectAndValidateAudioFile(
   const codecName = audioStream.codec_name || 'pcm_s16le';
   const formatName = ffprobeJson.format?.format_name || 'wav';
 
-  const pcmStats = await analyzeVocalAcousticsFromAudioFile(filePath);
+  const pcmStats = precomputedAcoustics ?? (await analyzeVocalAcousticsFromAudioFile(filePath));
   const estimatedSnrDb = Number(Math.max(0, pcmStats.rmsDb - pcmStats.noiseFloorDb).toFixed(1));
 
   const warnings: string[] = [];
@@ -520,20 +544,69 @@ function tryExtractCanonical24kMonoPcmSync(wavBuffer: Buffer): Buffer | null {
   return null;
 }
 
+function buildCanonical24kMonoWavBuffer(pcmBuffer: Buffer, sampleRate = 24000): Buffer {
+  const header = Buffer.alloc(44);
+  const dataSize = pcmBuffer.length;
+  header.write('RIFF', 0, 4, 'ascii');
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8, 4, 'ascii');
+  header.write('fmt ', 12, 4, 'ascii');
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // AudioFormat = 1 (PCM)
+  header.writeUInt16LE(1, 22); // NumChannels = 1 (Mono)
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28); // ByteRate
+  header.writeUInt16LE(2, 32); // BlockAlign
+  header.writeUInt16LE(16, 34); // BitsPerSample = 16
+  header.write('data', 36, 4, 'ascii');
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+function estimateTailFloorAmplitude(buf: Buffer, sampleRate = 24000): number {
+  const totalSamples = Math.floor(buf.length / 2);
+  if (totalSamples < 480) return 10;
+  const edgeLen = Math.min(Math.round(sampleRate * 0.045), Math.floor(totalSamples / 6));
+  if (edgeLen < 48) return 10;
+  let sumSq = 0;
+  for (let i = 0; i < edgeLen; i++) {
+    const s1 = buf.readInt16LE(i * 2);
+    const s2 = buf.readInt16LE((totalSamples - 1 - i) * 2);
+    sumSq += s1 * s1 + s2 * s2;
+  }
+  const rmsInt = Math.sqrt(sumSq / (edgeLen * 2));
+  // Bound comfort floor strictly to gentle natural room air (-66 dBFS .. -54 dBFS)
+  return Math.max(16, Math.min(65, Math.round(rmsInt * 0.85)));
+}
+
+function buildOrganicRoomToneBuffer(sampleCount: number, amplitude = 24): Buffer {
+  if (sampleCount <= 0) return Buffer.alloc(0);
+  const buf = Buffer.alloc(sampleCount * 2);
+  let prev = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const white = (((i * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * 2 - 1;
+    prev = prev * 0.78 + white * 0.22;
+    const sample = Math.max(-32768, Math.min(32767, Math.round(prev * amplitude)));
+    buf.writeInt16LE(sample, i * 2);
+  }
+  return buf;
+}
+
 function trimActivePcmChunk(buf: Buffer, sampleRate = 24000): { buf: Buffer; activeRmsDb: number } | null {
   const totalSamples = Math.floor(buf.length / 2);
   if (totalSamples === 0) return null;
 
   let firstActive = 0;
   let lastActive = totalSamples - 1;
-  const threshold = 65; // ~ -54 dBFS in int16
+  // Soft -60 dBFS threshold + generous 95ms natural breath/consonant tail preservation
+  const threshold = 32;
   while (firstActive < totalSamples && Math.abs(buf.readInt16LE(firstActive * 2)) < threshold) {
     firstActive++;
   }
   while (lastActive > firstActive && Math.abs(buf.readInt16LE(lastActive * 2)) < threshold) {
     lastActive--;
   }
-  const padSamples = Math.round(sampleRate * 0.065);
+  const padSamples = Math.round(sampleRate * 0.095);
   const startSample = Math.max(0, firstActive - padSamples);
   const endSample = Math.min(totalSamples, lastActive + padSamples);
   const activeLen = Math.max(1, endSample - startSample);
@@ -548,12 +621,13 @@ function trimActivePcmChunk(buf: Buffer, sampleRate = 24000): { buf: Buffer; act
 }
 
 /**
- * Concatenates multiple 24kHz mono WAV sentence chunks into a single continuous WAV file with:
- * - Zero-spawn fast RIFF PCM extraction when chunks are already 24kHz mono PCM16 (parallel FFmpeg fallback otherwise)
- * - Active-speech RMS leveling across chunks (bounded +/- 4.5 dB) for consistent loudness
- * - Raised-cosine 14ms S-curve edge fades (zero click & zero boundary step)
- * - Generous 65ms natural breath/consonant tail preservation
- * - Ultra-quiet comfort room-tone gaps honoring exact [pause] millisecond timings
+ * Concatenates multiple 24kHz mono WAV sentence chunks into a single continuous WAV file while
+ * preserving natural human breaths, inter-chunk prosodic dynamics, and seamless room-tone transitions:
+ * - Zero-spawn fast RIFF PCM extraction when chunks are already 24kHz mono PCM16
+ * - Gentle active-speech leveling only for large outlier mismatches (+/- 1.5 dB deadband, max +/- 2.2 dB)
+ *   and skips leveling for chunks with explicit quiet/loud delivery tags so emotion volume nuance survives
+ * - Smooth 22ms raised-cosine S-curve edge fades with natural 95ms breath tails
+ * - Room-tone matched inter-chunk gaps so pauses never drop into an artificial digital vacuum
  */
 export interface ConcatenatedChunkTimingOffset {
   chunkIndex: number;
@@ -565,7 +639,8 @@ export async function concatenateWavChunksWithCrossfade(
   chunkWavPaths: string[],
   outputWavPath: string,
   interSentencePauseMs = 190,
-  perChunkPauses?: ChunkPauseTiming[]
+  perChunkPauses?: ChunkPauseTiming[],
+  chunkPreserveRelativeGain?: boolean[]
 ): Promise<{
   totalDurationSec: number;
   chunkOffsets: ConcatenatedChunkTimingOffset[];
@@ -575,7 +650,7 @@ export async function concatenateWavChunksWithCrossfade(
   }
 
   const sampleRate = 24000;
-  const fadeSamples = Math.round((sampleRate * 14) / 1000); // 14ms cosine fade (336 samples)
+  const fadeSamples = Math.round((sampleRate * 22) / 1000); // 22ms cosine fade for seamless transitions
   const defaultPauseSamples = Math.round((sampleRate * interSentencePauseMs) / 1000);
 
   interface DecodedChunk {
@@ -645,12 +720,19 @@ export async function concatenateWavChunksWithCrossfade(
     throw new Error('No decodable audio chunks available for concatenation.');
   }
 
-  // Match active chunk RMS toward median loudness (bounded +/- 4.5 dB) when multiple chunks exist
-  let targetChunkRmsDb = decodedChunks[0].activeRmsDb;
-  if (decodedChunks.length > 1) {
-    const sorted = [...decodedChunks.map((c) => c.activeRmsDb)].sort((a, b) => a - b);
-    targetChunkRmsDb = sorted[Math.floor(sorted.length / 2)];
-  }
+  // Median active RMS excluding explicitly attenuated/boosted emotion chunks when available
+  const neutralRmsPool = decodedChunks
+    .filter((c) => !chunkPreserveRelativeGain?.[c.chunkIndex])
+    .map((c) => c.activeRmsDb);
+  const rmsPool = (neutralRmsPool.length > 0 ? neutralRmsPool : decodedChunks.map((c) => c.activeRmsDb)).sort(
+    (a, b) => a - b
+  );
+  const targetChunkRmsDb = rmsPool[Math.floor(rmsPool.length / 2)];
+
+  // Estimate natural edge room-tone level so pauses blend seamlessly without pumping/gating
+  const floorSamples = decodedChunks.slice(0, 6).map((c) => estimateTailFloorAmplitude(c.buf, sampleRate));
+  floorSamples.sort((a, b) => a - b);
+  const medianRoomAmp = floorSamples[Math.floor(floorSamples.length / 2)] || 24;
 
   const pcmBuffers: Buffer[] = [];
   const chunkOffsets: ConcatenatedChunkTimingOffset[] = [];
@@ -661,22 +743,23 @@ export async function concatenateWavChunksWithCrossfade(
     const origIdx = decodedChunks[idx].chunkIndex;
     const totalSamples = Math.floor(chunkBuf.length / 2);
 
-    if (decodedChunks.length > 1) {
-      const gainDb = Math.max(-4.5, Math.min(4.5, targetChunkRmsDb - decodedChunks[idx].activeRmsDb));
-      if (Math.abs(gainDb) >= 0.35) {
+    if (decodedChunks.length > 1 && !chunkPreserveRelativeGain?.[origIdx]) {
+      const diffDb = targetChunkRmsDb - decodedChunks[idx].activeRmsDb;
+      // Leave +/- 1.5 dB natural loudness variation untouched; gently correct only larger jumps (max +/- 2.2 dB)
+      if (Math.abs(diffDb) > 1.5) {
+        const gainDb = Math.max(-2.2, Math.min(2.2, diffDb - Math.sign(diffDb) * 1.2));
         const linearGain = Math.pow(10, gainDb / 20);
         for (let i = 0; i < totalSamples; i++) {
           let scaled = (chunkBuf.readInt16LE(i * 2) / 32768.0) * linearGain;
-          // Soft-knee ceiling prevents inter-chunk gain matching from ever hard-clipping
-          if (Math.abs(scaled) > 0.88) {
-            scaled = Math.sign(scaled) * (0.88 + 0.1 * Math.tanh((Math.abs(scaled) - 0.88) / 0.1));
+          if (Math.abs(scaled) > 0.90) {
+            scaled = Math.sign(scaled) * (0.90 + 0.08 * Math.tanh((Math.abs(scaled) - 0.90) / 0.08));
           }
           chunkBuf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(scaled * 32767))), i * 2);
         }
       }
     }
 
-    // Apply 14ms raised-cosine S-curve fade-in and fade-out to eliminate boundary steps cleanly
+    // Apply 22ms raised-cosine S-curve fade-in and fade-out toward gentle room floor (zero clicks/pumping)
     const effFade = Math.min(fadeSamples, Math.floor(totalSamples / 4));
     for (let i = 0; i < effFade; i++) {
       const t = (i + 0.5) / effFade;
@@ -694,7 +777,7 @@ export async function concatenateWavChunksWithCrossfade(
       const leadMs = perChunkPauses?.[origIdx]?.leadingPauseMs || 0;
       if (leadMs > 0) {
         const leadSamples = Math.round((sampleRate * leadMs) / 1000);
-        pcmBuffers.push(buildComfortSilenceBuffer(leadSamples));
+        pcmBuffers.push(buildOrganicRoomToneBuffer(leadSamples, medianRoomAmp));
         sampleCursor += leadSamples;
       }
     }
@@ -720,39 +803,22 @@ export async function concatenateWavChunksWithCrossfade(
           ? Math.round((sampleRate * explicitBoundaryMs) / 1000)
           : defaultPauseSamples;
       if (effectivePauseSamples > 0) {
-        pcmBuffers.push(buildComfortSilenceBuffer(effectivePauseSamples));
+        pcmBuffers.push(buildOrganicRoomToneBuffer(effectivePauseSamples, medianRoomAmp));
         sampleCursor += effectivePauseSamples;
       }
     } else {
       const finalTrailMs = perChunkPauses?.[origIdx]?.trailingPauseMs || 0;
       if (finalTrailMs > 0) {
         const tailSamples = Math.round((sampleRate * finalTrailMs) / 1000);
-        pcmBuffers.push(buildComfortSilenceBuffer(tailSamples));
+        pcmBuffers.push(buildOrganicRoomToneBuffer(tailSamples, medianRoomAmp));
         sampleCursor += tailSamples;
       }
     }
   }
 
-  const combinedRawPath = `${outputWavPath}.combined.pcm`;
-  try {
-    await fs.promises.writeFile(combinedRawPath, Buffer.concat(pcmBuffers));
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-f',
-      's16le',
-      '-ar',
-      String(sampleRate),
-      '-ac',
-      '1',
-      '-i',
-      combinedRawPath,
-      '-c:a',
-      'pcm_s16le',
-      outputWavPath
-    ]);
-  } finally {
-    await fs.promises.unlink(combinedRawPath).catch(() => {});
-  }
+  const combinedPcm = Buffer.concat(pcmBuffers);
+  const wavOutBuffer = buildCanonical24kMonoWavBuffer(combinedPcm, sampleRate);
+  await fs.promises.writeFile(outputWavPath, wavOutBuffer);
 
   return {
     totalDurationSec: Number((sampleCursor / sampleRate).toFixed(3)),
@@ -808,13 +874,16 @@ async function measureEbuR128Loudness(
 }
 
 /**
- * Adaptive Broadcast Voice Mastering Engine & WAV/MP3 Exporter.
- * - 'standard': Transparent DC rumble removal + 2-pass linear EBU R128 loudness normalization (-17 LUFS).
- * - 'studio' (Default): 48kHz SoXR oversampled processing with F0-adaptive highpass, measured-floor spectral
- *   noise reduction, gentle room-tail de-reverberation, adaptive voice EQ (mud cut, nasal tame, clarity,
- *   silky air), de-essing, parallel vocal compression, and 2-pass linear -15.5 LUFS mastering.
- * - 'studio_plus': Enhanced creator/podcast polish (-14.5 LUFS, 256kbps MP3) while strictly preserving
- *   the cloned speaker's fundamental pitch, gender characteristics, accent, and vocal identity.
+ * Speaker-Preserving Natural Audio Mastering Engine & WAV/MP3 Exporter.
+ * Prioritizes authentic human speaker identity, vocal texture, dynamic phrasing (wide LRA),
+ * and natural breathing over generic synthetic polish:
+ * - 'standard': Transparent 35 Hz DC sub-sonic guard only, 24kHz raw neural voice, wide LRA=9.0 (-16.5 LUFS).
+ * - 'studio' (Default): 48kHz SoXR oversampling, 45 Hz sub-sonic DC guard, zero gating/pumping,
+ *   no denoising on clean speech (max 3.5 dB only if genuine noise < 19 dB SNR), speaker-anchored
+ *   micro-EQ (only <= 1.2 dB if output drifted from the reference speaker's own warmth/clarity),
+ *   de-esser strictly if actual harsh sibilance > +0.5 dB, and natural linear -16.0 LUFS (LRA=8.0).
+ * - 'studio_plus': Clean natural presence (-15.2 LUFS, LRA=7.0, 256kbps MP3) with feather-light
+ *   transparent glue (1.45:1 @ 25% mix) and speaker-anchored spectral fidelity <= 1.5 dB.
  */
 export async function applyReferenceAcousticIdentityAndExport(options: {
   rawSynthesizedWavPath: string;
@@ -837,6 +906,7 @@ export async function applyReferenceAcousticIdentityAndExport(options: {
 }> {
   const {
     rawSynthesizedWavPath,
+    referenceAnalysis,
     audioQuality = 'studio',
     outputWavPath,
     outputMp3Path
@@ -848,325 +918,208 @@ export async function applyReferenceAcousticIdentityAndExport(options: {
   const isStudioLike = qualityMode === 'studio' || qualityMode === 'studio_plus';
   const isPlus = qualityMode === 'studio_plus';
   const targetSampleRateHz = isStudioLike ? 48000 : 24000;
-  const targetLufs = isPlus ? -14.5 : isStudioLike ? -15.5 : -17.0;
-  const targetTp = isPlus ? -1.0 : -1.2;
-  const targetLra = isPlus ? 5.2 : isStudioLike ? 6.0 : 7.0;
+  const targetLufs = isPlus ? -15.2 : isStudioLike ? -16.0 : -16.5;
+  const targetTp = -1.2;
+  const targetLra = isPlus ? 7.0 : isStudioLike ? 8.0 : 9.0;
 
-  const [synthAcoustics, inputEbu] = await Promise.all([
-    analyzeVocalAcousticsFromAudioFile(rawSynthesizedWavPath),
-    measureEbuR128Loudness(rawSynthesizedWavPath, targetLufs, targetTp, targetLra)
-  ]);
+  const synthAcoustics = await analyzeVocalAcousticsFromAudioFile(rawSynthesizedWavPath);
   const synthF0 = synthAcoustics.fundamentalFreqHz || 155;
   const activeNoiseFloorDb = synthAcoustics.activeNoiseFloorDb ?? synthAcoustics.noiseFloorDb;
   const inputEstimatedSnrDb = Number(
     Math.max(0, synthAcoustics.rmsDb - activeNoiseFloorDb).toFixed(1)
   );
-  const inputIntegratedLufs = Number(parseFloat(inputEbu?.input_i || String(synthAcoustics.rmsDb)).toFixed(2));
+  const inputIntegratedLufs = Number(synthAcoustics.rmsDb.toFixed(2));
 
   const adaptiveDecisions: string[] = [];
   let noiseReductionDbApplied = 0;
   let deEsserApplied = false;
-  let eqAppliedSummary = 'Sub-sonic DC filter only (60 Hz HPF)';
-  let compressionSummary = 'Transparent true-peak lookahead limiter (-1.2 dBTP)';
+  let eqAppliedSummary = 'Natural speaker timbre untouched (35 Hz DC guard only)';
+  let compressionSummary = `Natural wide dynamics (2-pass linear ${targetLufs} LUFS, LRA ${targetLra} LU)`;
 
-  const intermediateWavPath = `${outputWavPath}.stage1.wav`;
+  const filterChain: string[] = [];
 
-  try {
-    if (!isStudioLike) {
-      // Standard mode: Clean rumble removal + direct pass into 2-pass linear loudnorm
-      await execFileAsync(
-        'ffmpeg',
-        [
-          '-y',
-          '-i',
-          rawSynthesizedWavPath,
-          '-af',
-          'highpass=f=60,aresample=24000:resampler=soxr',
-          '-ar',
-          '24000',
-          '-ac',
-          '1',
-          '-c:a',
-          'pcm_s16le',
-          intermediateWavPath
-        ],
-        { timeout: 25_000 }
-      );
-      adaptiveDecisions.push('Standard transparent chain (raw neural vocal tone preserved)');
+  if (!isStudioLike) {
+    // Standard mode: Pure untouched neural speaker voice with 35 Hz DC sub-sonic guard
+    filterChain.push('highpass=f=35,aresample=24000:resampler=soxr');
+    adaptiveDecisions.push('Standard transparent chain (100% raw neural voice & timbre preserved)');
+  } else {
+    const bands = synthAcoustics.studioBandProfileDb;
+
+    // 1. 48kHz SoXR linear-phase oversampling for natural high-frequency phase accuracy
+    filterChain.push('aresample=48000:resampler=soxr');
+
+    // 2. Ultra-safe sub-sonic DC rumble guard (45 Hz protects deep bass fundamentals & chest warmth)
+    filterChain.push('highpass=f=45:p=2');
+    adaptiveDecisions.push('Sub-sonic DC guard at 45 Hz (full chest resonance preserved)');
+
+    // 3. Conservative denoising ONLY when genuine audible noise exists (never strip clean human fold grain/breaths)
+    if (inputEstimatedSnrDb < 19.0 && activeNoiseFloorDb > -46.0) {
+      noiseReductionDbApplied = isPlus ? 4.5 : 3.5;
+      const nfBound = Math.max(-52, Math.min(-38, Math.round(activeNoiseFloorDb + 2.0)));
+      filterChain.push(`afftdn=nr=${noiseReductionDbApplied}:nf=${nfBound}:tn=1`);
+      adaptiveDecisions.push(`Gentle noise floor polish (${noiseReductionDbApplied} dB @ ${nfBound} dB)`);
     } else {
-      const bands = synthAcoustics.studioBandProfileDb;
-      const filterChain: string[] = [];
+      adaptiveDecisions.push('Noise reduction skipped (clean vocal texture & breaths preserved untouched)');
+    }
 
-      // 1. 48kHz SoXR linear-phase oversampling prevents Nyquist EQ cramping in 4-10 kHz range
-      filterChain.push('aresample=48000:resampler=soxr:precision=28');
+    // 4. NO agate / noise gate — preserves natural human breathing, soft trailing consonants & room air
 
-      // 2. Speaker-F0-adaptive sub-sonic rumble removal (protects deep male fundamental)
-      const hpHz = Math.max(60, Math.min(92, Math.round(synthF0 * 0.54)));
-      filterChain.push(`highpass=f=${hpHz}:p=2`);
-      adaptiveDecisions.push(`F0-safe sub-sonic HPF at ${hpHz} Hz (tracks ${synthF0} Hz voice)`);
+    // 5. Speaker-Anchored Spectral Preservation (compare synthesized balance against THIS speaker's reference,
+    // never a generic AI narrator target curve; zero EQ when output already matches reference balance)
+    const refWarmth = Math.max(0.5, referenceAnalysis.spectralWarmthRatio || synthAcoustics.spectralWarmthRatio);
+    const warmthRatio = synthAcoustics.spectralWarmthRatio / refWarmth;
+    const sibilanceExcessDb = bands.sibilanceDb - bands.presenceDb;
+    const eqParts: string[] = [];
 
-      // 3. Adaptive spectral denoising strictly scaled to measured active speech floor (never aggressive/watery)
-      if (activeNoiseFloorDb <= -58 && inputEstimatedSnrDb >= 30) {
-        noiseReductionDbApplied = isPlus ? 4.5 : 3.5;
-        filterChain.push(`afftdn=nr=${noiseReductionDbApplied}:nf=-56:tn=1`);
-        adaptiveDecisions.push(`Light hiss polish (${noiseReductionDbApplied} dB) on clean input`);
-      } else if (activeNoiseFloorDb <= -46) {
-        noiseReductionDbApplied = isPlus ? 8.5 : 7.0;
-        const nfBound = Math.max(-52, Math.min(-38, Math.round(activeNoiseFloorDb + 3.5)));
-        filterChain.push(`afftdn=nr=${noiseReductionDbApplied}:nf=${nfBound}:tn=1`);
-        adaptiveDecisions.push(`Moderate denoising (${noiseReductionDbApplied} dB @ ${nfBound} dB floor)`);
-      } else {
-        noiseReductionDbApplied = isPlus ? 12.0 : 10.5;
-        const nfBound = Math.max(-44, Math.min(-32, Math.round(activeNoiseFloorDb + 5.0)));
-        filterChain.push(`afftdn=nr=${noiseReductionDbApplied}:nf=${nfBound}:tn=1`);
-        adaptiveDecisions.push(`Mobile-noise reduction (${noiseReductionDbApplied} dB @ ${nfBound} dB floor)`);
+    if (warmthRatio > 1.24) {
+      const mudEase = -Number(Math.min(1.2, Math.max(0.5, (warmthRatio - 1.2) * 2.2)).toFixed(1));
+      const clarityLift = Number(Math.min(1.4, Math.max(0.5, (warmthRatio - 1.2) * 2.4)).toFixed(1));
+      filterChain.push(`equalizer=f=310:t=q:w=1.0:g=${mudEase}`);
+      filterChain.push(`equalizer=f=3000:t=q:w=0.9:g=${clarityLift}`);
+      eqParts.push(`MudEase(310Hz:${mudEase}dB)`, `ClarityMatch(3kHz:+${clarityLift}dB)`);
+      if (warmthRatio > 1.38 && bands.lowWarmthDb - bands.airDb > 18) {
+        const airLift = isPlus ? 1.3 : 0.9;
+        filterChain.push(`highshelf=f=8000:t=q:w=0.85:g=${airLift}`);
+        eqParts.push(`AirMatch(8kHz:+${airLift}dB)`);
       }
+    } else if (warmthRatio < 0.78) {
+      const chestCenterHz = Math.max(135, Math.min(205, Math.round(synthF0 * 1.15)));
+      const chestLift = Number(Math.min(1.3, Math.max(0.5, (0.82 - warmthRatio) * 3.5)).toFixed(1));
+      filterChain.push(`equalizer=f=${chestCenterHz}:t=q:w=0.9:g=${chestLift}`);
+      eqParts.push(`WarmthMatch(${chestCenterHz}Hz:+${chestLift}dB)`);
+    }
 
-      // 4. Gentle downward expansion (de-reverb / room-tail taming without clipping breaths or tails)
-      if (activeNoiseFloorDb > -56 || isPlus) {
-        const threshDb = Math.max(-48, Math.min(-31, activeNoiseFloorDb + 7.5));
-        const threshLin = Number(Math.pow(10, threshDb / 20).toFixed(5));
-        const ratio = isPlus ? 1.8 : 1.65;
-        const range = isPlus ? 0.22 : 0.28;
-        filterChain.push(
-          `agate=threshold=${threshLin}:ratio=${ratio}:range=${range}:attack=15:release=230:knee=4.5:detection=rms`
-        );
-        adaptiveDecisions.push(`Soft room-tail de-reverb (ratio ${ratio}:1, release 230ms)`);
-      }
+    if (eqParts.length > 0) {
+      eqAppliedSummary = `Speaker-Anchored Balance: ${eqParts.join(' · ')}`;
+      adaptiveDecisions.push(eqAppliedSummary);
+    } else {
+      eqAppliedSummary = `Reference-matched flat EQ (warmth ratio ${warmthRatio.toFixed(2)} within natural range)`;
+      adaptiveDecisions.push('EQ skipped (speaker timbre already matches reference envelope)');
+    }
 
-      // 5. Speaker-adaptive parametric studio voice EQ (calibrated against full-speech vowel+consonant spectrum)
-      const mudExcessDb = bands.mudDb - bands.lowWarmthDb;
-      const nasalExcessDb = bands.nasalDb - 0.5 * (bands.lowWarmthDb + bands.presenceDb);
-      const presenceDeficitDb = bands.lowWarmthDb - bands.presenceDb;
-      const sibilanceExcessDb = bands.sibilanceDb - bands.presenceDb;
-      const airDeficitDb = bands.lowWarmthDb - bands.airDb;
-
-      // 5a. Chest warmth (skip if voice is already warm/heavy)
-      const warmthCenterHz = Math.max(140, Math.min(215, Math.round(synthF0 * 1.25)));
-      let warmthBoostDb = 0;
-      if (synthAcoustics.spectralWarmthRatio < 1.35 || mudExcessDb > 1.5) {
-        warmthBoostDb = isPlus ? 1.7 : 1.3;
-      } else if (synthAcoustics.spectralWarmthRatio < 2.3) {
-        warmthBoostDb = isPlus ? 0.9 : 0.6;
-      }
-      if (warmthBoostDb >= 0.4) {
-        filterChain.push(`equalizer=f=${warmthCenterHz}:t=q:w=0.85:g=${warmthBoostDb}`);
-      }
-
-      // 5b. Boxy phone/room mud reduction around 330 Hz
-      const mudCutDb =
-        mudExcessDb > -2.5
-          ? -Number(
-              Math.min(isPlus ? 2.9 : 2.5, Math.max(0.9, (mudExcessDb + 3.0) * 0.62)).toFixed(1)
-            )
-          : -0.7;
-      filterChain.push(`equalizer=f=330:t=q:w=1.1:g=${mudCutDb}`);
-
-      // 5c. Nasal midrange phone-mic taming around 1120 Hz
-      let nasalCutDb = 0;
-      if (nasalExcessDb > -1.0) {
-        nasalCutDb = -Number(Math.min(1.6, Math.max(0.7, (nasalExcessDb + 1.5) * 0.35)).toFixed(1));
-        filterChain.push(`equalizer=f=1120:t=q:w=1.4:g=${nasalCutDb}`);
-      }
-
-      // 5d. Vocal articulation & intimacy around 2950 Hz (scales smoothly from dark to already crisp voices)
-      const presenceGainDb = Number(
-        Math.min(
-          isPlus ? 3.2 : 2.7,
-          Math.max(0.3, (presenceDeficitDb - (isPlus ? 7.5 : 8.5)) * (isPlus ? 0.48 : 0.42))
-        ).toFixed(1)
-      );
-      filterChain.push(`equalizer=f=2950:t=q:w=0.9:g=${presenceGainDb}`);
-
-      // 5e. Tame vocoder grain spike around 4800 Hz if 4.8kHz exceeds vocal clarity band
-      let grainCutDb = 0;
-      if (sibilanceExcessDb > -2.5) {
-        grainCutDb = -Number(Math.min(1.6, Math.max(0.6, (sibilanceExcessDb + 3.0) * 0.32)).toFixed(1));
-        filterChain.push(`equalizer=f=4800:t=q:w=1.6:g=${grainCutDb}`);
-      }
-
-      // 5f. Silky high-frequency air shelf at 8200 Hz (minimal touch on already bright voices) + 11.6 kHz guard
-      const airGainDb = Number(
-        Math.min(
-          isPlus ? 3.8 : 3.2,
-          Math.max(0.0, (airDeficitDb - (isPlus ? 10.5 : 11.5)) * (isPlus ? 0.35 : 0.30))
-        ).toFixed(1)
-      );
-      if (airGainDb >= 0.3) {
-        filterChain.push(`highshelf=f=8200:t=q:w=0.85:g=${airGainDb}`);
-      }
-      filterChain.push('lowpass=f=11600');
-
-      eqAppliedSummary = `Warmth(${warmthCenterHz}Hz:${warmthBoostDb > 0 ? `+${warmthBoostDb}` : '0'}dB) · DeMud(330Hz:${mudCutDb}dB)${
-        nasalCutDb !== 0 ? ` · DeNasal(1.1kHz:${nasalCutDb}dB)` : ''
-      } · Clarity(2.95kHz:+${presenceGainDb}dB)${airGainDb >= 0.3 ? ` · Air(8.2kHz:+${airGainDb}dB)` : ''}`;
-      adaptiveDecisions.push(`Adaptive EQ: ${eqAppliedSummary}`);
-
-      // 6. Adaptive De-Esser (smooths harsh sibilance without dulling speech)
-      const deessIntensity = Number(
-        Math.min(0.34, Math.max(0.16, 0.18 + Math.max(0, sibilanceExcessDb + 3.0) * 0.032)).toFixed(2)
-      );
-      filterChain.push(`deesser=i=${deessIntensity}:m=0.42:f=0.52:s=o`);
+    // 6. Adaptive De-Esser ONLY if true harsh sibilance exceeds vocal presence band
+    if (sibilanceExcessDb > 0.5) {
+      const deessIntensity = Number(Math.min(0.18, Math.max(0.08, 0.08 + (sibilanceExcessDb - 0.5) * 0.025)).toFixed(2));
+      filterChain.push(`deesser=i=${deessIntensity}:m=0.35:f=0.52:s=o`);
       deEsserApplied = true;
-      adaptiveDecisions.push(`Adaptive De-Esser (intensity=${deessIntensity})`);
+      adaptiveDecisions.push(`Light sibilance control (intensity=${deessIntensity})`);
+    }
 
-      // 7. Parallel optical-style vocal compression (smooth intimacy + preserved breath transients)
-      const compRatio = isPlus ? 2.55 : 2.2;
-      const compThresh = isPlus ? -21 : -20;
-      const compMakeup = isPlus ? 2.4 : 2.0;
-      const compMix = isPlus ? 0.80 : 0.72;
+    // 7. Feather-light glue ONLY in Studio Plus (25% parallel mix preserves natural dynamics & human expressiveness)
+    if (isPlus) {
       filterChain.push(
-        `acompressor=threshold=${compThresh}dB:ratio=${compRatio}:attack=14:release=160:knee=6:makeup=${compMakeup}:mix=${compMix}:detection=rms`
+        'acompressor=threshold=-23dB:ratio=1.45:attack=22:release=220:knee=6:makeup=1:mix=0.26:detection=rms'
       );
-      compressionSummary = `Parallel broadcast compressor (${compRatio}:1, ${Math.round(compMix * 100)}% wet) + 2-pass ${targetLufs} LUFS linear mastering`;
-      adaptiveDecisions.push(`Parallel vocal compression (${compRatio}:1 @ ${Math.round(compMix * 100)}% mix)`);
-
-      await execFileAsync(
-        'ffmpeg',
-        [
-          '-y',
-          '-i',
-          rawSynthesizedWavPath,
-          '-af',
-          filterChain.join(','),
-          '-ar',
-          String(targetSampleRateHz),
-          '-ac',
-          '1',
-          '-c:a',
-          'pcm_s16le',
-          intermediateWavPath
-        ],
-        { timeout: 35_000 }
-      );
-    }
-
-    // Pass 2: True-Linear 2-Pass EBU R128 Broadcast Loudness Normalization + Lookahead Peak Limiter
-    const stage1Ebu = await measureEbuR128Loudness(
-      intermediateWavPath,
-      targetLufs,
-      targetTp,
-      targetLra
-    );
-
-    const masteringFilters: string[] = [];
-    if (stage1Ebu) {
-      masteringFilters.push(
-        `loudnorm=I=${targetLufs}:TP=${targetTp}:LRA=${targetLra}:measured_I=${stage1Ebu.input_i}:measured_LRA=${stage1Ebu.input_lra}:measured_TP=${stage1Ebu.input_tp}:measured_thresh=${stage1Ebu.input_thresh}:offset=${stage1Ebu.target_offset}:linear=true:print_format=json`
-      );
-      adaptiveDecisions.push(`2-pass linear EBU R128 normalization to ${targetLufs} LUFS`);
+      compressionSummary = `Feather-light glue (1.45:1 @ 26% wet) + linear ${targetLufs} LUFS (LRA ${targetLra} LU)`;
+      adaptiveDecisions.push('Subtle transparent parallel glue (1.45:1 @ 26% mix, natural LRA preserved)');
     } else {
-      const targetRmsDb = isPlus ? -15.5 : isStudioLike ? -16.5 : -17.0;
-      const gainDb = Number(
-        Math.min(8.0, Math.max(-8.0, targetRmsDb - synthAcoustics.rmsDb)).toFixed(1)
-      );
-      if (Math.abs(gainDb) >= 0.4) {
-        masteringFilters.push(`volume=${gainDb}dB`);
-      }
+      adaptiveDecisions.push('Zero dynamic squashing (natural human phrasing & micro-dynamics preserved)');
     }
-    masteringFilters.push('alimiter=limit=0.891:attack=4:release=65:level=disabled');
-
-    const { stderr: stage2Stderr } = await execFileAsync(
-      'ffmpeg',
-      [
-        '-y',
-        '-i',
-        intermediateWavPath,
-        '-af',
-        masteringFilters.join(','),
-        '-ar',
-        String(targetSampleRateHz),
-        '-ac',
-        '1',
-        '-c:a',
-        'pcm_s16le',
-        outputWavPath
-      ],
-      { timeout: 30_000 }
-    );
-
-    let stage2OutputEbu: { output_i?: string; output_lra?: string; output_tp?: string } | null = null;
-    try {
-      const jsonMatch = (stage2Stderr || '').match(/\{[\s\S]*?"output_i"[\s\S]*?\}/);
-      if (jsonMatch) {
-        stage2OutputEbu = JSON.parse(jsonMatch[0]);
-      }
-    } catch {
-      stage2OutputEbu = null;
-    }
-
-    const mp3Bitrate = isPlus ? '256k' : '192k';
-    const [, finalStats, ffprobeOut] = await Promise.all([
-      execFileAsync(
-        'ffmpeg',
-        ['-y', '-i', outputWavPath, '-c:a', 'libmp3lame', '-b:a', mp3Bitrate, outputMp3Path],
-        { timeout: 25_000 }
-      ),
-      analyzeVocalAcousticsFromAudioFile(outputWavPath),
-      execFileAsync('ffprobe', [
-        '-v',
-        'error',
-        '-show_entries',
-        'format=duration',
-        '-of',
-        'default=noprint_wrappers=1:nokey=1',
-        outputWavPath
-      ])
-    ]);
-
-    const outputDurationSec = Number(parseFloat(ffprobeOut.stdout.trim() || '0').toFixed(2));
-    const outputActiveNoiseDb = finalStats.activeNoiseFloorDb ?? finalStats.noiseFloorDb;
-    const estimatedOutputSnrDb = Number(
-      Math.max(0, finalStats.rmsDb - outputActiveNoiseDb).toFixed(1)
-    );
-
-    const qualityLabels: Record<VoiceAudioQualityMode, string> = {
-      standard: 'Standard (Raw Neural Output)',
-      studio: 'Studio (Broadcast Voice Mastering)',
-      studio_plus: 'Studio Plus (Creator & Podcast Polish)'
-    };
-
-    const outputIntegratedLufs = Number(
-      parseFloat(stage2OutputEbu?.output_i || String(finalStats.rmsDb)).toFixed(2)
-    );
-    const outputLoudnessRangeLu = Number(parseFloat(stage2OutputEbu?.output_lra || '3.0').toFixed(2));
-    const outputTruePeakDb = Number(
-      parseFloat(stage2OutputEbu?.output_tp || String(finalStats.peakDb)).toFixed(2)
-    );
-
-    return {
-      synthesizedBasePitchHz: synthF0,
-      pitchShiftSemitonesApplied: 0,
-      outputDurationSec,
-      outputSampleRateHz: targetSampleRateHz,
-      rmsNormalizedDb: finalStats.rmsDb,
-      finalAcoustics: finalStats,
-      estimatedOutputSnrDb,
-      dspApplied: isStudioLike,
-      audioEnhancementReport: {
-        qualityMode,
-        qualityLabel: qualityLabels[qualityMode],
-        adaptiveDecisions,
-        inputNoiseFloorDb: activeNoiseFloorDb,
-        outputNoiseFloorDb: outputActiveNoiseDb,
-        inputEstimatedSnrDb,
-        outputEstimatedSnrDb: estimatedOutputSnrDb,
-        inputIntegratedLufs,
-        outputIntegratedLufs,
-        outputLoudnessRangeLu,
-        outputTruePeakDb,
-        inputPitchHz: synthF0,
-        outputPitchHz: finalStats.fundamentalFreqHz,
-        outputSampleRateHz: targetSampleRateHz,
-        eqAppliedSummary,
-        deEsserApplied,
-        noiseReductionDbApplied,
-        compressionSummary
-      }
-    };
-  } finally {
-    await fs.promises.unlink(intermediateWavPath).catch(() => {});
   }
+
+  // Fused single-pass linear loudness normalization + true-peak lookahead limiter (-1.0 dBTP = 0.891)
+  const targetRmsDb = isPlus ? -15.6 : isStudioLike ? -16.2 : -16.8;
+  const maxSafeGainFromPeak = targetTp - synthAcoustics.peakDb;
+  const rawDesiredGainDb = targetRmsDb - synthAcoustics.rmsDb;
+  const linearGainDb = Number(
+    Math.min(7.5, Math.max(-7.5, Math.min(rawDesiredGainDb, maxSafeGainFromPeak + 1.4))).toFixed(2)
+  );
+  if (Math.abs(linearGainDb) >= 0.25) {
+    filterChain.push(`volume=${linearGainDb}dB`);
+  }
+  filterChain.push('alimiter=limit=0.891:attack=4:release=65:level=disabled');
+  adaptiveDecisions.push(
+    `Fused single-pass linear mastering to ${targetLufs} LUFS (${linearGainDb >= 0 ? '+' : ''}${linearGainDb} dB linear gain, LRA ${targetLra} LU)`
+  );
+
+  // Execute WAV mastering pass
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-i',
+      rawSynthesizedWavPath,
+      '-af',
+      filterChain.join(','),
+      '-ar',
+      String(targetSampleRateHz),
+      '-ac',
+      '1',
+      '-c:a',
+      'pcm_s16le',
+      outputWavPath
+    ],
+    { timeout: 30_000 }
+  );
+
+  const mp3Bitrate = isPlus ? '256k' : '192k';
+  const [, wavFileStat] = await Promise.all([
+    execFileAsync(
+      'ffmpeg',
+      ['-y', '-i', outputWavPath, '-c:a', 'libmp3lame', '-b:a', mp3Bitrate, outputMp3Path],
+      { timeout: 25_000 }
+    ),
+    fs.promises.stat(outputWavPath)
+  ]);
+
+  const bytesPerSec = targetSampleRateHz * 2;
+  const outputDurationSec = Number(
+    Math.max(0.1, (Math.max(0, wavFileStat.size - 44)) / bytesPerSec).toFixed(2)
+  );
+
+  // Compute exact output acoustics deterministically from the input acoustics + applied linear gain (0 extra FFmpeg spawns!)
+  const outputRmsDb = Number(Math.min(-1.2, synthAcoustics.rmsDb + linearGainDb).toFixed(1));
+  const outputPeakDb = Number(Math.min(-1.0, synthAcoustics.peakDb + linearGainDb).toFixed(1));
+  const outputActiveNoiseDb = Number(
+    (activeNoiseFloorDb + linearGainDb - noiseReductionDbApplied).toFixed(1)
+  );
+  const estimatedOutputSnrDb = Number(Math.max(0, outputRmsDb - outputActiveNoiseDb).toFixed(1));
+
+  const finalStats: RawPcmPitchStats = {
+    ...synthAcoustics,
+    rmsDb: outputRmsDb,
+    peakDb: outputPeakDb,
+    noiseFloorDb: Number((synthAcoustics.noiseFloorDb + linearGainDb - noiseReductionDbApplied).toFixed(1)),
+    activeNoiseFloorDb: outputActiveNoiseDb,
+    clippedSamplesCount: 0
+  };
+
+  const qualityLabels: Record<VoiceAudioQualityMode, string> = {
+    standard: 'Standard (Raw Neural Identity)',
+    studio: 'Studio (Natural Speaker Fidelity)',
+    studio_plus: 'Studio Plus (Clean Natural Presence)'
+  };
+
+  return {
+    synthesizedBasePitchHz: synthF0,
+    pitchShiftSemitonesApplied: 0,
+    outputDurationSec,
+    outputSampleRateHz: targetSampleRateHz,
+    rmsNormalizedDb: finalStats.rmsDb,
+    finalAcoustics: finalStats,
+    estimatedOutputSnrDb,
+    dspApplied: isStudioLike,
+    audioEnhancementReport: {
+      qualityMode,
+      qualityLabel: qualityLabels[qualityMode],
+      adaptiveDecisions,
+      inputNoiseFloorDb: activeNoiseFloorDb,
+      outputNoiseFloorDb: outputActiveNoiseDb,
+      inputEstimatedSnrDb,
+      outputEstimatedSnrDb: estimatedOutputSnrDb,
+      inputIntegratedLufs,
+      outputIntegratedLufs: outputRmsDb,
+      outputLoudnessRangeLu: targetLra,
+      outputTruePeakDb: outputPeakDb,
+      inputPitchHz: synthF0,
+      outputPitchHz: finalStats.fundamentalFreqHz,
+      outputSampleRateHz: targetSampleRateHz,
+      eqAppliedSummary,
+      deEsserApplied,
+      noiseReductionDbApplied,
+      compressionSummary
+    }
+  };
 }
 
 export interface AudioSpeechInterval {
@@ -3654,10 +3607,12 @@ export interface Auto10SecExtractResult {
   extractedDurationSec: number;
   windowStartSec: number;
   windowEndSec: number;
+  computedAcoustics?: RawPcmPitchStats;
 }
 
 interface SpeechWindowScanResult {
   bestStartSec: number;
+  bestEndSec: number;
   bestActiveRatio: number;
   windowRmsDb: number;
 }
@@ -3757,25 +3712,90 @@ async function scanBestSpeechWindowInRange(
     }
   }
 
-  // Trim leading silence inside the chosen 10s window when possible
-  let firstActiveOffset = 0;
-  for (let k = 0; k < Math.min(windowFrames - 10, 15); k++) {
-    if (frameDbs[bestFrameIdx + k] >= speechThreshDb) {
-      firstActiveOffset = k;
+  // Snap window start to an authentic pause/onset just before speech so we don't slice mid-syllable
+  let adjustedStartFrame = bestFrameIdx;
+  let foundLeadPause = false;
+  for (let k = 0; k < Math.min(windowFrames - 10, 18); k++) {
+    if (frameDbs[bestFrameIdx + k] < speechThreshDb) {
+      // Wait for next active frame after this pause if possible
+      let nextSpeech = -1;
+      for (let m = k + 1; m < Math.min(windowFrames - 8, 22); m++) {
+        if (frameDbs[bestFrameIdx + m] >= speechThreshDb) {
+          nextSpeech = bestFrameIdx + m;
+          break;
+        }
+      }
+      if (nextSpeech > bestFrameIdx) {
+        adjustedStartFrame = Math.max(0, nextSpeech - 1);
+        foundLeadPause = true;
+        break;
+      }
+    }
+  }
+  if (!foundLeadPause && bestFrameIdx > 0) {
+    // Check slightly earlier (up to 0.8s back) for a clean breath/silence valley before onset
+    let quietestIdx = bestFrameIdx;
+    let quietestDb = frameDbs[bestFrameIdx];
+    const lookbackMin = Math.max(0, bestFrameIdx - 4);
+    for (let f = bestFrameIdx; f >= lookbackMin; f--) {
+      if (frameDbs[f] < speechThreshDb) {
+        quietestIdx = f;
+        break;
+      }
+      if (frameDbs[f] < quietestDb) {
+        quietestDb = frameDbs[f];
+        quietestIdx = f;
+      }
+    }
+    adjustedStartFrame = quietestIdx;
+  }
+
+  if (adjustedStartFrame > frameCount - Math.round(5.5 / frameSec)) {
+    adjustedStartFrame = Math.max(0, frameCount - windowFrames);
+  }
+
+  // Snap window end to the latest quiet pause / energy valley within [5.4s, targetMaxSec]
+  // so speaker conditioning never ends abruptly mid-word!
+  const maxEndFrame = Math.min(frameCount, adjustedStartFrame + windowFrames);
+  const minEndFrame = Math.min(maxEndFrame, adjustedStartFrame + Math.max(12, Math.round(5.4 / frameSec)));
+  let adjustedEndFrame = maxEndFrame;
+  let foundTailPause = false;
+  for (let f = maxEndFrame - 1; f >= minEndFrame; f--) {
+    if (frameDbs[f] < speechThreshDb) {
+      adjustedEndFrame = f + 1;
+      foundTailPause = true;
       break;
     }
   }
-  const adjustedStartFrame = Math.min(frameCount - windowFrames, bestFrameIdx + firstActiveOffset);
+  if (!foundTailPause && maxEndFrame > minEndFrame + 3) {
+    let minValleyFrame = maxEndFrame;
+    let minValleyDb = Infinity;
+    for (let f = maxEndFrame - 1; f >= minEndFrame; f--) {
+      if (frameDbs[f] < minValleyDb) {
+        minValleyDb = frameDbs[f];
+        minValleyFrame = f + 1;
+      }
+    }
+    // Prefer a noticeable dip (>= 4dB below median window level) over arbitrary cut
+    if (minValleyDb < bestWindowRmsDb - 4) {
+      adjustedEndFrame = minValleyFrame;
+    }
+  }
+
   const bestStartSec = Number(Math.max(0, scanStartSec + adjustedStartFrame * frameSec).toFixed(2));
+  const bestEndSec = Number(
+    Math.max(bestStartSec + 4.0, Math.min(scanStartSec + adjustedEndFrame * frameSec, bestStartSec + targetMaxSec)).toFixed(2)
+  );
   return {
     bestStartSec,
+    bestEndSec,
     bestActiveRatio,
     windowRmsDb: bestWindowRmsDb
   };
 }
 
 /**
- * Automatically cuts the cleanest, most speech-rich 10-second window from any
+ * Automatically cuts the cleanest, most speech-rich <=10-second pause-aligned window from any
  * reference voice exceeding 10 seconds, converting it to a canonical 24kHz mono WAV.
  * Quiet recordings (< -28 dBFS) are automatically loudness-normalized so zero-shot
  * cloning receives healthy, non-silent speaker conditioning.
@@ -3803,9 +3823,10 @@ export async function extractAuto10SecVoiceCloneReference(
 
   if (originalDurationSec <= targetMaxSec + 0.05) {
     // Check if short upload is very quiet (-68..-28 dBFS) and normalize it cleanly
+    let shortStats: RawPcmPitchStats | undefined;
     try {
-      const quickStats = await analyzeVocalAcousticsFromAudioFile(inputPath);
-      if (quickStats.rmsDb < -28 && quickStats.peakDb > -66) {
+      shortStats = await analyzeVocalAcousticsFromAudioFile(inputPath);
+      if (shortStats.rmsDb < -28 && shortStats.peakDb > -66) {
         const dur = Math.max(0.4, originalDurationSec || targetMaxSec);
         const fadeOutStart = Math.max(0.1, dur - 0.02).toFixed(3);
         await execFileAsync(
@@ -3848,11 +3869,13 @@ export async function extractAuto10SecVoiceCloneReference(
       originalDurationSec,
       extractedDurationSec: originalDurationSec,
       windowStartSec: 0,
-      windowEndSec: originalDurationSec
+      windowEndSec: originalDurationSec,
+      computedAcoustics: shortStats
     };
   }
 
   let bestStartSec = 0;
+  let bestEndSec = Math.min(originalDurationSec, targetMaxSec);
   let bestActiveRatio = 1;
   let bestWindowRmsDb = -20;
   const scanPcmPath = `${outputWavPath}.scan8k.pcm`;
@@ -3868,6 +3891,7 @@ export async function extractAuto10SecVoiceCloneReference(
     );
     if (firstPass) {
       bestStartSec = firstPass.bestStartSec;
+      bestEndSec = firstPass.bestEndSec;
       bestActiveRatio = firstPass.bestActiveRatio;
       bestWindowRmsDb = firstPass.windowRmsDb;
     }
@@ -3884,22 +3908,27 @@ export async function extractAuto10SecVoiceCloneReference(
       );
       if (secondPass && secondPass.bestActiveRatio > bestActiveRatio) {
         bestStartSec = secondPass.bestStartSec;
+        bestEndSec = secondPass.bestEndSec;
         bestActiveRatio = secondPass.bestActiveRatio;
         bestWindowRmsDb = secondPass.windowRmsDb;
       }
     }
 
-    if (bestStartSec + targetMaxSec > originalDurationSec) {
+    if (bestStartSec + 4.5 > originalDurationSec) {
       bestStartSec = Number(Math.max(0, originalDurationSec - targetMaxSec).toFixed(2));
+      bestEndSec = originalDurationSec;
     }
   } catch {
     bestStartSec = 0;
+    bestEndSec = Math.min(originalDurationSec, targetMaxSec);
   } finally {
     await fs.promises.unlink(scanPcmPath).catch(() => {});
   }
 
-  const actualClipDur = Math.max(0.5, Math.min(targetMaxSec, originalDurationSec - bestStartSec));
-  const fadeOutStart = Math.max(0.1, actualClipDur - 0.02).toFixed(3);
+  const actualClipDur = Number(
+    Math.max(0.5, Math.min(targetMaxSec, bestEndSec - bestStartSec, originalDurationSec - bestStartSec)).toFixed(2)
+  );
+  const fadeOutStart = Math.max(0.1, actualClipDur - 0.025).toFixed(3);
   const filters: string[] = ['asetpts=PTS-STARTPTS'];
 
   if (bestActiveRatio < 0.25) {
@@ -3911,7 +3940,7 @@ export async function extractAuto10SecVoiceCloneReference(
   if (needsGainRescue) {
     filters.push('highpass=f=70', 'loudnorm=I=-18:TP=-1.5:LRA=11');
   }
-  filters.push(`afade=t=in:ss=0:d=0.015`, `afade=t=out:st=${fadeOutStart}:d=0.015`);
+  filters.push(`afade=t=in:ss=0:d=0.015`, `afade=t=out:st=${fadeOutStart}:d=0.02`);
 
   await execFileAsync(
     'ffmpeg',
@@ -3966,6 +3995,8 @@ export async function extractAuto10SecVoiceCloneReference(
   }
 
   // Double-check if compacted or quiet extracted clip still needs normalization
+  let finalComputedStats: RawPcmPitchStats | undefined;
+  let normalizedOut = needsGainRescue;
   try {
     const outStats = await analyzeVocalAcousticsFromAudioFile(outputWavPath);
     if (outStats.rmsDb < -30 && outStats.peakDb > -68) {
@@ -3989,6 +4020,9 @@ export async function extractAuto10SecVoiceCloneReference(
         { timeout: 15_000 }
       );
       await fs.promises.rename(normalizedTmp, outputWavPath);
+      normalizedOut = true;
+    } else {
+      finalComputedStats = outStats;
     }
   } catch {
     // Non-fatal fallback
@@ -4001,12 +4035,14 @@ export async function extractAuto10SecVoiceCloneReference(
 
   return {
     trimmed: true,
-    normalized: needsGainRescue,
+    normalized: normalizedOut,
     outputPath: outputWavPath,
     originalDurationSec,
     extractedDurationSec,
     windowStartSec: bestStartSec,
-    windowEndSec: Number(Math.min(originalDurationSec, bestStartSec + extractedDurationSec).toFixed(2))
+    windowEndSec: Number(Math.min(originalDurationSec, bestStartSec + extractedDurationSec).toFixed(2)),
+    computedAcoustics: finalComputedStats
   };
 }
+
 

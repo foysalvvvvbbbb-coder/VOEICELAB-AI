@@ -40,8 +40,35 @@ function normalizeApiBaseUrl(): string {
 
 const RAW_API_BASE = normalizeApiBaseUrl();
 
-// In-memory session state (never logged or exposed)
-let cachedSessionToken: string | null = null;
+const SESSION_TOKEN_STORAGE_KEY = 'voicelab_session_token_v1';
+
+function readStoredSessionToken(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function updateCachedSessionToken(token: string | null): void {
+  const clean = token && token.trim() ? token.trim() : null;
+  cachedSessionToken = clean;
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (clean) {
+      window.localStorage.setItem(SESSION_TOKEN_STORAGE_KEY, clean);
+    } else {
+      window.localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+// In-memory + localStorage-backed signed session token (never logged or exposed)
+let cachedSessionToken: string | null = readStoredSessionToken();
 let lastSessionVerifiedAtMs = 0;
 let inflightSessionHandshake: Promise<boolean> | null = null;
 let firebaseIdTokenProvider: (() => Promise<string | null>) | null = null;
@@ -64,6 +91,158 @@ export function resolveApiUrl(url: string): string {
 
 export function getCachedSessionTokenHeader(): string | null {
   return cachedSessionToken;
+}
+
+/**
+ * Appends the signed session token (`st=...`) and optional `download=1` query parameter
+ * to `/api/audio/...` and `/api/voices/.../preview` URLs so mobile Chrome `<audio>` elements
+ * and fallback download links authenticate seamlessly even when third-party iframe cookies are blocked.
+ */
+export function buildAuthenticatedMediaUrl(rawUrl: string | undefined | null, download = false): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('blob:') || trimmed.startsWith('data:')) {
+    return trimmed;
+  }
+
+  const resolved = resolveApiUrl(trimmed);
+  try {
+    const baseOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://localhost:3000';
+    const parsed = new URL(resolved, baseOrigin);
+    if (download) {
+      parsed.searchParams.set('download', '1');
+    }
+    const tok = cachedSessionToken || readStoredSessionToken();
+    if (
+      tok &&
+      (parsed.pathname.startsWith('/api/audio/') ||
+        parsed.pathname.startsWith('/api/voices/') ||
+        parsed.pathname.startsWith('/api/tts/'))
+    ) {
+      parsed.searchParams.set('st', tok);
+    }
+    if (/^https?:\/\//i.test(resolved)) {
+      return parsed.toString();
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Downloads an audio file using an authenticated `fetch()` request with `X-VoiceLab-Session`
+ * and `Authorization: Bearer` headers, validates that the payload is genuine binary audio
+ * (not an HTML error page), and triggers a client-side `blob:` download so Android Chrome
+ * saves the `.wav` / `.mp3` directly without a second unauthenticated Download Manager request.
+ */
+export async function downloadAuthenticatedAudioBlob(
+  rawUrl: string,
+  suggestedFilename: string
+): Promise<void> {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    throw new Error('Audio download URL is missing.');
+  }
+
+  await ensureSessionInitialized(false);
+
+  const attemptFetch = async (): Promise<Response> => {
+    const targetUrl = buildAuthenticatedMediaUrl(rawUrl, true);
+    const headers = new Headers({
+      Accept: 'audio/wav, audio/mpeg, audio/*, application/octet-stream;q=0.9, */*;q=0.8',
+      'X-Requested-With': 'VoiceLab-Web-Client'
+    });
+    const tok = cachedSessionToken || readStoredSessionToken();
+    if (tok) {
+      headers.set('X-VoiceLab-Session', tok);
+    }
+    if (firebaseIdTokenProvider) {
+      try {
+        const idToken = await firebaseIdTokenProvider();
+        if (idToken) {
+          headers.set('Authorization', `Bearer ${idToken}`);
+        }
+      } catch {
+        // Proceed with session token
+      }
+    }
+    return fetch(targetUrl, {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+      cache: 'no-store'
+    });
+  };
+
+  let response = await attemptFetch();
+  const initialCt = (response.headers.get('content-type') || '').toLowerCase();
+
+  if (response.status === 401 || response.status === 403 || initialCt.includes('text/html')) {
+    await recoverAuthBridgeSessionViaHiddenIframe().catch(() => false);
+    await ensureSessionInitialized(true);
+    response = await attemptFetch();
+  }
+
+  const refreshedToken = response.headers.get('x-voicelab-session-token');
+  if (refreshedToken) {
+    updateCachedSessionToken(refreshedToken);
+    lastSessionVerifiedAtMs = Date.now();
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (!response.ok || contentType.includes('text/html') || contentType.includes('application/json')) {
+    let errDetail = `Audio download failed (HTTP ${response.status}).`;
+    try {
+      const errText = (await response.text()).trim();
+      if (errText.startsWith('{')) {
+        const parsed = JSON.parse(errText);
+        if (parsed?.error) errDetail = parsed.error;
+      }
+    } catch {
+      // Ignore parse error
+    }
+    throw new Error(errDetail);
+  }
+
+  const rawBlob = await response.blob();
+  if (!rawBlob || rawBlob.size === 0) {
+    throw new Error('Downloaded audio file is empty.');
+  }
+
+  const cleanFilename = (suggestedFilename || 'voicelab_audio.wav')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.html?$/i, '');
+  const isMp3 = cleanFilename.toLowerCase().endsWith('.mp3') || contentType.includes('audio/mpeg');
+  const mimeType = isMp3 ? 'audio/mpeg' : 'audio/wav';
+  const finalFilename =
+    cleanFilename.toLowerCase().endsWith('.wav') || cleanFilename.toLowerCase().endsWith('.mp3')
+      ? cleanFilename
+      : `${cleanFilename}.${isMp3 ? 'mp3' : 'wav'}`;
+
+  const typedBlob = new Blob([rawBlob], { type: mimeType });
+  const blobUrl = URL.createObjectURL(typedBlob);
+
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = blobUrl;
+    anchor.download = finalFilename;
+    anchor.rel = 'noopener';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    window.setTimeout(() => {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch {
+        // Ignore revoke error
+      }
+    }, 45_000);
+  }
 }
 
 /**
@@ -261,7 +440,7 @@ export async function ensureSessionInitialized(force = false): Promise<boolean> 
             const parsedRetry = JSON.parse(retryText);
             const headerTok = retryRes.headers.get('x-voicelab-session-token');
             if (parsedRetry?.sessionToken || headerTok) {
-              cachedSessionToken = parsedRetry.sessionToken || headerTok;
+              updateCachedSessionToken(parsedRetry.sessionToken || headerTok);
             }
             lastSessionVerifiedAtMs = Date.now();
             return true;
@@ -274,7 +453,7 @@ export async function ensureSessionInitialized(force = false): Promise<boolean> 
         const parsed = JSON.parse(trimmed);
         const headerTok = res.headers.get('x-voicelab-session-token');
         if (parsed?.sessionToken || headerTok) {
-          cachedSessionToken = parsed.sessionToken || headerTok;
+          updateCachedSessionToken(parsed.sessionToken || headerTok);
         }
         lastSessionVerifiedAtMs = Date.now();
         return true;
@@ -514,7 +693,7 @@ export async function fetchApiJson<T = any>(
     }
 
     if (response.refreshedSessionToken) {
-      cachedSessionToken = response.refreshedSessionToken;
+      updateCachedSessionToken(response.refreshedSessionToken);
       lastSessionVerifiedAtMs = Date.now();
     }
 
@@ -575,6 +754,9 @@ export async function fetchApiJson<T = any>(
 
     if (response.status === 401 && !authRecoveryAttempted) {
       authRecoveryAttempted = true;
+      if (trimmed.includes('SESSION_EXPIRED') || trimmed.includes('SESSION_UNAUTHORIZED')) {
+        updateCachedSessionToken(null);
+      }
       options.onRetry?.(1, 'Re-initializing session');
       const reinitialized = await ensureSessionInitialized(true);
       if (reinitialized) {
@@ -600,9 +782,12 @@ export async function fetchApiJson<T = any>(
     }
 
     if (!response.ok) {
-      throw new Error(
+      const apiErr = new Error(
         parsed?.error || parsed?.message || `API request to ${url} failed with HTTP ${response.status}.`
-      );
+      ) as Error & { status?: number; payload?: any };
+      apiErr.status = response.status;
+      apiErr.payload = parsed;
+      throw apiErr;
     }
 
     lastSessionVerifiedAtMs = Date.now();
