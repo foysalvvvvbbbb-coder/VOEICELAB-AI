@@ -16,7 +16,11 @@ import {
   Captions,
   ArrowLeft,
   Check,
-  Info
+  Info,
+  Clock,
+  ChevronDown,
+  ChevronUp,
+  Trash2
 } from 'lucide-react';
 import type {
   CloningLanguageCode,
@@ -37,6 +41,7 @@ import {
   parseEmotionTaggedScript
 } from '../utils/emotionTagParser';
 import { normalizeBengaliForTts } from '../utils/bengaliTextNormalizer';
+import { validateSameLanguageText } from '../data/researchAndConfigs';
 import { buildSrtSegmentsFromVoiceClone } from '../utils/voiceToSrt';
 import {
   completeOperation,
@@ -56,53 +61,106 @@ interface TextToSpeechWorkspaceProps {
   }) => void;
 }
 
-const BENGALI_TTS_SAMPLE_PRESETS: Array<{
-  id: string;
-  label: string;
-  badge: string;
-  text: string;
-}> = [
-  {
-    id: 'pronunciation_core',
-    label: 'বাংলা উচ্চারণ পরীক্ষা (সামান্য · আসলে · রুলস)',
-    badge: 'Pronunciation QA',
-    text: 'আসলে সামান্য কিছু রুলস মেনে চললে বাংলা উচ্চারণ এবং কণ্ঠস্বর একদম স্বাভাবিক, স্পষ্ট ও মানুষের মতো প্রাণবন্ত শোনায়।'
-  },
-  {
-    id: 'storytelling_natural',
-    label: 'গল্প ও স্মৃতিচারণ (Natural Storytelling)',
-    badge: 'Expressive',
-    text: '[calm] একপাশে পানি পড়ত বলে আম্মা রাতে কয়েকবার উঠে বিছানা সরাতেন। [pause] মাঝেমাঝে ঘুম ভেঙে দেখতাম আব্বা আমাদের মশারির নিচের অংশটা যত্ন করে গুঁজে দিচ্ছেন।'
-  },
-  {
-    id: 'long_multi_chunk',
-    label: 'দীর্ঘ স্ক্রিপ্ট ও মাল্টি-চাঙ্ক পরীক্ষা (Long Script)',
-    badge: 'Multi-Chunk',
-    text: '[expressive] আসলে সামান্য চেষ্টা করলেই প্রযুক্তির মাধ্যমে বাংলা ভাষার স্বাভাবিক ছন্দ, যুক্তাক্ষর এবং আবেগ নিখুঁতভাবে ফুটিয়ে তোলা সম্ভব। [pause] আমাদের এই নতুন টেক্সট টু স্পিচ সিস্টেমে অ্যাডমিনের ক্লোন করা আসল কণ্ঠস্বর ব্যবহার করা হয়েছে, যাতে প্রতিটি বাক্যে একই মানুষের স্বাভাবিক উচ্চারণ ও কণ্ঠের গভীরতা বজায় থাকে। [confidently] দীর্ঘ স্ক্রিপ্ট বা বড় গল্পের ক্ষেত্রেও এই কণ্ঠস্বর কোনো রোবটিক ভাব ছাড়াই একদম মানুষের মতো স্পষ্ট ও প্রাণবন্তভাবে কথা বলে।'
-  }
-];
+type SupportedLanguageCapability = {
+  supported: boolean;
+  voiceCount: number;
+  engineLabel: string;
+  unavailableReason?: string;
+};
+
+const TTS_SAMPLE_PRESETS_BY_LANGUAGE: Record<
+  CloningLanguageCode,
+  Array<{
+    id: string;
+    label: string;
+    badge: string;
+    text: string;
+  }>
+> = {
+  bn: [
+    {
+      id: 'bn_pronunciation_core',
+      label: 'বাংলা উচ্চারণ পরীক্ষা (সামান্য · আসলে · রুলস)',
+      badge: 'Pronunciation QA',
+      text: 'আসলে সামান্য কিছু রুলস মেনে চললে বাংলা উচ্চারণ এবং কণ্ঠস্বর একদম স্বাভাবিক, স্পষ্ট ও মানুষের মতো প্রাণবন্ত শোনায়।'
+    },
+    {
+      id: 'bn_storytelling_natural',
+      label: 'গল্প ও স্মৃতিচারণ (Natural Storytelling)',
+      badge: 'Expressive',
+      text: '[calm] একপাশে পানি পড়ত বলে আম্মা রাতে কয়েকবার উঠে বিছানা সরাতেন। [pause] মাঝেমাঝে ঘুম ভেঙে দেখতাম আব্বা আমাদের মশারির নিচের অংশটা যত্ন করে গুঁজে দিচ্ছেন।'
+    },
+    {
+      id: 'bn_long_multi_chunk',
+      label: 'দীর্ঘ স্ক্রিপ্ট ও মাল্টি-চাঙ্ক পরীক্ষা (Long Script)',
+      badge: 'Multi-Chunk',
+      text: '[expressive] আসলে সামান্য চেষ্টা করলেই প্রযুক্তির মাধ্যমে বাংলা ভাষার স্বাভাবিক ছন্দ, যুক্তাক্ষর এবং আবেগ নিখুঁতভাবে ফুটিয়ে তোলা সম্ভব। [pause] আমাদের এই নতুন টেক্সট টু স্পিচ সিস্টেমে অ্যাডমিনের ক্লোন করা আসল কণ্ঠস্বর ব্যবহার করা হয়েছে, যাতে প্রতিটি বাক্যে একই মানুষের স্বাভাবিক উচ্চারণ ও কণ্ঠের গভীরতা বজায় থাকে। [confidently] দীর্ঘ স্ক্রিপ্ট বা বড় গল্পের ক্ষেত্রেও এই কণ্ঠস্বর কোনো রোবটিক ভাব ছাড়াই একদম মানুষের মতো স্পষ্ট ও প্রাণবন্তভাবে কথা বলে।'
+    }
+  ],
+  hi: [
+    {
+      id: 'hi_natural_welcome',
+      label: 'हिन्दी स्वाभाविक उच्चारण (Natural Hindi)',
+      badge: 'Native Hindi',
+      text: 'नमस्ते, वॉयसलैब एआई में आपका स्वागत है। सही उच्चारण और स्वाभाविक लय के साथ हिन्दी टेक्स्ट टू स्पीच बिल्कुल स्पष्ट और सजीव सुनाई देता है।'
+    },
+    {
+      id: 'hi_story_expressive',
+      label: 'कहानी और भावनात्मक संवाद (Storytelling)',
+      badge: 'Expressive',
+      text: '[calm] शाम की हल्की बारिश में हर गली शांत थी। [pause] [confidently] तभी स्टेशन की ओर से एक पुरानी याद ताज़ा हो उठी और मन में नई उम्मीद जाग गई।'
+    }
+  ],
+  en: [
+    {
+      id: 'en_studio_intro',
+      label: 'Natural Studio Narration (English)',
+      badge: 'Studio Clarity',
+      text: 'Welcome to VoiceLab AI. Clear pacing, natural intonation, and studio-grade mastering make spoken English sound warm, balanced, and expressive.'
+    },
+    {
+      id: 'en_expressive_story',
+      label: 'Expressive Storytelling (Multi-Clause)',
+      badge: 'Expressive',
+      text: '[calm] For years, the old lighthouse stood quiet above the winter sea. [pause] [confidently] Tonight, its steady beam returned across the harbour with crystal clarity.'
+    }
+  ]
+};
+
+const ALL_PRESET_TEXTS_SET = new Set(
+  Object.values(TTS_SAMPLE_PRESETS_BY_LANGUAGE)
+    .flat()
+    .map((p) => p.text.trim())
+);
 
 const LANGUAGE_OPTIONS: Array<{
   code: CloningLanguageCode;
   nativeName: string;
   englishName: string;
+  placeholder: string;
   priorityBadge?: string;
 }> = [
   {
     code: 'bn',
     nativeName: 'বাংলা',
     englishName: 'Bengali',
-    priorityBadge: 'Primary · Native Prosody'
+    placeholder:
+      'এখানে বাংলা টেক্সট লিখুন... যেমন: আসলে সামান্য কিছু রুলস মেনে চললে বাংলা উচ্চারণ একদম স্বাভাবিক ও স্পষ্ট শোনায়।',
+    priorityBadge: 'Default · Cloned Character'
   },
   {
     code: 'hi',
     nativeName: 'हिन्दी',
-    englishName: 'Hindi'
+    englishName: 'Hindi',
+    placeholder:
+      'यहाँ हिन्दी (देवनागरी) टेक्स्ट लिखें... जैसे: नमस्ते, वॉयसलैब एआई में आपका स्वागत है।'
   },
   {
     code: 'en',
     nativeName: 'English',
-    englishName: 'English'
+    englishName: 'English',
+    placeholder:
+      'Type or paste English text here... e.g. Welcome to VoiceLab AI. Native English studio speech is ready.'
   }
 ];
 
@@ -115,6 +173,40 @@ function splitSentencesForPreview(inputText: string): string[] {
     .filter(Boolean);
 }
 
+function resolveTtsResultTimestampMs(item: VoiceCloneResult): number {
+  if (typeof item.createdAtMs === 'number' && Number.isFinite(item.createdAtMs)) {
+    return item.createdAtMs;
+  }
+  const parsed = item.createdAt ? Date.parse(item.createdAt) : NaN;
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+function formatTtsCreationTime(item: VoiceCloneResult): string {
+  try {
+    return new Date(resolveTtsResultTimestampMs(item)).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return 'Just now';
+  }
+}
+
+function mergeUniqueHistoryByJobId(items: VoiceCloneResult[]): VoiceCloneResult[] {
+  const seen = new Set<string>();
+  const deduped: VoiceCloneResult[] = [];
+  for (const item of items) {
+    if (!item || typeof item.jobId !== 'string' || !item.jobId.startsWith('tts_')) continue;
+    if (!item.wavUrl || !item.wavUrl.startsWith('/api/audio/generated/')) continue;
+    if (seen.has(item.jobId)) continue;
+    seen.add(item.jobId);
+    deduped.push(item);
+  }
+  return deduped.sort((a, b) => resolveTtsResultTimestampMs(b) - resolveTtsResultTimestampMs(a));
+}
+
 export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
   onNavigateBackToDashboard,
   onSendToSrtEditor,
@@ -123,6 +215,9 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
   const { user, isOwner } = useFirebaseAuth();
 
   const [characterVoices, setCharacterVoices] = useState<TtsCharacterVoice[]>([]);
+  const [supportedLanguages, setSupportedLanguages] = useState<
+    Partial<Record<CloningLanguageCode, SupportedLanguageCapability>>
+  >({});
   const [defaultCharacterVoiceId, setDefaultCharacterVoiceId] = useState<string>('');
   const [selectedVoiceId, setSelectedVoiceId] = useState<string>('');
   const [canManageDefaultVoice, setCanManageDefaultVoice] = useState<boolean>(false);
@@ -131,7 +226,7 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
   const [defaultVoiceBanner, setDefaultVoiceBanner] = useState<string | null>(null);
 
   const [selectedLanguage, setSelectedLanguage] = useState<CloningLanguageCode>('bn');
-  const [text, setText] = useState<string>(BENGALI_TTS_SAMPLE_PRESETS[0].text);
+  const [text, setText] = useState<string>(TTS_SAMPLE_PRESETS_BY_LANGUAGE.bn[0].text);
   const [audioQuality, setAudioQuality] = useState<VoiceAudioQualityMode>('studio');
   const [speakingSpeed, setSpeakingSpeed] = useState<number>(1.0);
   const [showPhoneticPreview, setShowPhoneticPreview] = useState<boolean>(false);
@@ -149,59 +244,93 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
   const [usedVoiceSnapshot, setUsedVoiceSnapshot] = useState<TtsCharacterVoice | null>(null);
   const [downloadingFormat, setDownloadingFormat] = useState<'wav' | 'mp3' | null>(null);
   const [downloadingHistoryJobId, setDownloadingHistoryJobId] = useState<string | null>(null);
+  const [deletingHistoryJobId, setDeletingHistoryJobId] = useState<string | null>(null);
+  const [showVoiceDetails, setShowVoiceDetails] = useState<boolean>(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const resultSectionRef = useRef<HTMLElement | null>(null);
+  const primaryAudioRef = useRef<HTMLAudioElement | null>(null);
   const pollAbortRef = useRef<boolean>(false);
   const isSubmittingRef = useRef<boolean>(false);
+  const activeRecoveryJobIdRef = useRef<string | null>(null);
+  const selectedLanguageRef = useRef<CloningLanguageCode>(selectedLanguage);
+  selectedLanguageRef.current = selectedLanguage;
+  const userRef = useRef(user);
+  userRef.current = user;
 
   const buildAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
     const headers: Record<string, string> = {};
-    if (user) {
-      const token = await user.getIdToken().catch(() => null);
+    const currentUser = userRef.current;
+    if (currentUser) {
+      const token = await currentUser.getIdToken().catch(() => null);
       if (token) {
         headers.Authorization = `Bearer ${token}`;
       }
     }
     return headers;
-  }, [user]);
+  }, []);
 
-  const loadCharacterVoices = useCallback(async () => {
-    setLoadingVoices(true);
-    try {
-      await ensureSessionInitialized(false);
-      const authHeaders = await buildAuthHeaders();
-      const data = await fetchApiJson<{
-        characterVoices: TtsCharacterVoice[];
-        defaultCharacterVoiceId: string;
-        canManageDefaultVoice: boolean;
-      }>('/api/tts/character-voices', {
-        method: 'GET',
-        headers: authHeaders
-      });
-
-      const voices = Array.isArray(data.characterVoices)
-        ? data.characterVoices.filter((v) => v.hasConditioningAudio)
-        : [];
-      setCharacterVoices(voices);
-      setDefaultCharacterVoiceId(data.defaultCharacterVoiceId || '');
-      setCanManageDefaultVoice(Boolean(data.canManageDefaultVoice || isOwner));
-
-      if (voices.length > 0) {
-        setSelectedVoiceId((prev) => {
-          if (prev && voices.some((v) => v.voiceId === prev)) {
-            return prev;
-          }
-          const defaultMatch = voices.find((v) => v.voiceId === data.defaultCharacterVoiceId);
-          return defaultMatch ? defaultMatch.voiceId : voices[0].voiceId;
-        });
+  const pickBestVoiceForLanguage = useCallback(
+    (
+      voices: TtsCharacterVoice[],
+      lang: CloningLanguageCode,
+      preferredVoiceId?: string,
+      defaultVoiceId?: string
+    ): string => {
+      const compatible = voices.filter((v) => v.language === lang);
+      if (compatible.length === 0) return '';
+      if (preferredVoiceId) {
+        const prevCompatible = compatible.find((v) => v.voiceId === preferredVoiceId);
+        if (prevCompatible) return prevCompatible.voiceId;
       }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to load Character Voices.');
-    } finally {
-      setLoadingVoices(false);
-    }
-  }, [buildAuthHeaders, isOwner]);
+      const defaultMatch = defaultVoiceId
+        ? compatible.find((v) => v.voiceId === defaultVoiceId)
+        : undefined;
+      if (defaultMatch) return defaultMatch.voiceId;
+      const clonedPublicOrUser = compatible.find((v) => !v.isBuiltinStudioVoice);
+      return clonedPublicOrUser ? clonedPublicOrUser.voiceId : compatible[0].voiceId;
+    },
+    []
+  );
+
+  const loadCharacterVoices = useCallback(
+    async (targetLangOverride?: CloningLanguageCode) => {
+      setLoadingVoices(true);
+      try {
+        await ensureSessionInitialized(false);
+        const authHeaders = await buildAuthHeaders();
+        const data = await fetchApiJson<{
+          characterVoices: TtsCharacterVoice[];
+          defaultCharacterVoiceId: string;
+          supportedLanguages?: Partial<Record<CloningLanguageCode, SupportedLanguageCapability>>;
+          canManageDefaultVoice: boolean;
+        }>('/api/tts/character-voices', {
+          method: 'GET',
+          headers: authHeaders
+        });
+
+        const voices = Array.isArray(data.characterVoices)
+          ? data.characterVoices.filter(
+              (v) => v.voiceEngineType === 'studio_neural_tts' || v.hasConditioningAudio
+            )
+          : [];
+        setCharacterVoices(voices);
+        setSupportedLanguages(data.supportedLanguages || {});
+        setDefaultCharacterVoiceId(data.defaultCharacterVoiceId || '');
+        setCanManageDefaultVoice(Boolean(data.canManageDefaultVoice || isOwner));
+
+        const activeLang = targetLangOverride || selectedLanguageRef.current;
+        setSelectedVoiceId((prev) =>
+          pickBestVoiceForLanguage(voices, activeLang, prev, data.defaultCharacterVoiceId)
+        );
+      } catch (err: any) {
+        setErrorMessage(err?.message || 'Failed to load Character Voices.');
+      } finally {
+        setLoadingVoices(false);
+      }
+    },
+    [buildAuthHeaders, isOwner, pickBestVoiceForLanguage]
+  );
 
   const loadRecentTtsHistory = useCallback(async () => {
     try {
@@ -211,29 +340,50 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
         method: 'GET',
         headers: authHeaders
       });
-      const items = Array.isArray(hist?.items) ? hist.items : [];
-      setRecentOutputs(items);
+      const items = mergeUniqueHistoryByJobId(Array.isArray(hist?.items) ? hist.items : []);
+      setRecentOutputs((prev) => mergeUniqueHistoryByJobId([...items, ...prev]));
       setResult((prev) => {
         if (prev) return prev;
-        const latestTts = items.find((it) => it.jobId?.startsWith('tts_')) || items[0] || null;
-        return latestTts;
+        return items[0] || null;
       });
     } catch {
       // Ignore transient history fetch errors
     }
   }, [buildAuthHeaders]);
 
+  const handleDeleteHistoryItem = async (jobId: string) => {
+    setDeletingHistoryJobId(jobId);
+    setErrorMessage(null);
+    try {
+      const authHeaders = await buildAuthHeaders();
+      await fetchApiJson<{ ok: boolean }>(`/api/clone/history/${encodeURIComponent(jobId)}`, {
+        method: 'DELETE',
+        headers: authHeaders
+      });
+      setRecentOutputs((prev) => {
+        const next = prev.filter((it) => it.jobId !== jobId);
+        setResult((curr) => (curr?.jobId === jobId ? next[0] || null : curr));
+        return next;
+      });
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to delete generated audio.');
+    } finally {
+      setDeletingHistoryJobId(null);
+    }
+  };
+
   // Immediately clear private outputs and reload voices/history whenever the authenticated account changes
   useEffect(() => {
     setResult(null);
     setRecentOutputs([]);
     setUsedVoiceSnapshot(null);
+    setShowVoiceDetails(false);
     setErrorMessage(null);
     void loadCharacterVoices();
     void loadRecentTtsHistory();
   }, [user?.uid, loadCharacterVoices, loadRecentTtsHistory]);
 
-  // Recover any in-progress or recently completed TTS job when returning to the TTS tab or refreshing
+  // Recover any in-progress TTS job once per signed-in account (without duplicate polling or duplicate history entries)
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -261,8 +411,13 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
         if (cancelled) return;
         const jobs = Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : [];
         const runningTts = jobs.find((j) => j.status === 'running' && j.jobId.startsWith('tts_'));
-        if (runningTts && !isSubmittingRef.current) {
+        if (
+          runningTts &&
+          !isSubmittingRef.current &&
+          activeRecoveryJobIdRef.current !== runningTts.jobId
+        ) {
           isSubmittingRef.current = true;
+          activeRecoveryJobIdRef.current = runningTts.jobId;
           pollAbortRef.current = false;
           setIsGenerating(true);
           setActiveJobId(runningTts.jobId);
@@ -279,52 +434,54 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
             setTotalChunks(runningTts.operation.totalUnits);
           }
 
-          while (!pollAbortRef.current && !cancelled) {
-            await new Promise((r) => window.setTimeout(r, 800));
-            if (pollAbortRef.current || cancelled) break;
-            const snap = await fetchApiJson<{
-              jobId: string;
-              status: 'running' | 'succeeded' | 'failed' | 'cancelled';
-              operation?: {
-                stageIndex?: number;
-                stageLabel?: string;
-                progressPct?: number | null;
-                completedUnits?: number;
-                totalUnits?: number;
-              } | null;
-              result?: VoiceCloneResult;
-              error?: string;
-            }>(`/api/voice-clone/jobs/${encodeURIComponent(runningTts.jobId)}`, {
-              method: 'GET',
-              headers: authHeaders
-            });
-            if (snap.operation) {
-              if (snap.operation.stageLabel) setProgressStageLabel(snap.operation.stageLabel);
-              if (typeof snap.operation.progressPct === 'number') setProgressPct(snap.operation.progressPct);
-              if (typeof snap.operation.completedUnits === 'number') setCompletedChunks(snap.operation.completedUnits);
-              if (typeof snap.operation.totalUnits === 'number') setTotalChunks(snap.operation.totalUnits);
+          try {
+            while (!pollAbortRef.current && !cancelled) {
+              await new Promise((r) => window.setTimeout(r, 800));
+              if (pollAbortRef.current || cancelled) break;
+              const headersForPoll = await buildAuthHeaders();
+              const snap = await fetchApiJson<{
+                jobId: string;
+                status: 'running' | 'succeeded' | 'failed' | 'cancelled';
+                operation?: {
+                  stageIndex?: number;
+                  stageLabel?: string;
+                  progressPct?: number | null;
+                  completedUnits?: number;
+                  totalUnits?: number;
+                } | null;
+                result?: VoiceCloneResult;
+                error?: string;
+              }>(`/api/voice-clone/jobs/${encodeURIComponent(runningTts.jobId)}`, {
+                method: 'GET',
+                headers: headersForPoll
+              });
+              if (snap.operation) {
+                if (snap.operation.stageLabel) setProgressStageLabel(snap.operation.stageLabel);
+                if (typeof snap.operation.progressPct === 'number') setProgressPct(snap.operation.progressPct);
+                if (typeof snap.operation.completedUnits === 'number') setCompletedChunks(snap.operation.completedUnits);
+                if (typeof snap.operation.totalUnits === 'number') setTotalChunks(snap.operation.totalUnits);
+              }
+              if (snap.status === 'succeeded' && snap.result) {
+                setResult(snap.result);
+                setRecentOutputs((prev) => mergeUniqueHistoryByJobId([snap.result!, ...prev]));
+                setProgressPct(100);
+                setProgressStageLabel('Text-to-Speech generation complete.');
+                window.setTimeout(() => {
+                  resultSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 80);
+                break;
+              }
+              if (snap.status === 'failed' || snap.status === 'cancelled') {
+                if (snap.error) setErrorMessage(snap.error);
+                break;
+              }
             }
-            if (snap.status === 'succeeded' && snap.result) {
-              setResult(snap.result);
-              setRecentOutputs((prev) => [
-                snap.result!,
-                ...prev.filter((item) => item.jobId !== snap.result!.jobId)
-              ]);
-              setProgressPct(100);
-              setProgressStageLabel('Text-to-Speech generation complete.');
-              window.setTimeout(() => {
-                resultSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }, 80);
-              break;
-            }
-            if (snap.status === 'failed' || snap.status === 'cancelled') {
-              if (snap.error) setErrorMessage(snap.error);
-              break;
-            }
+          } finally {
+            isSubmittingRef.current = false;
+            activeRecoveryJobIdRef.current = null;
+            setIsGenerating(false);
+            setActiveJobId(null);
           }
-          isSubmittingRef.current = false;
-          setIsGenerating(false);
-          setActiveJobId(null);
           return;
         }
 
@@ -333,10 +490,7 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
         );
         if (latestCompletedTts?.result) {
           setResult((prev) => prev || latestCompletedTts.result!);
-          setRecentOutputs((prev) => {
-            const exists = prev.some((it) => it.jobId === latestCompletedTts.result!.jobId);
-            return exists ? prev : [latestCompletedTts.result!, ...prev];
-          });
+          setRecentOutputs((prev) => mergeUniqueHistoryByJobId([latestCompletedTts.result!, ...prev]));
         }
       } catch {
         // Ignore recovery errors
@@ -345,51 +499,80 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [buildAuthHeaders]);
+  }, [user?.uid, buildAuthHeaders]);
+
+  const compatibleVoicesForLanguage = useMemo(
+    () => characterVoices.filter((v) => v.language === selectedLanguage),
+    [characterVoices, selectedLanguage]
+  );
 
   const publicCharacterVoices = useMemo(
     () =>
-      characterVoices.filter(
+      compatibleVoicesForLanguage.filter(
         (v) => v.visibility === 'PUBLIC_CHARACTER_VOICE' || v.isPublicCharacter
       ),
-    [characterVoices]
+    [compatibleVoicesForLanguage]
   );
 
   const myPrivateCharacterVoices = useMemo(
     () =>
-      characterVoices.filter(
+      compatibleVoicesForLanguage.filter(
         (v) =>
           v.visibility !== 'PUBLIC_CHARACTER_VOICE' &&
           !v.isPublicCharacter &&
           v.isCallerOwned
       ),
-    [characterVoices]
+    [compatibleVoicesForLanguage]
   );
 
-  const selectedVoice = useMemo(
-    () =>
-      characterVoices.find((v) => v.voiceId === selectedVoiceId) ||
-      characterVoices.find((v) => v.isDefault) ||
-      characterVoices[0] ||
-      null,
-    [characterVoices, selectedVoiceId]
-  );
-
-  // Keep selectedLanguage aligned with the selected Character Voice
-  useEffect(() => {
-    if (selectedVoice && selectedVoice.language !== selectedLanguage) {
-      setSelectedLanguage(selectedVoice.language);
-    }
-  }, [selectedVoice, selectedLanguage]);
+  const selectedVoice = useMemo(() => {
+    if (compatibleVoicesForLanguage.length === 0) return null;
+    return (
+      compatibleVoicesForLanguage.find((v) => v.voiceId === selectedVoiceId) ||
+      compatibleVoicesForLanguage.find((v) => v.isDefault) ||
+      compatibleVoicesForLanguage[0] ||
+      null
+    );
+  }, [compatibleVoicesForLanguage, selectedVoiceId]);
 
   const handleLanguageChange = (lang: CloningLanguageCode) => {
+    setErrorMessage(null);
+    setShowVoiceDetails(false);
     setSelectedLanguage(lang);
-    const matchingVoice =
-      characterVoices.find((v) => v.language === lang && v.isDefault) ||
-      characterVoices.find((v) => v.language === lang);
-    if (matchingVoice) {
-      setSelectedVoiceId(matchingVoice.voiceId);
+    selectedLanguageRef.current = lang;
+
+    const langCap = supportedLanguages[lang];
+    const compatibleNow = characterVoices.filter((v) => v.language === lang);
+
+    if (compatibleNow.length > 0) {
+      const nextVoiceId = pickBestVoiceForLanguage(
+        characterVoices,
+        lang,
+        undefined,
+        defaultCharacterVoiceId
+      );
+      setSelectedVoiceId(nextVoiceId);
+    } else {
+      setSelectedVoiceId('');
+      if (langCap && !langCap.supported) {
+        setErrorMessage(
+          langCap.unavailableReason ||
+            `No compatible voice or TTS engine is currently available for ${lang.toUpperCase()}.`
+        );
+      }
     }
+
+    // Automatically switch unmodified default sample script to the new target language
+    const trimmedCurrent = text.trim();
+    if (!trimmedCurrent || ALL_PRESET_TEXTS_SET.has(trimmedCurrent)) {
+      const nextPreset = TTS_SAMPLE_PRESETS_BY_LANGUAGE[lang]?.[0]?.text;
+      if (nextPreset) {
+        setText(nextPreset);
+      }
+    }
+
+    // Refresh compatible character voices & language availability from the backend
+    void loadCharacterVoices(lang);
   };
 
   const handleSetDefaultCharacterVoice = async (voiceId: string) => {
@@ -541,15 +724,35 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
 
     if (!selectedVoice) {
       isSubmittingRef.current = false;
+      const langCap = supportedLanguages[selectedLanguage];
       setErrorMessage(
-        'No connected Character Voice is available. Please verify the Admin cloned voice in the voice vault.'
+        langCap?.unavailableReason ||
+          `No compatible Character Voice or TTS engine is available for ${selectedLanguage.toUpperCase()}.`
+      );
+      return;
+    }
+
+    if (selectedVoice.language !== selectedLanguage) {
+      isSubmittingRef.current = false;
+      setErrorMessage(
+        `Voice/Language Mismatch: "${selectedVoice.name}" supports ${selectedVoice.languageName}, not ${selectedLanguage.toUpperCase()}. Please select a compatible voice.`
       );
       return;
     }
 
     if (scriptMetrics.spokenChars === 0) {
       isSubmittingRef.current = false;
-      setErrorMessage('অনুগ্রহ করে বাংলা বা নির্বাচিত ভাষায় টেক্সট লিখুন (Please enter text to generate speech).');
+      setErrorMessage('Please enter spoken text in the selected target language to generate speech.');
+      return;
+    }
+
+    const scriptCheck = validateSameLanguageText(text, selectedLanguage);
+    if (!scriptCheck.isValid) {
+      isSubmittingRef.current = false;
+      setErrorMessage(
+        scriptCheck.errorMessage ||
+          `Entered script does not match the selected ${selectedLanguage.toUpperCase()} language.`
+      );
       return;
     }
 
@@ -559,15 +762,21 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
     setCompletedChunks(0);
     setTotalChunks(scriptMetrics.chunkCount);
     setProgressStageLabel(
-      `Conditioning zero-shot TTS engine with Character Voice "${selectedVoice.name}"...`
+      selectedVoice.isBuiltinStudioVoice
+        ? `Synthesizing ${selectedVoice.languageName} speech with Studio Voice "${selectedVoice.name}"...`
+        : `Conditioning zero-shot TTS engine with Character Voice "${selectedVoice.name}"...`
     );
 
     const op = startOperation({
       feature: 'voice-cloning',
       title: `Text-to-Speech · ${selectedVoice.name}`,
       stages: [
-        'Normalizing Bengali pronunciation & prosody markers',
-        `Conditioning speaker identity (${selectedVoice.name})`,
+        selectedLanguage === 'bn'
+          ? 'Normalizing Bengali pronunciation & prosody markers'
+          : `Validating ${selectedVoice.languageName} script & prosody markers`,
+        selectedVoice.isBuiltinStudioVoice
+          ? `Generating ${selectedVoice.languageName} neural speech (${selectedVoice.name})`
+          : `Conditioning speaker identity (${selectedVoice.name})`,
         'Synthesizing natural speech chunks',
         'Mastering & preparing downloadable audio'
       ],
@@ -579,6 +788,11 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
     try {
       await ensureSessionInitialized(false);
       const authHeaders = await buildAuthHeaders();
+
+      const clientRequestId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `ttsreq_${crypto.randomUUID().replace(/-/g, '')}`
+          : `ttsreq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
       const launchRes = await fetchApiJson<{
         status?: string;
@@ -594,14 +808,15 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
         },
         body: JSON.stringify({
           characterVoiceId: selectedVoice.voiceId,
-          language: selectedVoice.language,
+          language: selectedLanguage,
           text,
           audioQuality,
           speakingSpeed,
-          preservePitchContour: true,
-          preserveSpectralTimbre: true,
+          preservePitchContour: !selectedVoice.isBuiltinStudioVoice,
+          preserveSpectralTimbre: !selectedVoice.isBuiltinStudioVoice,
           reuseCompletedChunks: true,
-          asyncJob: true
+          asyncJob: true,
+          clientRequestId
         })
       });
 
@@ -613,10 +828,7 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
 
       if (launchRes.result) {
         setResult(launchRes.result);
-        setRecentOutputs((prev) => [
-          launchRes.result!,
-          ...prev.filter((item) => item.jobId !== launchRes.result!.jobId)
-        ]);
+        setRecentOutputs((prev) => mergeUniqueHistoryByJobId([launchRes.result!, ...prev]));
         setProgressPct(100);
         setProgressStageLabel('Speech generation completed.');
         completeOperation(op.operationId, 'Text-to-Speech audio ready');
@@ -628,7 +840,6 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
         window.setTimeout(() => {
           resultSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }, 80);
-        setIsGenerating(false);
         return;
       }
 
@@ -685,10 +896,7 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
 
         if (jobSnap.status === 'succeeded' && jobSnap.result) {
           setResult(jobSnap.result);
-          setRecentOutputs((prev) => [
-            jobSnap.result!,
-            ...prev.filter((item) => item.jobId !== jobSnap.result!.jobId)
-          ]);
+          setRecentOutputs((prev) => mergeUniqueHistoryByJobId([jobSnap.result!, ...prev]));
           setProgressPct(100);
           setProgressStageLabel('Text-to-Speech generation complete.');
           completeOperation(op.operationId, 'Text-to-Speech audio ready');
@@ -700,8 +908,6 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
           window.setTimeout(() => {
             resultSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }, 80);
-          void loadCharacterVoices();
-          void loadRecentTtsHistory();
           break;
         }
 
@@ -836,11 +1042,14 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
               <Loader2 className="w-4 h-4 animate-spin text-[#42D9A0]" />
               <span>Loading verified Character Voices from vault...</span>
             </div>
-          ) : characterVoices.length === 0 ? (
-            <div className="rounded-xl bg-[#0B1512] border border-amber-700/50 p-4 text-xs text-amber-200 space-y-1">
-              <div className="font-semibold">No Connected Character Voices Found</div>
+          ) : compatibleVoicesForLanguage.length === 0 ? (
+            <div className="rounded-xl bg-[#0B1512] border border-amber-700/50 p-4 text-xs text-amber-200 space-y-1.5">
+              <div className="font-semibold">
+                No Compatible {LANGUAGE_OPTIONS.find((l) => l.code === selectedLanguage)?.englishName} Voices Available
+              </div>
               <p className="text-[#A2B5AA]">
-                Only cloned voices with verified speaker-conditioning audio on disk are shown here.
+                {supportedLanguages[selectedLanguage]?.unavailableReason ||
+                  'No compatible Character Voice or TTS engine is available for this language. You can clone a voice in this language or switch to another supported language.'}
               </p>
             </div>
           ) : (
@@ -848,12 +1057,14 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
               {/* Group A: Public Character Voices (PUBLIC_CHARACTER_VOICE) */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#42D9A0]">
-                  <span>Public Character Voices ({publicCharacterVoices.length})</span>
+                  <span>
+                    Public Character Voices · {LANGUAGE_OPTIONS.find((l) => l.code === selectedLanguage)?.nativeName} ({publicCharacterVoices.length})
+                  </span>
                   <span className="font-mono text-[10px] text-[#A2B5AA]">PUBLIC_CHARACTER_VOICE</span>
                 </div>
                 {publicCharacterVoices.length === 0 ? (
                   <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3 text-xs text-[#A2B5AA]">
-                    No published Public Character Voices available.
+                    No published Public Character Voices available for this language.
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -863,12 +1074,16 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                       return (
                         <div
                           key={voice.voiceId}
-                          onClick={() => setSelectedVoiceId(voice.voiceId)}
+                          onClick={() => {
+                            setSelectedLanguage(voice.language);
+                            setSelectedVoiceId(voice.voiceId);
+                          }}
                           role="button"
                           tabIndex={0}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
+                              setSelectedLanguage(voice.language);
                               setSelectedVoiceId(voice.voiceId);
                             }
                           }}
@@ -894,11 +1109,19 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                                 <div className="text-[11px] text-[#A2B5AA] mt-0.5 flex items-center gap-1.5 flex-wrap">
                                   <span>{voice.languageName}</span>
                                   <span>·</span>
-                                  <span className="font-mono text-[#42D9A0]">
-                                    {voice.fundamentalFreqHz} Hz F0
-                                  </span>
-                                  <span>·</span>
-                                  <span className="font-mono">{voice.referenceDurationSec}s ref</span>
+                                  {voice.isBuiltinStudioVoice ? (
+                                    <span className="font-mono text-[#42D9A0]">
+                                      Studio Neural Persona ({voice.prebuiltPersonaName})
+                                    </span>
+                                  ) : (
+                                    <>
+                                      <span className="font-mono text-[#42D9A0]">
+                                        {voice.fundamentalFreqHz} Hz F0
+                                      </span>
+                                      <span>·</span>
+                                      <span className="font-mono">{voice.referenceDurationSec}s ref</span>
+                                    </>
+                                  )}
                                 </div>
                               </div>
                               <div
@@ -914,10 +1137,10 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
 
                             <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
                               <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#16A36A]/40 text-[#42D9A0] font-medium">
-                                Public Character Voice
+                                {voice.isBuiltinStudioVoice ? 'Studio Language Voice' : 'Public Character Voice'}
                               </span>
                               <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#A2B5AA] font-mono truncate max-w-full">
-                                ID: {voice.voiceId.slice(0, 18)}...
+                                ID: {voice.voiceId}
                               </span>
                             </div>
                           </div>
@@ -972,7 +1195,7 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                 {myPrivateCharacterVoices.length === 0 ? (
                   <div className="rounded-xl bg-[#0B1512]/80 border border-[#19352A] p-3 text-xs text-[#A2B5AA]">
                     {user
-                      ? 'You have no private cloned voices yet. Cloned voices you save in Voice Cloning Studio appear here privately for your account only.'
+                      ? `You have no private cloned voices saved for ${LANGUAGE_OPTIONS.find((l) => l.code === selectedLanguage)?.englishName}. Cloned voices you save in Voice Cloning Studio appear under their matching language.`
                       : 'Sign in with Google to access your private cloned voices.'}
                   </div>
                 ) : (
@@ -982,12 +1205,16 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                       return (
                         <div
                           key={voice.voiceId}
-                          onClick={() => setSelectedVoiceId(voice.voiceId)}
+                          onClick={() => {
+                            setSelectedLanguage(voice.language);
+                            setSelectedVoiceId(voice.voiceId);
+                          }}
                           role="button"
                           tabIndex={0}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
+                              setSelectedLanguage(voice.language);
                               setSelectedVoiceId(voice.voiceId);
                             }
                           }}
@@ -1058,52 +1285,78 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                 )}
               </div>
 
-              {/* Active Character Voice Conditioning Telemetry & Reference Preview Player */}
+              {/* Selected Character Voice Summary + Collapsible Voice Details (Reference audio kept strictly out of main TTS/results) */}
               {selectedVoice && (
-                <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3.5 space-y-3">
+                <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3.5 space-y-2.5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div className="space-y-0.5">
+                    <div className="space-y-0.5 min-w-0">
                       <div className="text-xs font-semibold text-[#F4F8F5] flex items-center gap-2">
                         <ShieldCheck className="w-4 h-4 text-[#42D9A0] shrink-0" />
-                        <span>Connected Reference Speaker: {selectedVoice.name}</span>
+                        <span className="truncate">Active Voice: {selectedVoice.name}</span>
                       </div>
-                      <div className="text-[11px] text-[#A2B5AA]">
-                        Engine: <span className="text-[#F4F8F5] font-mono">{selectedVoice.modelCheckpoint}</span>
+                      <div className="text-[11px] text-[#A2B5AA] truncate">
+                        {selectedVoice.isBuiltinStudioVoice
+                          ? `${selectedVoice.languageName} · ${selectedVoice.conditioningMethod}`
+                          : `${selectedVoice.languageName} · Pitch ${selectedVoice.pitchMinHz}–${selectedVoice.pitchMaxHz} Hz · SNR ${selectedVoice.estimatedSnrDb} dB`}
                       </div>
                     </div>
-                    <div className="text-[11px] font-mono text-[#42D9A0] bg-[#12231D] border border-[#19352A] px-2.5 py-1 rounded-lg">
-                      Pitch {selectedVoice.pitchMinHz}–{selectedVoice.pitchMaxHz} Hz · SNR {selectedVoice.estimatedSnrDb} dB
-                    </div>
+                    <button
+                      type="button"
+                      aria-expanded={showVoiceDetails}
+                      onClick={() => setShowVoiceDetails((prev) => !prev)}
+                      className="px-3 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#19352A] text-[11px] font-medium text-[#42D9A0] flex items-center gap-1.5 self-start sm:self-center shrink-0 cursor-pointer"
+                    >
+                      <span>Voice Details</span>
+                      {showVoiceDetails ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </button>
                   </div>
 
-                  {/* Reference Voice Audio Sample Player (Strictly restricted to Voice Owner / Admin; hidden for public users on PUBLIC_CHARACTER_VOICE) */}
-                  {selectedVoice.canPreviewReferenceAudio && selectedVoice.previewUrl ? (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#A2B5AA] flex items-center justify-between">
-                        <span>Reference Speaker Audio Sample (10.0s 24kHz Conditioning Prompt):</span>
-                        <span className="font-mono text-[10px] text-[#42D9A0]">
-                          SHA256: {selectedVoice.speakerConditioningSha256.slice(0, 12)}
-                        </span>
+                  {showVoiceDetails && (
+                    <div className="pt-2.5 border-t border-[#19352A] space-y-2.5">
+                      <div className="text-[11px] text-[#A2B5AA] font-mono break-all">
+                        Voice ID: {selectedVoice.voiceId} · Model: {selectedVoice.modelCheckpoint}
                       </div>
-                      <audio
-                        key={selectedVoice.voiceId}
-                        controls
-                        preload="metadata"
-                        src={buildAuthenticatedMediaUrl(selectedVoice.previewUrl) || undefined}
-                        className="w-full h-9 rounded-lg"
-                      />
-                    </div>
-                  ) : (
-                    <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-[#A2B5AA]">
-                      <div className="flex items-center gap-2">
-                        <Lock className="w-3.5 h-3.5 text-[#42D9A0] shrink-0" />
-                        <span>
-                          Protected Public Character Voice · Original reference audio &amp; speaker-conditioning files are private and cannot be downloaded.
-                        </span>
-                      </div>
-                      <span className="font-mono text-[10px] text-[#42D9A0] shrink-0">
-                        SHA256: {selectedVoice.speakerConditioningSha256.slice(0, 12)}
-                      </span>
+
+                      {selectedVoice.isBuiltinStudioVoice ? (
+                        <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-3 py-2 flex items-center gap-2 text-[11px] text-[#A2B5AA]">
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#42D9A0] shrink-0" />
+                          <span>
+                            Built-in {selectedVoice.languageName} Studio Neural Voice ({selectedVoice.prebuiltPersonaName}) — uses native language synthesis with zero unrelated speaker-conditioning files.
+                          </span>
+                        </div>
+                      ) : selectedVoice.canPreviewReferenceAudio &&
+                        selectedVoice.previewUrl &&
+                        (selectedVoice.isCallerOwned || isOwner) ? (
+                        <div className="rounded-lg bg-[#12231D] border border-[#19352A] p-3 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-semibold text-[#F4F8F5]">
+                              Original Reference Audio ({selectedVoice.name})
+                            </span>
+                            <span className="font-mono text-[#A2B5AA]">
+                              {selectedVoice.referenceDurationSec}s · Owner Read-Only
+                            </span>
+                          </div>
+                          <audio
+                            key={`ref_details_${selectedVoice.voiceId}`}
+                            controls
+                            preload="none"
+                            controlsList="nodownload"
+                            src={buildAuthenticatedMediaUrl(selectedVoice.previewUrl) || undefined}
+                            className="w-full h-9 rounded-lg"
+                          />
+                        </div>
+                      ) : (
+                        <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-3 py-2 flex items-center gap-2 text-[11px] text-[#A2B5AA]">
+                          <Lock className="w-3.5 h-3.5 text-[#42D9A0] shrink-0" />
+                          <span>
+                            Protected Public Character Voice — Original Reference Audio is private to the voice owner and cannot be played or downloaded.
+                          </span>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1122,43 +1375,59 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                   2. Language &amp; Studio Fidelity
                 </h2>
               </div>
-              <span className="text-[11px] text-[#42D9A0] font-medium">Bengali Prioritized</span>
+              <span className="text-[11px] text-[#42D9A0] font-medium">
+                {LANGUAGE_OPTIONS.find((l) => l.code === selectedLanguage)?.englishName} Active
+              </span>
             </div>
 
-            {/* Language Selector prioritizing Bengali */}
+            {/* Target Speech Language Selector */}
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-[#A2B5AA]">
                 Target Speech Language
               </label>
               <div className="grid grid-cols-3 gap-2">
                 {LANGUAGE_OPTIONS.map((lang) => {
-                  const hasVoiceForLang = characterVoices.some((v) => v.language === lang.code);
+                  const voiceCount = characterVoices.filter((v) => v.language === lang.code).length;
+                  const backendCap = supportedLanguages[lang.code];
+                  const isSupported = Boolean(backendCap ? backendCap.supported || voiceCount > 0 : voiceCount > 0 || loadingVoices);
                   const isActive = selectedLanguage === lang.code;
                   return (
                     <button
                       key={lang.code}
                       type="button"
                       onClick={() => handleLanguageChange(lang.code)}
-                      disabled={!hasVoiceForLang}
+                      aria-pressed={isActive}
+                      title={
+                        isSupported
+                          ? `${lang.englishName} (${voiceCount} voice${voiceCount === 1 ? '' : 's'} ready)`
+                          : backendCap?.unavailableReason || `No compatible ${lang.englishName} voice configured`
+                      }
                       className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                         isActive
                           ? 'bg-[#19352A] border-[#42D9A0] text-[#F4F8F5]'
-                          : hasVoiceForLang
-                          ? 'bg-[#0B1512] border-[#19352A] hover:border-[#16A36A] text-[#A2B5AA]'
-                          : 'bg-[#0B1512]/40 border-[#19352A]/50 text-[#A2B5AA]/40 cursor-not-allowed'
+                          : isSupported
+                          ? 'bg-[#0B1512] border-[#19352A] hover:border-[#16A36A] text-[#A2B5AA] hover:text-[#F4F8F5]'
+                          : 'bg-[#0B1512]/50 border-amber-800/50 text-[#A2B5AA]/70 hover:border-amber-600/70'
                       }`}
                     >
                       <div className="text-xs font-bold">{lang.nativeName}</div>
                       <div className="text-[10px] text-[#A2B5AA]">{lang.englishName}</div>
-                      {lang.code === 'bn' && (
-                        <div className="mt-1 inline-block px-1.5 py-0.5 rounded bg-[#16A36A]/30 text-[9px] font-semibold text-[#42D9A0]">
-                          Default
-                        </div>
-                      )}
+                      <div className="mt-1 inline-block px-1.5 py-0.5 rounded bg-[#16A36A]/25 text-[9px] font-semibold text-[#42D9A0]">
+                        {lang.code === 'bn'
+                          ? 'Default'
+                          : isSupported
+                          ? `${voiceCount || 2} Voices`
+                          : 'Setup Req.'}
+                      </div>
                     </button>
                   );
                 })}
               </div>
+              {supportedLanguages[selectedLanguage]?.engineLabel && (
+                <div className="text-[11px] text-[#A2B5AA] pt-0.5">
+                  Engine: <span className="text-[#42D9A0] font-medium">{supportedLanguages[selectedLanguage]?.engineLabel}</span>
+                </div>
+              )}
             </div>
 
             {/* Audio Quality Selector */}
@@ -1273,21 +1542,25 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
         </section>
       </div>
 
-      {/* Step 2: Text Input Area, Quick Presets & Bengali Prosody Controls */}
+      {/* Step 2: Text Input Area, Quick Presets & Prosody Controls */}
       <section className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-bold text-[#F4F8F5] uppercase tracking-wider">
-              3. Bengali Script &amp; Expression Input
+              3. {LANGUAGE_OPTIONS.find((l) => l.code === selectedLanguage)?.englishName} Script &amp; Expression Input
             </h2>
             <p className="text-xs text-[#A2B5AA] mt-0.5">
-              Type or paste your Bengali script below. Long scripts are automatically split at natural sentence boundaries with consistent speaker identity.
+              {selectedLanguage === 'bn'
+                ? 'Type or paste your Bengali script below. Long scripts are automatically split at natural sentence boundaries with consistent speaker identity.'
+                : selectedLanguage === 'hi'
+                ? 'Type or paste your Hindi (Devanagari) script below for native Hindi speech synthesis.'
+                : 'Type or paste your English script below for studio-grade English speech synthesis.'}
             </p>
           </div>
 
-          {/* 1-Click Sample Script Presets */}
+          {/* 1-Click Sample Script Presets for Active Language */}
           <div className="flex items-center gap-1.5 flex-wrap">
-            {BENGALI_TTS_SAMPLE_PRESETS.map((preset) => (
+            {(TTS_SAMPLE_PRESETS_BY_LANGUAGE[selectedLanguage] || []).map((preset) => (
               <button
                 key={preset.id}
                 type="button"
@@ -1301,17 +1574,19 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Bengali Emotion & Delivery Tag Insertion Bar */}
+        {/* Emotion & Delivery Tag Insertion Bar */}
         <div className="space-y-1.5">
           <div className="text-[11px] text-[#A2B5AA] flex items-center justify-between">
-            <span>Insert Natural Expression / Pause Marker (spoken never literally):</span>
-            <button
-              type="button"
-              onClick={() => setShowPhoneticPreview((prev) => !prev)}
-              className="text-[#42D9A0] hover:underline font-medium cursor-pointer"
-            >
-              {showPhoneticPreview ? 'Hide Pronunciation Preview' : 'Show Bengali Pronunciation Preview'}
-            </button>
+            <span>Insert Natural Expression / Pause Marker (never spoken literally):</span>
+            {selectedLanguage === 'bn' && (
+              <button
+                type="button"
+                onClick={() => setShowPhoneticPreview((prev) => !prev)}
+                className="text-[#42D9A0] hover:underline font-medium cursor-pointer"
+              >
+                {showPhoneticPreview ? 'Hide Pronunciation Preview' : 'Show Bengali Pronunciation Preview'}
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
             {ALL_RECOGNIZED_TAG_LIST.map((item) => (
@@ -1322,7 +1597,7 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                 title={item.styleDirective}
                 className="px-2.5 py-1 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] hover:border-[#16A36A]/60 text-[11px] text-[#F4F8F5] whitespace-nowrap shrink-0 transition-colors cursor-pointer"
               >
-                {item.rawTag} · {item.bengaliLabel}
+                {item.rawTag} · {selectedLanguage === 'bn' ? item.bengaliLabel : item.name}
               </button>
             ))}
           </div>
@@ -1335,7 +1610,10 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
             rows={6}
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder="এখানে বাংলা টেক্সট লিখুন... যেমন: আসলে সামান্য কিছু রুলস মেনে চললে বাংলা উচ্চারণ একদম স্বাভাবিক ও স্পষ্ট শোনায়।"
+            placeholder={
+              LANGUAGE_OPTIONS.find((l) => l.code === selectedLanguage)?.placeholder ||
+              'Enter text to generate speech...'
+            }
             className="w-full rounded-xl bg-[#0B1512] border border-[#19352A] focus:border-[#42D9A0] focus:outline-none p-4 text-sm sm:text-base text-[#F4F8F5] placeholder-[#A2B5AA]/50 leading-relaxed resize-y"
           />
         </div>
@@ -1440,36 +1718,44 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
         )}
       </section>
 
-      {/* Step 3: Generated Speech Playback, Comparison & Download Section */}
+      {/* Step 3: ONE Primary Generated Audio Player */}
       {result && (
         <section
           ref={resultSectionRef}
-          className="bg-[#12231D] border border-[#42D9A0]/60 rounded-2xl p-4 sm:p-6 space-y-5 shadow-lg"
+          className="bg-[#12231D] border border-[#42D9A0]/60 rounded-2xl p-4 sm:p-6 space-y-4 shadow-lg"
         >
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-3">
+            <div className="flex items-start gap-3 min-w-0">
               <div className="w-10 h-10 rounded-xl bg-[#19352A] border border-[#42D9A0]/50 flex items-center justify-center shrink-0">
                 <FileAudio className="w-5 h-5 text-[#42D9A0]" />
               </div>
-              <div>
+              <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-base sm:text-lg font-bold text-[#F4F8F5]">
-                    Generated Character Speech Ready (তৈরি হওয়া অডিও)
+                    Generated Speech Ready
                   </h3>
                   <span className="px-2 py-0.5 rounded bg-[#16A36A]/30 border border-[#42D9A0]/40 text-[11px] font-semibold text-[#42D9A0]">
                     {usedVoiceSnapshot?.name || selectedVoice?.name || 'FOYSAL BANGLA'}
                   </span>
+                  <span className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[10px] font-mono text-[#A2B5AA]">
+                    ID: {result.jobId}
+                  </span>
                 </div>
-                <p className="text-xs text-[#A2B5AA] mt-0.5">
+                <p className="text-xs text-[#A2B5AA]">
                   Duration: <strong className="text-[#F4F8F5]">{result.outputDurationSec}s</strong> · Chunks:{' '}
-                  <strong className="text-[#F4F8F5]">{result.chunkCount || 1}</strong> · Model:{' '}
-                  <span className="font-mono text-[#42D9A0]">{result.routedModelUsed}</span>
+                  <strong className="text-[#F4F8F5]">{result.chunkCount || 1}</strong> · Created:{' '}
+                  <span className="text-[#F4F8F5]">{formatTtsCreationTime(result)}</span>
                 </p>
+                {result.spokenTextPreview && (
+                  <p className="text-xs text-[#A2B5AA] line-clamp-2">
+                    &ldquo;{result.spokenTextPreview}&rdquo;
+                  </p>
+                )}
               </div>
             </div>
 
-            {/* Download Buttons */}
-            <div className="flex items-center gap-2 flex-wrap">
+            {/* Download & SRT Actions */}
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
               <button
                 type="button"
                 onClick={() => void handleDownloadAudio('wav')}
@@ -1530,151 +1816,42 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Side-by-Side Audio Players: Generated TTS vs Admin Reference Voice */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="rounded-xl bg-[#0B1512] border border-[#16A36A]/50 p-3.5 space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-[#42D9A0] flex items-center gap-1.5">
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>Generated Text-to-Speech Output</span>
-                </span>
-                <span className="font-mono text-[11px] text-[#A2B5AA]">
-                  {result.qualityControlReport?.separatedMetrics?.audioSignalQuality?.sampleRateHz || 48000} Hz
-                </span>
-              </div>
-              {result.wavUrl && (
-                <audio
-                  key={result.wavUrl}
-                  controls
-                  src={buildAuthenticatedMediaUrl(result.wavUrl) || undefined}
-                  className="w-full h-10 rounded-lg"
-                />
-              )}
+          {/* Single Primary Generated Audio Player */}
+          <div className="rounded-xl bg-[#0B1512] border border-[#16A36A]/50 p-4 space-y-2.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#42D9A0] flex items-center gap-1.5">
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>Generated Audio Player</span>
+              </span>
+              <span className="font-mono text-[11px] text-[#A2B5AA]">
+                {result.qualityControlReport?.separatedMetrics?.audioSignalQuality?.sampleRateHz || 48000} Hz ·{' '}
+                SNR {result.qualityControlReport?.separatedMetrics?.audioSignalQuality?.estimatedSnrDb || '—'} dB
+              </span>
             </div>
-
-            {(usedVoiceSnapshot || selectedVoice) && (
-              <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3.5 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-[#F4F8F5]">
-                    Original Reference Voice ({(usedVoiceSnapshot || selectedVoice)?.name})
-                  </span>
-                  <span className="font-mono text-[11px] text-[#42D9A0]">
-                    F0 {(usedVoiceSnapshot || selectedVoice)?.fundamentalFreqHz} Hz
-                  </span>
-                </div>
-                {(usedVoiceSnapshot || selectedVoice)?.canPreviewReferenceAudio &&
-                (usedVoiceSnapshot || selectedVoice)?.previewUrl ? (
-                  <audio
-                    key={(usedVoiceSnapshot || selectedVoice)?.previewUrl}
-                    controls
-                    preload="metadata"
-                    src={
-                      buildAuthenticatedMediaUrl((usedVoiceSnapshot || selectedVoice)!.previewUrl) ||
-                      undefined
-                    }
-                    className="w-full h-10 rounded-lg"
-                  />
-                ) : (
-                  <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-3 py-2.5 flex items-center gap-2 text-[11px] text-[#A2B5AA]">
-                    <Lock className="w-3.5 h-3.5 text-[#42D9A0] shrink-0" />
-                    <span>
-                      Protected Public Character Voice — raw reference &amp; conditioning audio are
-                      private to the voice owner.
-                    </span>
-                  </div>
-                )}
-              </div>
+            {result.wavUrl && (
+              <audio
+                key={result.jobId}
+                ref={primaryAudioRef}
+                controls
+                preload="metadata"
+                src={buildAuthenticatedMediaUrl(result.wavUrl) || undefined}
+                className="w-full h-10 rounded-lg"
+              />
             )}
           </div>
-
-          {/* Acoustic & Pronunciation Telemetry Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-            <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3">
-              <div className="text-[11px] text-[#A2B5AA]">Reference vs Output Pitch</div>
-              <div className="font-mono font-bold text-[#F4F8F5] mt-0.5">
-                {result.acousticTransferMetrics?.referencePitchHz} Hz →{' '}
-                <span className="text-[#42D9A0]">
-                  {result.acousticTransferMetrics?.synthesizedPitchHz} Hz
-                </span>
-              </div>
-            </div>
-            <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3">
-              <div className="text-[11px] text-[#A2B5AA]">Spectral Timbre Match (16-D)</div>
-              <div className="font-mono font-bold text-[#42D9A0] mt-0.5">
-                {Math.round(
-                  (result.qualityControlReport?.separatedMetrics?.spectralFeatureSimilarity
-                    ?.cosineSimilarity16D || 0.94) * 100
-                )}
-                % Cosine
-              </div>
-            </div>
-            <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3">
-              <div className="text-[11px] text-[#A2B5AA]">Signal Quality &amp; Clipping</div>
-              <div className="font-mono font-bold text-[#F4F8F5] mt-0.5">
-                SNR {result.qualityControlReport?.separatedMetrics?.audioSignalQuality?.estimatedSnrDb} dB ·{' '}
-                {result.qualityControlReport?.separatedMetrics?.audioSignalQuality?.clippedSamplesCount || 0} clips
-              </div>
-            </div>
-            <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3">
-              <div className="text-[11px] text-[#A2B5AA]">Speaker Prompt Hash</div>
-              <div className="font-mono font-bold text-[#42D9A0] mt-0.5 truncate">
-                {(result.speakerPromptSha256 || usedVoiceSnapshot?.promptConditioningSha256 || '').slice(0, 16)}
-              </div>
-            </div>
-          </div>
-
-          {/* Pipeline Speed & Stage-by-Stage Timing Breakdown */}
-          {result.timingBreakdownMs && (
-            <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3.5 space-y-2">
-              <div className="flex items-center justify-between text-xs flex-wrap gap-2">
-                <span className="font-semibold text-[#F4F8F5]">
-                  TTS Pipeline Latency Breakdown
-                </span>
-                <span className="font-mono text-[11px] text-[#42D9A0]">
-                  Total: {(result.timingBreakdownMs.totalMs / 1000).toFixed(2)}s · RTF {result.timingBreakdownMs.realtimeFactor}x
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono">
-                <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-2.5 py-2">
-                  <div className="text-[10px] text-[#A2B5AA] font-sans">Preprocess &amp; Prompt Cache</div>
-                  <div className="text-[#42D9A0] font-bold mt-0.5">
-                    {result.timingBreakdownMs.preprocessingMs + result.timingBreakdownMs.promptPrepMs} ms
-                  </div>
-                </div>
-                <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-2.5 py-2">
-                  <div className="text-[10px] text-[#A2B5AA] font-sans">Model Inference Time</div>
-                  <div className="text-[#F4F8F5] font-bold mt-0.5">
-                    {(result.timingBreakdownMs.modelInferenceMs / 1000).toFixed(2)}s
-                  </div>
-                </div>
-                <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-2.5 py-2">
-                  <div className="text-[10px] text-[#A2B5AA] font-sans">In-Memory WAV Merge</div>
-                  <div className="text-[#42D9A0] font-bold mt-0.5">
-                    {result.timingBreakdownMs.chunkConcatMs} ms
-                  </div>
-                </div>
-                <div className="rounded-lg bg-[#12231D] border border-[#19352A] px-2.5 py-2">
-                  <div className="text-[10px] text-[#A2B5AA] font-sans">Fused 48kHz Studio Master</div>
-                  <div className="text-[#42D9A0] font-bold mt-0.5">
-                    {result.timingBreakdownMs.postProcessingMs} ms
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
         </section>
       )}
 
-      {/* Step 4: Persistent Recent Generated Audio History (Survives Tab Switches & Page Reloads) */}
+      {/* Step 4: Recent Generated Audios (Unique Generation IDs, No Duplicate Active Audio Element) */}
       {recentOutputs.length > 0 && (
         <section className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 space-y-3.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div>
               <h3 className="text-sm font-bold text-[#F4F8F5] uppercase tracking-wider">
-                Recent Generated Audios · সাম্প্রতিক তৈরি করা অডিও ({recentOutputs.length})
+                Recent Generated Audios ({recentOutputs.length})
               </h3>
               <p className="text-xs text-[#A2B5AA] mt-0.5">
-                আপনার তৈরি করা অডিওগুলো এখানে সংরক্ষিত থাকে। যেকোনো সময় প্লে অথবা WAV/MP3 ডাউনলোড করতে পারবেন।
+                Each generation is stored once under its unique ID with private account isolation.
               </p>
             </div>
             <button
@@ -1688,31 +1865,34 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
           </div>
 
           <div className="space-y-2.5">
-            {recentOutputs.map((item, idx) => {
-              const isCurrent = result?.jobId === item.jobId;
-              const previewText =
-                item.spokenTextPreview || 'বাংলা টেক্সট টু স্পিচ অডিও';
+            {recentOutputs.map((item) => {
+              const isCurrentInPrimaryPlayer = result?.jobId === item.jobId;
+              const previewText = item.spokenTextPreview || 'Generated speech output';
               return (
                 <div
                   key={item.jobId}
                   className={`rounded-xl p-3.5 border transition-colors flex flex-col gap-3 ${
-                    isCurrent
-                      ? 'bg-[#19352A]/80 border-[#42D9A0]'
+                    isCurrentInPrimaryPlayer
+                      ? 'bg-[#19352A]/60 border-[#42D9A0]/60'
                       : 'bg-[#0B1512] border-[#19352A]'
                   }`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                     <div className="space-y-1 min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="px-2 py-0.5 rounded bg-[#16A36A]/30 border border-[#42D9A0]/40 text-[10px] font-bold text-[#42D9A0]">
-                          #{idx + 1} · {item.outputDurationSec}s
+                        <span className="px-2 py-0.5 rounded bg-[#12231D] border border-[#19352A] text-[10px] font-mono text-[#42D9A0]">
+                          {item.jobId}
                         </span>
-                        <span className="text-xs font-mono text-[#A2B5AA]">
-                          {item.chunkCount || 1} chunk{(item.chunkCount || 1) > 1 ? 's' : ''}
+                        <span className="px-2 py-0.5 rounded bg-[#16A36A]/20 text-[10px] font-semibold text-[#42D9A0]">
+                          {item.outputDurationSec}s
                         </span>
-                        {isCurrent && (
+                        <span className="text-[11px] text-[#A2B5AA] flex items-center gap-1">
+                          <Clock className="w-3 h-3 text-[#42D9A0]" />
+                          <span>{formatTtsCreationTime(item)}</span>
+                        </span>
+                        {isCurrentInPrimaryPlayer && (
                           <span className="px-2 py-0.5 rounded bg-[#16A36A] text-[10px] font-bold text-[#F4F8F5]">
-                            Active Player
+                            In Primary Player
                           </span>
                         )}
                       </div>
@@ -1722,23 +1902,23 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                      {!isCurrent && (
+                      {isCurrentInPrimaryPlayer ? (
                         <button
                           type="button"
                           onClick={() => {
-                            setResult(item);
-                            window.setTimeout(() => {
-                              resultSectionRef.current?.scrollIntoView({
-                                behavior: 'smooth',
-                                block: 'start'
-                              });
-                            }, 50);
+                            resultSectionRef.current?.scrollIntoView({
+                              behavior: 'smooth',
+                              block: 'start'
+                            });
+                            primaryAudioRef.current?.play().catch(() => {});
                           }}
-                          className="px-3 py-1.5 rounded-lg bg-[#19352A] hover:bg-[#16A36A] text-xs font-semibold text-[#F4F8F5] cursor-pointer"
+                          className="px-3 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] flex items-center gap-1.5 cursor-pointer"
                         >
-                          Open in Main Player
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>Play Above</span>
                         </button>
-                      )}
+                      ) : null}
+
                       <button
                         type="button"
                         disabled={downloadingHistoryJobId === `${item.jobId}_wav`}
@@ -1755,9 +1935,9 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                             setDownloadingHistoryJobId(null);
                           }
                         }}
-                        className="px-3 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] flex items-center gap-1.5 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#16A36A]/50 text-xs font-semibold text-[#F4F8F5] flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Download className="w-3.5 h-3.5" />
+                        <Download className="w-3.5 h-3.5 text-[#42D9A0]" />
                         <span>WAV</span>
                       </button>
                       <button
@@ -1776,18 +1956,29 @@ export const TextToSpeechWorkspace: React.FC<TextToSpeechWorkspaceProps> = ({
                             setDownloadingHistoryJobId(null);
                           }
                         }}
-                        className="px-3 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#16A36A]/50 text-xs font-semibold text-[#42D9A0] flex items-center gap-1.5 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#19352A] text-xs font-semibold text-[#42D9A0] flex items-center gap-1.5 cursor-pointer"
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>MP3</span>
                       </button>
+                      <button
+                        type="button"
+                        disabled={deletingHistoryJobId === item.jobId}
+                        onClick={() => void handleDeleteHistoryItem(item.jobId)}
+                        title="Delete generated audio"
+                        className="p-1.5 rounded-lg bg-[#12231D] hover:bg-red-950/70 border border-[#19352A] hover:border-red-700/50 text-[#A2B5AA] hover:text-red-300 cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
 
-                  {item.wavUrl && (
+                  {/* Render a playback element ONLY for past history rows not already loaded in the Primary Player */}
+                  {!isCurrentInPrimaryPlayer && item.wavUrl && (
                     <audio
+                      key={`hist_${item.jobId}`}
                       controls
-                      preload="metadata"
+                      preload="none"
                       src={buildAuthenticatedMediaUrl(item.wavUrl) || undefined}
                       className="w-full h-9 rounded-lg"
                     />

@@ -144,6 +144,9 @@ export interface TtsCharacterVoice {
   visibility: VoiceVisibility;
   isPublicCharacter: boolean;
   canPreviewReferenceAudio: boolean;
+  voiceEngineType?: 'cloned_zero_shot' | 'studio_neural_tts';
+  isBuiltinStudioVoice?: boolean;
+  prebuiltPersonaName?: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
   name: string;
   language: CloningLanguageCode;
   languageName: string;

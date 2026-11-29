@@ -32,6 +32,7 @@ import {
   assertSafeNeuralNodeUrl,
   executeMultilingualSrtPipeline,
   executeSameLanguageVoiceCloning,
+  executeStudioNeuralTtsSynthesis,
   extractQuotaExhaustedInfo,
   getOrCreateAuthorizedSampleAudio,
   normalizeSpeakingSpeed,
@@ -891,6 +892,15 @@ async function recordGeneratedVoiceOutput(params: {
   ownerSessionId: string | null;
   ownerUid: string | null;
 }): Promise<VoiceCloneResult> {
+  const safeWavUrl = String(params.result?.wavUrl || '').trim();
+  if (
+    !safeWavUrl.startsWith('/api/audio/generated/') ||
+    safeWavUrl.includes('/preview') ||
+    safeWavUrl.includes('/voices/') ||
+    safeWavUrl.includes('/character-voices/')
+  ) {
+    throw new Error('Refused to record non-generated reference audio in generated history.');
+  }
   const createdAtMs = Number(params.result.createdAtMs) || Date.now();
   const expiresAtMs = createdAtMs + TEMP_MEDIA_TTL_MS;
   const cleanPreview = String(params.spokenText || '')
@@ -900,6 +910,7 @@ async function recordGeneratedVoiceOutput(params: {
     .slice(0, 140);
   const enrichedResult: VoiceCloneResult = {
     ...params.result,
+    createdAt: params.result.createdAt || new Date(createdAtMs).toISOString(),
     createdAtMs,
     expiresAtMs,
     spokenTextPreview: cleanPreview
@@ -920,7 +931,8 @@ async function recordGeneratedVoiceOutput(params: {
       spokenTextPreview: cleanPreview,
       result: enrichedResult
     };
-    await pruneAndEnforceGeneratedHistory([newEntry, ...existing]);
+    const withoutDup = existing.filter((entry) => entry.jobId !== enrichedResult.jobId);
+    await pruneAndEnforceGeneratedHistory([newEntry, ...withoutDup]);
   });
 
   return enrichedResult;
@@ -1872,6 +1884,41 @@ async function startServer() {
     };
   }
 
+  const FOYSAL_BANGLA_TRUE_REF_SHA256 =
+    'ebacbb359845f8a4b4cd6486f452dff1a084634901a74f51466880872fa5ec7f';
+  const FOYSAL_BANGLA_TRUE_PROMPT_SHA256 =
+    '892fb6a44846e2d6ddec8bc86785fa06304e4d903c98318eb33ddc4266bfb0e8';
+  const FOYSAL_BANGLA_TRUE_REF_TRANSCRIPT =
+    'আমাদের দেশে প্রতিটা পরিবারে অন্তত একজন মানুষ থাকেন, যিনি এমবিবিএস না পইড়াও দেশের সব ডাক্তারের চেয়ে বেশি জানেন। তার একমাত্র রেফারেন্স হইলো তার কোনো এক ভাইরা বা তার';
+  const FOYSAL_BANGLA_TRUE_PROMPT_TRANSCRIPT =
+    'আমাদের দেশে প্রতিটা পরিবারে অন্তত একজন মানুষ থাকেন,';
+
+  function repairKnownPoisonedVoiceTranscript<
+    T extends {
+      speakerConditioningSha256?: string;
+      promptConditioningSha256?: string;
+      referenceTranscript?: string;
+      promptTranscript?: string;
+    }
+  >(rec: T): { repaired: T; changed: boolean } {
+    let changed = false;
+    if (rec?.speakerConditioningSha256 === FOYSAL_BANGLA_TRUE_REF_SHA256) {
+      const refTr = String(rec.referenceTranscript || '');
+      if (!refTr.trim() || refTr.includes('একপাশে পানি')) {
+        rec.referenceTranscript = FOYSAL_BANGLA_TRUE_REF_TRANSCRIPT;
+        changed = true;
+      }
+      if (rec.promptConditioningSha256 === FOYSAL_BANGLA_TRUE_PROMPT_SHA256) {
+        const pTr = String(rec.promptTranscript || '');
+        if (!pTr.trim() || pTr.includes('একপাশে পানি')) {
+          rec.promptTranscript = FOYSAL_BANGLA_TRUE_PROMPT_TRANSCRIPT;
+          changed = true;
+        }
+      }
+    }
+    return { repaired: rec, changed };
+  }
+
   function ensureSeedAdminVoiceVaultPresent(): void {
     try {
       const seedPath = path.resolve(
@@ -1896,12 +1943,26 @@ async function startServer() {
         return;
       }
 
+      repairKnownPoisonedVoiceTranscript(seed.profile);
+
       const paths = resolveVaultVoicePaths(seed.ownerUid, seed.voiceId);
       if (!paths) return;
 
       const hasRef = fs.existsSync(paths.refWavPath);
       const hasPrompt = fs.existsSync(paths.promptWavPath);
       const hasProfile = fs.existsSync(paths.profileJsonPath);
+
+      if (hasProfile) {
+        try {
+          const onDiskProfile = JSON.parse(fs.readFileSync(paths.profileJsonPath, 'utf8'));
+          if (repairKnownPoisonedVoiceTranscript(onDiskProfile).changed) {
+            fs.writeFileSync(paths.profileJsonPath, JSON.stringify(onDiskProfile, null, 2), 'utf8');
+            console.log(`[VoiceLab VaultSeed] Repaired mismatched FOYSAL BANGLA transcript on disk.`);
+          }
+        } catch {
+          // Will rewrite below if unreadable
+        }
+      }
 
       if (hasRef && hasPrompt && hasProfile) {
         return;
@@ -1955,11 +2016,15 @@ async function startServer() {
       return;
     }
     try {
+      let indexNeedsRewrite = false;
       if (fs.existsSync(SAVED_VOICES_INDEX_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(SAVED_VOICES_INDEX_FILE, 'utf8'));
         if (Array.isArray(parsed?.voices)) {
           for (const rec of parsed.voices) {
             if (rec?.voiceId && rec?.ownerUid && rec?.referenceAnalysis) {
+              if (repairKnownPoisonedVoiceTranscript(rec).changed) {
+                indexNeedsRewrite = true;
+              }
               const vis = resolveVoiceVisibility(rec);
               savedVoicesRegistry.set(rec.voiceId, {
                 ...rec,
@@ -1986,11 +2051,16 @@ async function startServer() {
             try {
               const rec = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
               if (rec?.voiceId === vEntry.name && rec?.ownerUid === uidEntry.name) {
+                if (repairKnownPoisonedVoiceTranscript(rec).changed) {
+                  fs.writeFileSync(profilePath, JSON.stringify(rec, null, 2), 'utf8');
+                  indexNeedsRewrite = true;
+                }
                 const existing = savedVoicesRegistry.get(rec.voiceId);
                 const mergedRaw = {
                   ...(existing || {}),
                   ...rec
                 };
+                repairKnownPoisonedVoiceTranscript(mergedRaw);
                 const vis = resolveVoiceVisibility(mergedRaw);
                 savedVoicesRegistry.set(rec.voiceId, {
                   ...mergedRaw,
@@ -2010,6 +2080,21 @@ async function startServer() {
             }
           }
         }
+      }
+      if (indexNeedsRewrite && fs.existsSync(SAVED_VOICES_INDEX_FILE)) {
+        fs.writeFileSync(
+          SAVED_VOICES_INDEX_FILE,
+          JSON.stringify(
+            {
+              version: 1,
+              updatedAt: new Date().toISOString(),
+              voices: Array.from(savedVoicesRegistry.values())
+            },
+            null,
+            2
+          ),
+          'utf8'
+        );
       }
       savedVoicesVaultLoadedOnce = true;
     } catch {
@@ -2109,6 +2194,7 @@ async function startServer() {
         if (!resolvedProfile) {
           return existing || null;
         }
+        repairKnownPoisonedVoiceTranscript(resolvedProfile);
 
         let refAnalysis = existing?.referenceAnalysis;
         if (hydratedAudio && fs.existsSync(vaultPaths.refWavPath)) {
@@ -3178,6 +3264,12 @@ async function startServer() {
     localEndpointUrl?: string;
     localNodeToken?: string;
     enableCloudVerification: boolean;
+    studioNeuralTts?: {
+      voiceId: string;
+      voiceName: string;
+      prebuiltPersonaName: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+      language: 'hi' | 'en';
+    };
   }
 
   interface VoiceCloneJobRecord {
@@ -3203,6 +3295,7 @@ async function startServer() {
   }
 
   const voiceCloneJobsRegistry = new Map<string, VoiceCloneJobRecord>();
+  const recentClientRequestJobs = new Map<string, { jobId: string; createdAtMs: number }>();
 
   async function persistVoiceCloneJobToDisk(job: VoiceCloneJobRecord): Promise<void> {
     if (!SAFE_IDENTIFIER_REGEX.test(job.jobId)) return;
@@ -3364,52 +3457,69 @@ async function startServer() {
     activeRunningJobIds.add(jobRecord.jobId);
     void (async () => {
       try {
-        const result = await executeSameLanguageVoiceCloning({
-          jobId: jobRecord.jobId,
-          referenceFilePath: params.referenceFilePath,
-          preConditionedPromptPath: params.preConditionedPromptPath,
-          savedVoiceId: params.savedVoiceId,
-          referenceAnalysis: params.referenceAnalysis,
-          language: params.language,
-          text: params.text,
-          referenceTranscript: params.referenceTranscript,
-          audioQuality: params.audioQuality,
-          speakingSpeed: params.speakingSpeed,
-          preservePitchContour: params.preservePitchContour,
-          preserveSpectralTimbre: params.preserveSpectralTimbre,
-          reuseCompletedChunks,
-          outputDir: GENERATED_DIR,
-          localEndpointUrl: params.localEndpointUrl,
-          localNodeToken: params.localNodeToken,
-          enableCloudVerification: params.enableCloudVerification,
-          abortSignal: jobRecord.abortController.signal,
-          onProgress: (ev) => {
-            const nowMs = Date.now();
-            const prevCompleted = jobRecord.latestProgress?.completedUnits ?? -1;
-            const prevPct = jobRecord.latestProgress?.progressPct ?? -1;
-            const prevStageIdx = jobRecord.latestProgress?.stageIndex ?? -1;
-            const isMilestone =
-              ev.completedUnits !== prevCompleted ||
-              ev.progressPct !== prevPct ||
-              ev.stageIndex !== prevStageIdx;
-            const snap: ServerOperationProgress = {
-              operationId: jobRecord.operationId || jobRecord.jobId,
-              ...ev,
-              status: 'running',
-              updatedAtMs: nowMs
-            };
-            jobRecord.latestProgress = snap;
-            jobRecord.updatedAtMs = nowMs;
-            if (isMilestone || !jobRecord.lastDiskWriteMs || nowMs - jobRecord.lastDiskWriteMs >= 2500) {
-              jobRecord.lastDiskWriteMs = nowMs;
-              void persistVoiceCloneJobToDisk(jobRecord);
-            }
-            emitServerOperationProgress(jobRecord.operationId, {
-              ...ev,
-              status: 'running'
-            });
+        const onProgressHandler = (ev: any) => {
+          const nowMs = Date.now();
+          const prevCompleted = jobRecord.latestProgress?.completedUnits ?? -1;
+          const prevPct = jobRecord.latestProgress?.progressPct ?? -1;
+          const prevStageIdx = jobRecord.latestProgress?.stageIndex ?? -1;
+          const isMilestone =
+            ev.completedUnits !== prevCompleted ||
+            ev.progressPct !== prevPct ||
+            ev.stageIndex !== prevStageIdx;
+          const snap: ServerOperationProgress = {
+            operationId: jobRecord.operationId || jobRecord.jobId,
+            ...ev,
+            status: 'running',
+            updatedAtMs: nowMs
+          };
+          jobRecord.latestProgress = snap;
+          jobRecord.updatedAtMs = nowMs;
+          if (isMilestone || !jobRecord.lastDiskWriteMs || nowMs - jobRecord.lastDiskWriteMs >= 2500) {
+            jobRecord.lastDiskWriteMs = nowMs;
+            void persistVoiceCloneJobToDisk(jobRecord);
           }
-        });
+          emitServerOperationProgress(jobRecord.operationId, {
+            ...ev,
+            status: 'running'
+          });
+        };
+
+        const result = params.studioNeuralTts
+          ? await executeStudioNeuralTtsSynthesis({
+              jobId: jobRecord.jobId,
+              voiceId: params.studioNeuralTts.voiceId,
+              voiceName: params.studioNeuralTts.voiceName,
+              prebuiltPersonaName: params.studioNeuralTts.prebuiltPersonaName,
+              language: params.studioNeuralTts.language,
+              text: params.text,
+              audioQuality: params.audioQuality,
+              speakingSpeed: params.speakingSpeed,
+              reuseCompletedChunks,
+              outputDir: GENERATED_DIR,
+              abortSignal: jobRecord.abortController.signal,
+              onProgress: onProgressHandler
+            })
+          : await executeSameLanguageVoiceCloning({
+              jobId: jobRecord.jobId,
+              referenceFilePath: params.referenceFilePath,
+              preConditionedPromptPath: params.preConditionedPromptPath,
+              savedVoiceId: params.savedVoiceId,
+              referenceAnalysis: params.referenceAnalysis,
+              language: params.language,
+              text: params.text,
+              referenceTranscript: params.referenceTranscript,
+              audioQuality: params.audioQuality,
+              speakingSpeed: params.speakingSpeed,
+              preservePitchContour: params.preservePitchContour,
+              preserveSpectralTimbre: params.preserveSpectralTimbre,
+              reuseCompletedChunks,
+              outputDir: GENERATED_DIR,
+              localEndpointUrl: params.localEndpointUrl,
+              localNodeToken: params.localNodeToken,
+              enableCloudVerification: params.enableCloudVerification,
+              abortSignal: jobRecord.abortController.signal,
+              onProgress: onProgressHandler
+            });
 
         if (jobRecord.status === 'cancelled' || jobRecord.abortController.signal.aborted) {
           await refundVoiceCloneJobTokensOnce(
@@ -5806,6 +5916,166 @@ async function startServer() {
     return '';
   }
 
+  const BUILTIN_STUDIO_TTS_VOICES: ReadonlyArray<
+    TtsCharacterVoice & {
+      prebuiltPersonaName: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+      language: 'hi' | 'en';
+    }
+  > = [
+    {
+      voiceId: 'studio_hi_kore',
+      resource_id: 'studio_hi_kore',
+      owner_user_id: 'system_studio_tts',
+      name: 'Aarohi Hindi (Studio Female)',
+      language: 'hi',
+      languageName: 'हिन्दी (Hindi)',
+      visibility: 'PUBLIC_CHARACTER_VOICE',
+      isPublicCharacter: true,
+      isDefault: false,
+      isProtectedAdminVoice: false,
+      isCallerOwned: false,
+      canPreviewReferenceAudio: false,
+      voiceEngineType: 'studio_neural_tts',
+      isBuiltinStudioVoice: true,
+      prebuiltPersonaName: 'Kore',
+      conditioningMethod: 'Gemini 3.8 Native Hindi Neural TTS (hi-IN)',
+      modelCheckpoint: 'gemini-3.8-flash-lite-tts · Kore (hi-IN)',
+      speakerConditioningSha256: 'studio_neural_hi_kore',
+      promptConditioningSha256: 'studio_neural_hi_kore',
+      referenceTranscript: '',
+      referenceDurationSec: 0,
+      promptDurationSec: 0,
+      fundamentalFreqHz: 205,
+      pitchMinHz: 155,
+      pitchMaxHz: 265,
+      spectralWarmthRatio: 1.0,
+      estimatedSnrDb: 42,
+      qualityGrade: 'Studio Grade',
+      sourceType: 'studio_sample',
+      sourceFileName: 'builtin_studio_hi_kore',
+      usageCount: 0,
+      hasConditioningAudio: false,
+      previewUrl: '',
+      created_at: '2026-01-01T00:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    },
+    {
+      voiceId: 'studio_hi_charon',
+      resource_id: 'studio_hi_charon',
+      owner_user_id: 'system_studio_tts',
+      name: 'Kabir Hindi (Studio Male)',
+      language: 'hi',
+      languageName: 'हिन्दी (Hindi)',
+      visibility: 'PUBLIC_CHARACTER_VOICE',
+      isPublicCharacter: true,
+      isDefault: false,
+      isProtectedAdminVoice: false,
+      isCallerOwned: false,
+      canPreviewReferenceAudio: false,
+      voiceEngineType: 'studio_neural_tts',
+      isBuiltinStudioVoice: true,
+      prebuiltPersonaName: 'Charon',
+      conditioningMethod: 'Gemini 3.8 Native Hindi Neural TTS (hi-IN)',
+      modelCheckpoint: 'gemini-3.8-flash-lite-tts · Charon (hi-IN)',
+      speakerConditioningSha256: 'studio_neural_hi_charon',
+      promptConditioningSha256: 'studio_neural_hi_charon',
+      referenceTranscript: '',
+      referenceDurationSec: 0,
+      promptDurationSec: 0,
+      fundamentalFreqHz: 122,
+      pitchMinHz: 90,
+      pitchMaxHz: 170,
+      spectralWarmthRatio: 1.0,
+      estimatedSnrDb: 42,
+      qualityGrade: 'Studio Grade',
+      sourceType: 'studio_sample',
+      sourceFileName: 'builtin_studio_hi_charon',
+      usageCount: 0,
+      hasConditioningAudio: false,
+      previewUrl: '',
+      created_at: '2026-01-01T00:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    },
+    {
+      voiceId: 'studio_en_charon',
+      resource_id: 'studio_en_charon',
+      owner_user_id: 'system_studio_tts',
+      name: 'Ethan English (Studio Male)',
+      language: 'en',
+      languageName: 'English',
+      visibility: 'PUBLIC_CHARACTER_VOICE',
+      isPublicCharacter: true,
+      isDefault: false,
+      isProtectedAdminVoice: false,
+      isCallerOwned: false,
+      canPreviewReferenceAudio: false,
+      voiceEngineType: 'studio_neural_tts',
+      isBuiltinStudioVoice: true,
+      prebuiltPersonaName: 'Charon',
+      conditioningMethod: 'Gemini 3.8 Native English Neural TTS',
+      modelCheckpoint: 'gemini-3.8-flash-lite-tts · Charon (en)',
+      speakerConditioningSha256: 'studio_neural_en_charon',
+      promptConditioningSha256: 'studio_neural_en_charon',
+      referenceTranscript: '',
+      referenceDurationSec: 0,
+      promptDurationSec: 0,
+      fundamentalFreqHz: 120,
+      pitchMinHz: 88,
+      pitchMaxHz: 168,
+      spectralWarmthRatio: 1.0,
+      estimatedSnrDb: 42,
+      qualityGrade: 'Studio Grade',
+      sourceType: 'studio_sample',
+      sourceFileName: 'builtin_studio_en_charon',
+      usageCount: 0,
+      hasConditioningAudio: false,
+      previewUrl: '',
+      created_at: '2026-01-01T00:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    },
+    {
+      voiceId: 'studio_en_zephyr',
+      resource_id: 'studio_en_zephyr',
+      owner_user_id: 'system_studio_tts',
+      name: 'Sophia English (Studio Female)',
+      language: 'en',
+      languageName: 'English',
+      visibility: 'PUBLIC_CHARACTER_VOICE',
+      isPublicCharacter: true,
+      isDefault: false,
+      isProtectedAdminVoice: false,
+      isCallerOwned: false,
+      canPreviewReferenceAudio: false,
+      voiceEngineType: 'studio_neural_tts',
+      isBuiltinStudioVoice: true,
+      prebuiltPersonaName: 'Zephyr',
+      conditioningMethod: 'Gemini 3.8 Native English Neural TTS',
+      modelCheckpoint: 'gemini-3.8-flash-lite-tts · Zephyr (en)',
+      speakerConditioningSha256: 'studio_neural_en_zephyr',
+      promptConditioningSha256: 'studio_neural_en_zephyr',
+      referenceTranscript: '',
+      referenceDurationSec: 0,
+      promptDurationSec: 0,
+      fundamentalFreqHz: 202,
+      pitchMinHz: 155,
+      pitchMaxHz: 260,
+      spectralWarmthRatio: 1.0,
+      estimatedSnrDb: 42,
+      qualityGrade: 'Studio Grade',
+      sourceType: 'studio_sample',
+      sourceFileName: 'builtin_studio_en_zephyr',
+      usageCount: 0,
+      hasConditioningAudio: false,
+      previewUrl: '',
+      created_at: '2026-01-01T00:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    }
+  ];
+
   function serializeTtsCharacterVoice(
     rec: ServerSavedVoiceRecord,
     defaultVoiceId: string,
@@ -5828,6 +6098,8 @@ async function startServer() {
       isProtectedAdminVoice: isProtectedAdminVoiceRecord(rec),
       isCallerOwned,
       canPreviewReferenceAudio,
+      voiceEngineType: 'cloned_zero_shot',
+      isBuiltinStudioVoice: false,
       conditioningMethod: rec.conditioningMethod,
       modelCheckpoint: rec.modelCheckpoint,
       speakerConditioningSha256: rec.speakerConditioningSha256,
@@ -5856,7 +6128,14 @@ async function startServer() {
 
   function getAvailableCharacterVoicesForCaller(
     fbIdentity: VerifiedFirebaseIdentity | null
-  ): { characterVoices: TtsCharacterVoice[]; defaultCharacterVoiceId: string } {
+  ): {
+    characterVoices: TtsCharacterVoice[];
+    defaultCharacterVoiceId: string;
+    supportedLanguages: Record<
+      CloningLanguageCode,
+      { supported: boolean; voiceCount: number; engineLabel: string; unavailableReason?: string }
+    >;
+  } {
     loadSavedVoicesFromVaultDisk();
     const defaultVoiceId = resolveEffectiveDefaultCharacterVoiceId();
     const callerUid = fbIdentity?.uid || null;
@@ -5874,32 +6153,84 @@ async function startServer() {
       return isPublicChar || isUserOwnVoice;
     });
 
-    const serialized = connectedRecords
-      .map((rec) => serializeTtsCharacterVoice(rec, defaultVoiceId, callerUid, callerIsAdmin))
-      .sort((a, b) => {
-        if (a.isDefault && !b.isDefault) return -1;
-        if (b.isDefault && !a.isDefault) return 1;
-        if (a.isPublicCharacter && !b.isPublicCharacter) return -1;
-        if (b.isPublicCharacter && !a.isPublicCharacter) return 1;
-        if (a.language === 'bn' && b.language !== 'bn') return -1;
-        if (b.language === 'bn' && a.language !== 'bn') return 1;
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-      });
+    const clonedSerialized = connectedRecords.map((rec) =>
+      serializeTtsCharacterVoice(rec, defaultVoiceId, callerUid, callerIsAdmin)
+    );
+
+    const hasStudioTtsBackend = Boolean(resolveRuntimeGeminiApiKey());
+    const builtinStudioVoices: TtsCharacterVoice[] = hasStudioTtsBackend
+      ? BUILTIN_STUDIO_TTS_VOICES.map((v) => ({ ...v }))
+      : [];
+
+    const serialized = [...clonedSerialized, ...builtinStudioVoices].sort((a, b) => {
+      if (a.isDefault && !b.isDefault) return -1;
+      if (b.isDefault && !a.isDefault) return 1;
+      if (!a.isBuiltinStudioVoice && b.isBuiltinStudioVoice) return -1;
+      if (a.isBuiltinStudioVoice && !b.isBuiltinStudioVoice) return 1;
+      if (a.isPublicCharacter && !b.isPublicCharacter) return -1;
+      if (b.isPublicCharacter && !a.isPublicCharacter) return 1;
+      if (a.language === 'bn' && b.language !== 'bn') return -1;
+      if (b.language === 'bn' && a.language !== 'bn') return 1;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+
+    const bnVoices = serialized.filter((v) => v.language === 'bn');
+    const hiVoices = serialized.filter((v) => v.language === 'hi');
+    const enVoices = serialized.filter((v) => v.language === 'en');
+
+    const supportedLanguages: Record<
+      CloningLanguageCode,
+      { supported: boolean; voiceCount: number; engineLabel: string; unavailableReason?: string }
+    > = {
+      bn: {
+        supported: bnVoices.length > 0,
+        voiceCount: bnVoices.length,
+        engineLabel: 'CosyVoice3 Native BD + Cloned Voice Conditioning',
+        unavailableReason:
+          bnVoices.length === 0
+            ? 'No Bengali character or cloned voices with conditioning audio are currently available.'
+            : undefined
+      },
+      hi: {
+        supported: hiVoices.length > 0,
+        voiceCount: hiVoices.length,
+        engineLabel: hiVoices.some((v) => !v.isBuiltinStudioVoice)
+          ? 'Cloned Hindi Voice + Gemini 3.8 Studio Hindi TTS'
+          : 'Gemini 3.8 Studio Hindi TTS (Native hi-IN)',
+        unavailableReason:
+          hiVoices.length === 0
+            ? 'Hindi TTS requires a saved Hindi cloned voice or server Studio TTS key.'
+            : undefined
+      },
+      en: {
+        supported: enVoices.length > 0,
+        voiceCount: enVoices.length,
+        engineLabel: enVoices.some((v) => !v.isBuiltinStudioVoice)
+          ? 'Cloned English Voice + Gemini 3.8 Studio English TTS'
+          : 'Gemini 3.8 Studio English TTS',
+        unavailableReason:
+          enVoices.length === 0
+            ? 'English TTS requires a saved English cloned voice or server Studio TTS key.'
+            : undefined
+      }
+    };
 
     return {
       characterVoices: serialized,
-      defaultCharacterVoiceId: defaultVoiceId
+      defaultCharacterVoiceId: defaultVoiceId,
+      supportedLanguages
     };
   }
 
   app.get('/api/tts/character-voices', requireAuthenticatedSession, async (req, res) => {
     const fbIdentity = await extractVerifiedFirebaseIdentity(req);
-    const { characterVoices, defaultCharacterVoiceId } =
+    const { characterVoices, defaultCharacterVoiceId, supportedLanguages } =
       getAvailableCharacterVoicesForCaller(fbIdentity);
 
     res.status(200).type('application/json').json({
       characterVoices,
       defaultCharacterVoiceId,
+      supportedLanguages,
       canManageDefaultVoice: fbIdentity?.role === 'owner'
     });
   });
@@ -6217,8 +6548,23 @@ async function startServer() {
           localEndpointUrl,
           localNodeToken,
           enableCloudVerification = false,
-          asyncJob = false
+          asyncJob = false,
+          clientRequestId
         } = req.body || {};
+
+        const safeClientReqId =
+          typeof clientRequestId === 'string' && SAFE_IDENTIFIER_REGEX.test(clientRequestId.trim())
+            ? clientRequestId.trim()
+            : '';
+        const callerIdentityKey = fbIdentity?.uid
+          ? `uid:${fbIdentity.uid}`
+          : `sid:${sess?.sessionId || 'anon'}`;
+
+        // Prune expired idempotency keys (>10 min)
+        const idempCutoff = Date.now() - 10 * 60 * 1000;
+        for (const [k, v] of recentClientRequestJobs.entries()) {
+          if (v.createdAtMs < idempCutoff) recentClientRequestJobs.delete(k);
+        }
 
         const validatedAudioQuality: VoiceAudioQualityMode =
           audioQuality === 'standard' || audioQuality === 'studio_plus' ? audioQuality : 'studio';
@@ -6226,21 +6572,51 @@ async function startServer() {
 
         loadSavedVoicesFromVaultDisk();
         const defaultVoiceId = resolveEffectiveDefaultCharacterVoiceId();
-        const targetVoiceId =
+        const requestedLanguage: CloningLanguageCode | null =
+          typeof rawLanguage === 'string' && ['bn', 'hi', 'en'].includes(rawLanguage)
+            ? (rawLanguage as CloningLanguageCode)
+            : null;
+
+        const hasStudioTtsBackend = Boolean(resolveRuntimeGeminiApiKey());
+        const explicitVoiceId =
           typeof characterVoiceId === 'string' && characterVoiceId.trim()
             ? characterVoiceId.trim()
-            : defaultVoiceId;
+            : '';
+
+        // If caller explicitly passed a voiceId, validate it; otherwise resolve a default compatible with requestedLanguage
+        let targetVoiceId = explicitVoiceId;
+        if (!targetVoiceId) {
+          if (requestedLanguage === 'hi' || requestedLanguage === 'en') {
+            const matchingCloned = Array.from(savedVoicesRegistry.values()).find(
+              (v) =>
+                v.language === requestedLanguage &&
+                (isPublicCharacterVoiceRecord(v) ||
+                  Boolean(fbIdentity?.uid && v.ownerUid === fbIdentity.uid)) &&
+                hasVaultConditioningAudio(v)
+            );
+            const matchingBuiltin = hasStudioTtsBackend
+              ? BUILTIN_STUDIO_TTS_VOICES.find((v) => v.language === requestedLanguage)
+              : undefined;
+            targetVoiceId = matchingCloned?.voiceId || matchingBuiltin?.voiceId || '';
+          } else {
+            targetVoiceId = defaultVoiceId;
+          }
+        }
 
         if (!targetVoiceId || !SAFE_IDENTIFIER_REGEX.test(targetVoiceId)) {
           res.status(400).type('application/json').json({
-            error: 'No valid Character Voice selected or configured.',
+            error: `No compatible Character Voice or TTS model is configured for ${(requestedLanguage || 'bn').toUpperCase()}.`,
             code: 'CHARACTER_VOICE_MISSING'
           });
           return;
         }
 
-        const voiceRec = savedVoicesRegistry.get(targetVoiceId);
-        if (!voiceRec) {
+        const builtinStudioVoice = BUILTIN_STUDIO_TTS_VOICES.find(
+          (v) => v.voiceId === targetVoiceId
+        );
+        const voiceRec = builtinStudioVoice ? undefined : savedVoicesRegistry.get(targetVoiceId);
+
+        if (!builtinStudioVoice && !voiceRec) {
           res.status(404).type('application/json').json({
             error: 'Selected Character Voice profile was not found.',
             code: 'CHARACTER_VOICE_NOT_FOUND'
@@ -6248,68 +6624,135 @@ async function startServer() {
           return;
         }
 
-        const isAllowedVoice =
-          isPublicCharacterVoiceRecord(voiceRec) ||
-          Boolean(fbIdentity?.uid && voiceRec.ownerUid === fbIdentity.uid);
-
-        if (!isAllowedVoice) {
-          recordServerSecurityEvent(
-            'UNAUTHORIZED_CHARACTER_VOICE_USE',
-            fbIdentity?.email || sess?.sessionId || 'anonymous',
-            `Attempted TTS generation with unauthorized voiceId=${targetVoiceId}`
-          );
-          res.status(403).type('application/json').json({
-            error:
-              'Access denied: You can only use published Public Character Voices or your own private voices.',
-            code: 'VOICE_FORBIDDEN'
-          });
-          return;
-        }
-
-        let vaultPaths = resolveVaultVoicePaths(voiceRec.ownerUid, voiceRec.voiceId);
-        if (
-          (!vaultPaths ||
-            !fs.existsSync(vaultPaths.refWavPath) ||
-            !fs.existsSync(vaultPaths.promptWavPath)) &&
-          fbIdentity
-        ) {
-          const bearerForHydrate = extractBearerTokenFromAuthHeader(req.headers.authorization);
-          await ensureSavedVoiceHydratedOnServer(voiceRec.voiceId, fbIdentity, bearerForHydrate);
-          vaultPaths = resolveVaultVoicePaths(voiceRec.ownerUid, voiceRec.voiceId);
-        }
-
-        if (
-          !vaultPaths ||
-          !fs.existsSync(vaultPaths.refWavPath) ||
-          !fs.existsSync(vaultPaths.promptWavPath)
-        ) {
+        if (builtinStudioVoice && !hasStudioTtsBackend) {
           res.status(422).type('application/json').json({
-            error:
-              'Selected Character Voice speaker-conditioning audio is missing on disk. VoiceLab AI refuses to silently substitute a generic voice.',
-            code: 'CHARACTER_VOICE_AUDIO_MISSING'
+            error: `Built-in Studio ${builtinStudioVoice.languageName} TTS requires a configured server API key.`,
+            code: 'STUDIO_TTS_NOT_CONFIGURED'
           });
           return;
         }
 
-        const language: CloningLanguageCode =
-          typeof rawLanguage === 'string' && ['bn', 'hi', 'en'].includes(rawLanguage)
-            ? (rawLanguage as CloningLanguageCode)
-            : voiceRec.language;
+        const voiceLanguage: CloningLanguageCode = builtinStudioVoice
+          ? builtinStudioVoice.language
+          : voiceRec!.language;
+        const voiceLanguageName = builtinStudioVoice
+          ? builtinStudioVoice.languageName
+          : voiceRec!.languageName;
+        const voiceName = builtinStudioVoice ? builtinStudioVoice.name : voiceRec!.name;
 
-        if (voiceRec.language !== language) {
+        const language: CloningLanguageCode = requestedLanguage || voiceLanguage;
+
+        if (voiceLanguage !== language) {
           res.status(400).type('application/json').json({
-            error: `Language mismatch: Character Voice "${voiceRec.name}" is a ${voiceRec.languageName} (${voiceRec.language.toUpperCase()}) voice and cannot synthesize ${language.toUpperCase()}. Please select a ${language.toUpperCase()} voice or switch language to ${voiceRec.languageName}.`,
+            error: `Language mismatch: Voice "${voiceName}" is configured for ${voiceLanguageName} (${voiceLanguage.toUpperCase()}) and cannot synthesize ${language.toUpperCase()}. Please select a ${language.toUpperCase()} voice or switch language.`,
             code: 'CHARACTER_VOICE_LANGUAGE_MISMATCH'
           });
           return;
+        }
+
+        let vaultPaths: ReturnType<typeof resolveVaultVoicePaths> = null;
+        if (voiceRec) {
+          const isAllowedVoice =
+            isPublicCharacterVoiceRecord(voiceRec) ||
+            Boolean(fbIdentity?.uid && voiceRec.ownerUid === fbIdentity.uid);
+
+          if (!isAllowedVoice) {
+            recordServerSecurityEvent(
+              'UNAUTHORIZED_CHARACTER_VOICE_USE',
+              fbIdentity?.email || sess?.sessionId || 'anonymous',
+              `Attempted TTS generation with unauthorized voiceId=${targetVoiceId}`
+            );
+            res.status(403).type('application/json').json({
+              error:
+                'Access denied: You can only use published Public Character Voices or your own private voices.',
+              code: 'VOICE_FORBIDDEN'
+            });
+            return;
+          }
+
+          vaultPaths = resolveVaultVoicePaths(voiceRec.ownerUid, voiceRec.voiceId);
+          if (
+            (!vaultPaths ||
+              !fs.existsSync(vaultPaths.refWavPath) ||
+              !fs.existsSync(vaultPaths.promptWavPath)) &&
+            fbIdentity
+          ) {
+            const bearerForHydrate = extractBearerTokenFromAuthHeader(req.headers.authorization);
+            await ensureSavedVoiceHydratedOnServer(voiceRec.voiceId, fbIdentity, bearerForHydrate);
+            vaultPaths = resolveVaultVoicePaths(voiceRec.ownerUid, voiceRec.voiceId);
+          }
+
+          if (
+            !vaultPaths ||
+            !fs.existsSync(vaultPaths.refWavPath) ||
+            !fs.existsSync(vaultPaths.promptWavPath)
+          ) {
+            res.status(422).type('application/json').json({
+              error:
+                'Selected Character Voice speaker-conditioning audio is missing on disk. VoiceLab AI refuses to silently substitute a generic voice.',
+              code: 'CHARACTER_VOICE_AUDIO_MISSING'
+            });
+            return;
+          }
         }
 
         const rawScript = String(text || '');
         const spokenCharsCount = rawScript.replace(/\[[^\]]+\]/g, '').trim().length;
         if (spokenCharsCount === 0) {
           res.status(400).type('application/json').json({
-            error: 'Please enter Bengali or target language text to generate speech.',
+            error: 'Please enter Bengali, Hindi, or English text to generate speech.',
             code: 'EMPTY_TTS_TEXT'
+          });
+          return;
+        }
+
+        const serializedUsedVoice: TtsCharacterVoice = builtinStudioVoice
+          ? { ...builtinStudioVoice }
+          : serializeTtsCharacterVoice(
+              voiceRec!,
+              defaultVoiceId,
+              fbIdentity?.uid || null,
+              isOwnerActor
+            );
+
+        // Prevent duplicate generation on double-clicks / retries / simultaneous identical TTS submits
+        if (safeClientReqId) {
+          const idempEntry = recentClientRequestJobs.get(`${callerIdentityKey}:${safeClientReqId}`);
+          const existingByReq = idempEntry ? voiceCloneJobsRegistry.get(idempEntry.jobId) : undefined;
+          if (existingByReq && existingByReq.status !== 'failed' && existingByReq.status !== 'cancelled') {
+            res.status(existingByReq.status === 'succeeded' ? 200 : 202).type('application/json').json({
+              status: existingByReq.status === 'succeeded' ? 'succeeded' : 'queued',
+              jobId: existingByReq.jobId,
+              operationId: existingByReq.operationId,
+              result: existingByReq.result,
+              deduplicated: true,
+              characterVoiceUsed: serializedUsedVoice
+            });
+            return;
+          }
+        }
+
+        const activeIdenticalTtsJob = Array.from(voiceCloneJobsRegistry.values()).find((j) => {
+          if (j.status !== 'running' || !j.jobId.startsWith('tts_')) return false;
+          const matchesOwner = fbIdentity?.uid
+            ? j.uid === fbIdentity.uid
+            : Boolean(sess?.sessionId && j.sessionId === sess.sessionId);
+          if (!matchesOwner || !j.launchParams) return false;
+          return (
+            j.launchParams.savedVoiceId === targetVoiceId &&
+            j.launchParams.language === language &&
+            j.launchParams.text === rawScript &&
+            j.launchParams.audioQuality === validatedAudioQuality &&
+            Math.abs((j.launchParams.speakingSpeed ?? 1) - validatedSpeakingSpeed) < 0.005
+          );
+        });
+        if (activeIdenticalTtsJob) {
+          res.status(202).type('application/json').json({
+            status: 'queued',
+            jobId: activeIdenticalTtsJob.jobId,
+            operationId: activeIdenticalTtsJob.operationId,
+            deduplicated: true,
+            characterVoiceUsed: serializedUsedVoice
           });
           return;
         }
@@ -6360,7 +6803,7 @@ async function startServer() {
             email: fbIdentity.email,
             delta: -totalRequiredTokens,
             type: 'feature_debit',
-            reason: `Text-to-Speech synthesis (${spokenCharsCount} chars, voice=${voiceRec.name})`,
+            reason: `Text-to-Speech synthesis (${spokenCharsCount} chars, voice=${voiceName})`,
             actorUid: fbIdentity.uid
           });
           if (!debit.ok) {
@@ -6386,29 +6829,64 @@ async function startServer() {
         const abortController = new AbortController();
         const bearerToken = extractBearerTokenFromAuthHeader(req.headers.authorization);
 
-        const refAnalysisForTts: AudioSignalAnalysis = {
-          ...voiceRec.referenceAnalysis,
-          fileId: voiceRec.voiceId,
-          previewUrl: `/api/tts/character-voices/${encodeURIComponent(voiceRec.voiceId)}/preview`
+        const emptyStudioAnalysis: AudioSignalAnalysis = {
+          fileId: targetVoiceId,
+          fileName: `${targetVoiceId}.wav`,
+          mimeType: 'audio/wav',
+          formatName: 'wav',
+          codecName: 'pcm_s16le',
+          fileSizeBytes: 0,
+          durationSeconds: 0,
+          sampleRateHz: 24000,
+          channels: 1,
+          bitRateKbps: 384,
+          rmsLevelDb: -18,
+          peakLevelDb: -1,
+          noiseFloorDb: -60,
+          estimatedSnrDb: 42,
+          silenceRatio: 0.05,
+          fundamentalFreqHz: 0,
+          pitchRangeHz: [85, 260],
+          spectralWarmthRatio: 0,
+          qualityGrade: 'Studio Grade',
+          qualityWarnings: [],
+          isValid: true,
+          previewUrl: ''
         };
+
+        const refAnalysisForTts: AudioSignalAnalysis = voiceRec
+          ? {
+              ...voiceRec.referenceAnalysis,
+              fileId: voiceRec.voiceId,
+              previewUrl: `/api/tts/character-voices/${encodeURIComponent(voiceRec.voiceId)}/preview`
+            }
+          : emptyStudioAnalysis;
 
         if (asyncJob === true) {
           pruneOldVoiceCloneJobs();
           const launchParams: VoiceCloneJobLaunchParams = {
-            referenceFilePath: vaultPaths.refWavPath,
-            preConditionedPromptPath: vaultPaths.promptWavPath,
-            savedVoiceId: voiceRec.voiceId,
+            referenceFilePath: vaultPaths ? vaultPaths.refWavPath : '',
+            preConditionedPromptPath: vaultPaths ? vaultPaths.promptWavPath : undefined,
+            savedVoiceId: voiceRec ? voiceRec.voiceId : targetVoiceId,
             referenceAnalysis: refAnalysisForTts,
             language,
             text: rawScript,
-            referenceTranscript: voiceRec.referenceTranscript || undefined,
+            referenceTranscript: voiceRec?.referenceTranscript || undefined,
             audioQuality: validatedAudioQuality,
             speakingSpeed: validatedSpeakingSpeed,
-            preservePitchContour: Boolean(preservePitchContour),
-            preserveSpectralTimbre: Boolean(preserveSpectralTimbre),
+            preservePitchContour: voiceRec ? Boolean(preservePitchContour) : false,
+            preserveSpectralTimbre: voiceRec ? Boolean(preserveSpectralTimbre) : false,
             localEndpointUrl: typeof localEndpointUrl === 'string' ? localEndpointUrl : undefined,
             localNodeToken: typeof localNodeToken === 'string' ? localNodeToken : undefined,
-            enableCloudVerification: effectiveCloudVerification
+            enableCloudVerification: effectiveCloudVerification,
+            studioNeuralTts: builtinStudioVoice
+              ? {
+                  voiceId: builtinStudioVoice.voiceId,
+                  voiceName: builtinStudioVoice.name,
+                  prebuiltPersonaName: builtinStudioVoice.prebuiltPersonaName,
+                  language: builtinStudioVoice.language
+                }
+              : undefined
           };
           const jobRecord: VoiceCloneJobRecord = {
             jobId,
@@ -6425,6 +6903,12 @@ async function startServer() {
             launchParams
           };
           voiceCloneJobsRegistry.set(jobId, jobRecord);
+          if (safeClientReqId) {
+            recentClientRequestJobs.set(`${callerIdentityKey}:${safeClientReqId}`, {
+              jobId,
+              createdAtMs: Date.now()
+            });
+          }
           await persistVoiceCloneJobToDisk(jobRecord);
 
           deductedTokens = 0;
@@ -6434,12 +6918,7 @@ async function startServer() {
             status: 'queued',
             jobId,
             operationId,
-            characterVoiceUsed: serializeTtsCharacterVoice(
-              voiceRec,
-              defaultVoiceId,
-              fbIdentity?.uid || null,
-              isOwnerActor
-            )
+            characterVoiceUsed: serializedUsedVoice
           });
 
           launchVoiceCloneJobBackground(
@@ -6457,32 +6936,52 @@ async function startServer() {
           }
         });
 
-        const result = await executeSameLanguageVoiceCloning({
-          jobId,
-          referenceFilePath: vaultPaths.refWavPath,
-          preConditionedPromptPath: vaultPaths.promptWavPath,
-          savedVoiceId: voiceRec.voiceId,
-          referenceAnalysis: refAnalysisForTts,
-          language,
-          text: rawScript,
-          referenceTranscript: voiceRec.referenceTranscript || undefined,
-          audioQuality: validatedAudioQuality,
-          speakingSpeed: validatedSpeakingSpeed,
-          preservePitchContour: Boolean(preservePitchContour),
-          preserveSpectralTimbre: Boolean(preserveSpectralTimbre),
-          reuseCompletedChunks: Boolean(reuseCompletedChunks),
-          outputDir: GENERATED_DIR,
-          localEndpointUrl: typeof localEndpointUrl === 'string' ? localEndpointUrl : undefined,
-          localNodeToken: typeof localNodeToken === 'string' ? localNodeToken : undefined,
-          enableCloudVerification: effectiveCloudVerification,
-          abortSignal: abortController.signal,
-          onProgress: (ev) => {
-            emitServerOperationProgress(operationId, {
-              ...ev,
-              status: 'running'
+        const result = builtinStudioVoice
+          ? await executeStudioNeuralTtsSynthesis({
+              jobId,
+              voiceId: builtinStudioVoice.voiceId,
+              voiceName: builtinStudioVoice.name,
+              prebuiltPersonaName: builtinStudioVoice.prebuiltPersonaName,
+              language: builtinStudioVoice.language,
+              text: rawScript,
+              audioQuality: validatedAudioQuality,
+              speakingSpeed: validatedSpeakingSpeed,
+              reuseCompletedChunks: Boolean(reuseCompletedChunks),
+              outputDir: GENERATED_DIR,
+              abortSignal: abortController.signal,
+              onProgress: (ev) => {
+                emitServerOperationProgress(operationId, {
+                  ...ev,
+                  status: 'running'
+                });
+              }
+            })
+          : await executeSameLanguageVoiceCloning({
+              jobId,
+              referenceFilePath: vaultPaths!.refWavPath,
+              preConditionedPromptPath: vaultPaths!.promptWavPath,
+              savedVoiceId: voiceRec!.voiceId,
+              referenceAnalysis: refAnalysisForTts,
+              language,
+              text: rawScript,
+              referenceTranscript: voiceRec!.referenceTranscript || undefined,
+              audioQuality: validatedAudioQuality,
+              speakingSpeed: validatedSpeakingSpeed,
+              preservePitchContour: Boolean(preservePitchContour),
+              preserveSpectralTimbre: Boolean(preserveSpectralTimbre),
+              reuseCompletedChunks: Boolean(reuseCompletedChunks),
+              outputDir: GENERATED_DIR,
+              localEndpointUrl: typeof localEndpointUrl === 'string' ? localEndpointUrl : undefined,
+              localNodeToken: typeof localNodeToken === 'string' ? localNodeToken : undefined,
+              enableCloudVerification: effectiveCloudVerification,
+              abortSignal: abortController.signal,
+              onProgress: (ev) => {
+                emitServerOperationProgress(operationId, {
+                  ...ev,
+                  status: 'running'
+                });
+              }
             });
-          }
-        });
 
         await saveGeneratedFileOwnership(
           result.wavUrl,
@@ -6501,13 +7000,15 @@ async function startServer() {
           ownerUid: fbIdentity?.uid || null
         });
 
-        const usedIso = new Date().toISOString();
-        voiceRec.usageCount = (voiceRec.usageCount || 0) + 1;
-        voiceRec.lastUsedAt = usedIso;
-        voiceRec.updatedAt = usedIso;
-        await persistSavedVoiceProfileRecord(voiceRec);
-        if (bearerToken && fbIdentity?.uid === voiceRec.ownerUid) {
-          void incrementSavedVoiceUsageInFirestore(bearerToken, voiceRec.voiceId);
+        if (voiceRec) {
+          const usedIso = new Date().toISOString();
+          voiceRec.usageCount = (voiceRec.usageCount || 0) + 1;
+          voiceRec.lastUsedAt = usedIso;
+          voiceRec.updatedAt = usedIso;
+          await persistSavedVoiceProfileRecord(voiceRec);
+          if (bearerToken && fbIdentity?.uid === voiceRec.ownerUid) {
+            void incrementSavedVoiceUsageInFirestore(bearerToken, voiceRec.voiceId);
+          }
         }
 
         emitServerOperationProgress(operationId, {
@@ -6521,12 +7022,7 @@ async function startServer() {
         if (!res.headersSent) {
           res.status(200).type('application/json').json({
             result: enrichedResult,
-            characterVoiceUsed: serializeTtsCharacterVoice(
-              voiceRec,
-              defaultVoiceId,
-              fbIdentity?.uid || null,
-              isOwnerActor
-            )
+            characterVoiceUsed: serializedUsedVoice
           });
         }
       } catch (err: any) {

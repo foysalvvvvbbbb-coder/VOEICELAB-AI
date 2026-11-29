@@ -35,6 +35,7 @@ export interface RawPcmPitchStats {
   silenceRatio: number;
   clippedSamplesCount: number;
   dcOffset: number;
+  decodedDurationSec?: number;
   acousticEmbedding16D: number[];
   studioBandProfileDb: StudioBandProfileDb;
 }
@@ -336,6 +337,7 @@ export async function analyzeVocalAcousticsFromAudioFile(filePath: string): Prom
       silenceRatio: totalFrames > 0 ? Number((silentFrames / totalFrames).toFixed(2)) : 0,
       clippedSamplesCount,
       dcOffset,
+      decodedDurationSec: Number((numSamples / sampleRate).toFixed(3)),
       acousticEmbedding16D,
       studioBandProfileDb
     };
@@ -381,8 +383,8 @@ export async function inspectAndValidateAudioFile(
     throw new Error('No valid audio stream found in the uploaded file.');
   }
 
-  const durationSeconds = Number(
-    parseFloat(audioStream.duration || ffprobeJson.format?.duration || '0').toFixed(2)
+  const rawFfprobeDuration = parseFloat(
+    String(audioStream.duration || ffprobeJson.format?.duration || '0')
   );
   const sampleRateHz = parseInt(audioStream.sample_rate || '24000', 10);
   const channels = parseInt(audioStream.channels || '1', 10);
@@ -393,6 +395,13 @@ export async function inspectAndValidateAudioFile(
   const formatName = ffprobeJson.format?.format_name || 'wav';
 
   const pcmStats = precomputedAcoustics ?? (await analyzeVocalAcousticsFromAudioFile(filePath));
+  const durationSeconds = Number(
+    (
+      Number.isFinite(rawFfprobeDuration) && rawFfprobeDuration > 0.1
+        ? rawFfprobeDuration
+        : pcmStats.decodedDurationSec || 0
+    ).toFixed(2)
+  );
   const estimatedSnrDb = Number(Math.max(0, pcmStats.rmsDb - pcmStats.noiseFloorDb).toFixed(1));
 
   const warnings: string[] = [];
@@ -1203,19 +1212,30 @@ export async function extractChunkAcousticTimingProfile(
     }
 
     const sortedDb = [...frameDb].sort((a, b) => a - b);
-    const noiseFloorDb = sortedDb[Math.floor(sortedDb.length * 0.15)] ?? -60.0;
-    const p80Db = sortedDb[Math.floor(sortedDb.length * 0.8)] ?? -20.0;
-    const dynamicRangeDb = Math.max(8.0, p80Db - noiseFloorDb);
+    const p05Db = sortedDb[Math.floor(sortedDb.length * 0.05)] ?? -65.0;
+    const p85Db = sortedDb[Math.floor(sortedDb.length * 0.85)] ?? -20.0;
+    const quietGapFrames = sortedDb.filter((db) => db < p85Db - 16.0);
+    // Measure true noise floor from actual quiet gaps when present; otherwise avoid mistaking continuous soft consonants for noise
+    const noiseFloorDb =
+      quietGapFrames.length >= 6
+        ? quietGapFrames[Math.floor(quietGapFrames.length * 0.35)]
+        : Math.min(p05Db - 4.0, p85Db - 24.0);
+    const dynamicRangeDb = Math.max(8.0, p85Db - noiseFloorDb);
+    const speechFloorCandidate = p85Db - 20.0;
+    const snrMarginCandidate = noiseFloorDb + Math.max(5.0, dynamicRangeDb * 0.25);
     const pauseThresholdDb = Math.max(
-      -44.0,
-      Math.min(-24.0, Math.max(p80Db - 15.0, noiseFloorDb + dynamicRangeDb * 0.34))
+      -62.0,
+      Math.min(-26.0, Math.min(p85Db - 13.0, Math.max(speechFloorCandidate, snrMarginCandidate)))
     );
 
-    // Raw voiced mask + 1-frame (20ms) hangover so brief stop-consonant closures stay voiced
+    // Raw voiced mask + 2-frame (40ms) hangover so brief stop-consonant closures stay voiced
     const rawVoiced = frameDb.map((db) => db > pauseThresholdDb);
     const frameIsVoiced: boolean[] = rawVoiced.map((v, idx) => {
       if (v) return true;
-      return Boolean(rawVoiced[idx - 1] && rawVoiced[idx + 1]);
+      if (rawVoiced[idx - 1] && rawVoiced[idx + 1]) return true;
+      if (rawVoiced[idx - 1] && rawVoiced[idx + 2]) return true;
+      if (rawVoiced[idx - 2] && rawVoiced[idx + 1]) return true;
+      return false;
     });
 
     // Companded voiced activity energy: tracks spoken syllable time rather than peak bursts
@@ -1223,7 +1243,7 @@ export async function extractChunkAcousticTimingProfile(
       frameIsVoiced[idx] ? Math.max(0.25, Math.pow(rms, 0.35)) : 0.001
     );
 
-    // Identify natural acoustic pauses >= 140ms (7 frames of 20ms)
+    // Identify natural acoustic pauses >= 180ms (9 frames of 20ms)
     const pauses: DetectedAcousticPause[] = [];
     let inPause = false;
     let pauseStartFrame = 0;
@@ -1240,7 +1260,7 @@ export async function extractChunkAcousticTimingProfile(
         }
       } else if (inPause) {
         const spanFrames = f - pauseStartFrame;
-        if (spanFrames >= 7) {
+        if (spanFrames >= 9) {
           const startMs = pauseStartFrame * frameHopMs;
           const endMs = f * frameHopMs;
           pauses.push({
@@ -1248,14 +1268,14 @@ export async function extractChunkAcousticTimingProfile(
             endMs,
             midMs: Math.round((startMs + endMs) / 2),
             durationMs: endMs - startMs,
-            depthDb: Number((p80Db - minPauseDb).toFixed(1))
+            depthDb: Number((p85Db - minPauseDb).toFixed(1))
           });
         }
         inPause = false;
       }
     }
 
-    // Build contiguous active speech islands (merging intra-phrase micro-pauses < 340ms)
+    // Build contiguous active speech islands (merging intra-phrase micro-pauses < 380ms = 19 frames)
     const activeSpeechIslands: ActiveSpeechIsland[] = [];
     let inSpeech = false;
     let speechStartFrame = 0;
@@ -1267,9 +1287,9 @@ export async function extractChunkAcousticTimingProfile(
         }
       } else if (inSpeech) {
         const prevIslandEndMs = f * frameHopMs;
-        // Look ahead up to 340ms (17 frames) to see if speech immediately resumes
+        // Look ahead up to 380ms (19 frames) to see if speech immediately resumes
         let nextVoicedFrame = -1;
-        for (let k = f + 1; k < Math.min(numFrames, f + 17); k++) {
+        for (let k = f + 1; k < Math.min(numFrames, f + 19); k++) {
           if (frameIsVoiced[k]) {
             nextVoicedFrame = k;
             break;
@@ -2534,9 +2554,29 @@ export function sanitizeRawAsrSegmentsOverlap(
   return deduplicated;
 }
 
+function buildPcm16MonoWavBuffer(pcmData: Buffer, sampleRate = 16000): Buffer {
+  const header = Buffer.alloc(44);
+  const dataSize = pcmData.length;
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28); // byteRate
+  header.writeUInt16LE(2, 32); // blockAlign
+  header.writeUInt16LE(16, 34); // bitsPerSample
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmData]);
+}
+
 /**
- * Uses FFmpeg silencedetect to identify active speech regions and optimal chunk split points
- * for long audio files. Uses sensitive pause detection (-33dB, 0.18s) to capture natural sentence pauses.
+ * Decodes the full uploaded recording once into a canonical 16kHz mono PCM timeline
+ * (eliminating VBR MP3 / AAC / WebM container seek drift), identifies active speech regions
+ * and optimal chunk split points near maxChunkSec, and slices exact contiguous sample boundaries.
  */
 export async function detectSpeechIntervalsAndChunks(
   filePath: string,
@@ -2546,120 +2586,157 @@ export async function detectSpeechIntervalsAndChunks(
   speechIntervals: AudioSpeechInterval[];
   chunks: { chunkIndex: number; startSec: number; endSec: number; chunkFilePath: string }[];
 }> {
-  const { stderr } = await execFileAsync('ffmpeg', [
-    '-i',
-    filePath,
-    '-af',
-    'silencedetect=noise=-33dB:d=0.18',
-    '-f',
-    'null',
-    '-'
-  ]);
-
-  const silenceStarts: number[] = [];
-  const silenceEnds: number[] = [];
-
-  const lines = stderr.split('\n');
-  for (const line of lines) {
-    const startMatch = line.match(/silence_start:\s*([0-9.]+)/);
-    if (startMatch) {
-      silenceStarts.push(parseFloat(startMatch[1]));
-    }
-    const endMatch = line.match(/silence_end:\s*([0-9.]+)/);
-    if (endMatch) {
-      silenceEnds.push(parseFloat(endMatch[1]));
-    }
-  }
-
-  const speechIntervals: AudioSpeechInterval[] = [];
-  let cursor = 0;
-  for (let i = 0; i < silenceStarts.length; i++) {
-    const sStart = silenceStarts[i];
-    const sEnd = silenceEnds[i] ?? totalDurationSec;
-    if (sStart - cursor >= 0.18) {
-      speechIntervals.push({
-        startSec: Number(cursor.toFixed(3)),
-        endSec: Number(sStart.toFixed(3))
-      });
-    }
-    cursor = sEnd;
-  }
-  if (totalDurationSec - cursor >= 0.18) {
-    speechIntervals.push({
-      startSec: Number(cursor.toFixed(3)),
-      endSec: Number(totalDurationSec.toFixed(3))
-    });
-  }
-
-  if (speechIntervals.length === 0 && totalDurationSec > 0) {
-    speechIntervals.push({ startSec: 0, endSec: totalDurationSec });
-  }
-
-  const splitPoints: number[] = [0];
-  let lastSplit = 0;
-  const minLeadingIntervalSec = Math.min(8, Math.max(4, Math.round(maxChunkSec * 0.35)));
-  const searchRadiusSec = Math.min(8, Math.max(4, Math.round(maxChunkSec * 0.35)));
-
-  while (totalDurationSec - lastSplit > maxChunkSec + 4) {
-    const targetSplit = lastSplit + maxChunkSec;
-    let bestSplit = targetSplit;
-    let bestDist = Infinity;
-
-    for (let i = 0; i < silenceStarts.length; i++) {
-      const sStart = silenceStarts[i];
-      const sEnd = silenceEnds[i] ?? sStart + 0.3;
-      const midpoint = (sStart + sEnd) / 2;
-      if (midpoint > lastSplit + minLeadingIntervalSec && midpoint < totalDurationSec - 3) {
-        const dist = Math.abs(midpoint - targetSplit);
-        if (dist < searchRadiusSec && dist < bestDist) {
-          bestDist = dist;
-          bestSplit = Number(midpoint.toFixed(3));
-        }
-      }
-    }
-    splitPoints.push(bestSplit);
-    lastSplit = bestSplit;
-  }
-  splitPoints.push(Number(totalDurationSec.toFixed(3)));
-
-  const chunks: { chunkIndex: number; startSec: number; endSec: number; chunkFilePath: string }[] = [];
   const dir = path.dirname(filePath);
   const base = path.basename(filePath, path.extname(filePath));
+  const canonicalPcmPath = path.join(dir, `${base}_canonical_16k_${Date.now()}.pcm`);
 
-  for (let idx = 0; idx < splitPoints.length - 1; idx++) {
-    const startSec = splitPoints[idx];
-    const endSec = splitPoints[idx + 1];
-    const duration = Math.max(0.5, endSec - startSec);
-    const chunkFilePath = path.join(dir, `${base}_chunk_${idx}.wav`);
-
-    // Place -ss AFTER -i so FFmpeg decodes sample-accurately on VBR MP3/M4A/AAC files (prevents chunk start drift)
+  try {
     await execFileAsync('ffmpeg', [
       '-y',
       '-i',
       filePath,
-      '-ss',
-      String(startSec),
-      '-t',
-      String(duration),
       '-vn',
       '-ac',
       '1',
       '-ar',
       '16000',
-      '-c:a',
-      'pcm_s16le',
-      chunkFilePath
+      '-f',
+      's16le',
+      canonicalPcmPath
     ]);
 
-    chunks.push({
-      chunkIndex: idx,
-      startSec,
-      endSec,
-      chunkFilePath
-    });
-  }
+    const pcmBytes = await fs.promises.readFile(canonicalPcmPath);
+    const sampleRate = 16000;
+    const totalSamples = Math.floor(pcmBytes.length / 2);
+    const decodedDurationSec = totalSamples > 0 ? Number((totalSamples / sampleRate).toFixed(3)) : totalDurationSec;
+    const effectiveTotalSec = decodedDurationSec > 0.1 ? decodedDurationSec : totalDurationSec;
 
-  return { speechIntervals, chunks };
+    // Compute adaptive 20ms frame dB curve directly from the canonical PCM stream (no VBR/container ambiguity)
+    const frameSamples = 320; // 20ms @ 16kHz
+    const numFrames = Math.max(1, Math.floor(totalSamples / frameSamples));
+    const frameDb: number[] = new Array(numFrames).fill(-96.0);
+    for (let f = 0; f < numFrames; f++) {
+      let sumSq = 0;
+      const baseSample = f * frameSamples;
+      for (let i = 0; i < frameSamples; i++) {
+        const s = pcmBytes.readInt16LE((baseSample + i) * 2) / 32768.0;
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / frameSamples);
+      frameDb[f] = rms > 1e-6 ? 20 * Math.log10(rms) : -96.0;
+    }
+
+    const sortedDb = [...frameDb].sort((a, b) => a - b);
+    const p05Db = sortedDb[Math.floor(sortedDb.length * 0.05)] ?? -65.0;
+    const p85Db = sortedDb[Math.floor(sortedDb.length * 0.85)] ?? -20.0;
+    const quietFrames = sortedDb.filter((db) => db < p85Db - 16.0);
+    const noiseFloorDb =
+      quietFrames.length >= 6
+        ? quietFrames[Math.floor(quietFrames.length * 0.35)]
+        : Math.min(p05Db - 4.0, p85Db - 24.0);
+    const splitThresholdDb = Math.max(
+      -60.0,
+      Math.min(-26.0, Math.min(p85Db - 13.0, Math.max(p85Db - 20.0, noiseFloorDb + Math.max(5.0, (p85Db - noiseFloorDb) * 0.25))))
+    );
+
+    const silenceStarts: number[] = [];
+    const silenceEnds: number[] = [];
+    let inSilence = false;
+    let silenceStartFrame = 0;
+    for (let f = 0; f < numFrames; f++) {
+      if (frameDb[f] <= splitThresholdDb) {
+        if (!inSilence) {
+          inSilence = true;
+          silenceStartFrame = f;
+        }
+      } else if (inSilence) {
+        if (f - silenceStartFrame >= 9) {
+          silenceStarts.push(Number((silenceStartFrame * 0.02).toFixed(3)));
+          silenceEnds.push(Number((f * 0.02).toFixed(3)));
+        }
+        inSilence = false;
+      }
+    }
+    if (inSilence && numFrames - silenceStartFrame >= 9) {
+      silenceStarts.push(Number((silenceStartFrame * 0.02).toFixed(3)));
+      silenceEnds.push(Number(effectiveTotalSec.toFixed(3)));
+    }
+
+    const speechIntervals: AudioSpeechInterval[] = [];
+    let cursor = 0;
+    for (let i = 0; i < silenceStarts.length; i++) {
+      const sStart = silenceStarts[i];
+      const sEnd = silenceEnds[i] ?? effectiveTotalSec;
+      if (sStart - cursor >= 0.18) {
+        speechIntervals.push({
+          startSec: Number(cursor.toFixed(3)),
+          endSec: Number(sStart.toFixed(3))
+        });
+      }
+      cursor = sEnd;
+    }
+    if (effectiveTotalSec - cursor >= 0.18) {
+      speechIntervals.push({
+        startSec: Number(cursor.toFixed(3)),
+        endSec: Number(effectiveTotalSec.toFixed(3))
+      });
+    }
+    if (speechIntervals.length === 0 && effectiveTotalSec > 0) {
+      speechIntervals.push({ startSec: 0, endSec: effectiveTotalSec });
+    }
+
+    const splitPoints: number[] = [0];
+    let lastSplit = 0;
+    const minLeadingIntervalSec = Math.min(8, Math.max(4, Math.round(maxChunkSec * 0.35)));
+    const searchRadiusSec = Math.min(8, Math.max(4, Math.round(maxChunkSec * 0.35)));
+
+    while (effectiveTotalSec - lastSplit > maxChunkSec + 4) {
+      const targetSplit = lastSplit + maxChunkSec;
+      let bestSplit = targetSplit;
+      let bestDist = Infinity;
+
+      for (let i = 0; i < silenceStarts.length; i++) {
+        const sStart = silenceStarts[i];
+        const sEnd = silenceEnds[i] ?? sStart + 0.3;
+        const midpoint = (sStart + sEnd) / 2;
+        if (midpoint > lastSplit + minLeadingIntervalSec && midpoint < effectiveTotalSec - 3) {
+          const dist = Math.abs(midpoint - targetSplit);
+          if (dist < searchRadiusSec && dist < bestDist) {
+            bestDist = dist;
+            bestSplit = Number(midpoint.toFixed(3));
+          }
+        }
+      }
+      splitPoints.push(bestSplit);
+      lastSplit = bestSplit;
+    }
+    splitPoints.push(Number(effectiveTotalSec.toFixed(3)));
+
+    const chunks: { chunkIndex: number; startSec: number; endSec: number; chunkFilePath: string }[] = [];
+    for (let idx = 0; idx < splitPoints.length - 1; idx++) {
+      const startSec = splitPoints[idx];
+      const endSec = splitPoints[idx + 1];
+      const startSample = Math.max(0, Math.min(totalSamples - 1, Math.round(startSec * sampleRate)));
+      const endSample =
+        idx === splitPoints.length - 2
+          ? totalSamples
+          : Math.max(startSample + 1600, Math.min(totalSamples, Math.round(endSec * sampleRate)));
+      const sliceBytes = pcmBytes.subarray(startSample * 2, endSample * 2);
+      const chunkFilePath = path.join(dir, `${base}_chunk_${idx}.wav`);
+      await fs.promises.writeFile(chunkFilePath, buildPcm16MonoWavBuffer(sliceBytes, sampleRate));
+
+      chunks.push({
+        chunkIndex: idx,
+        startSec: Number((startSample / sampleRate).toFixed(3)),
+        endSec: Number((endSample / sampleRate).toFixed(3)),
+        chunkFilePath
+      });
+    }
+
+    return { speechIntervals, chunks };
+  } finally {
+    await fs.promises.unlink(canonicalPcmPath).catch(() => {});
+  }
 }
 
 function countVoicedFramesInWindow(
@@ -2967,6 +3044,22 @@ function alignSubUnitsAcrossActiveSpeechIslands(options: {
   return blocks;
 }
 
+function windowHasSubstantialSpeech(
+  profile: ChunkAcousticTimingProfile,
+  windowStartMs: number,
+  windowEndMs: number
+): boolean {
+  if (windowEndMs - windowStartMs < 900) return false;
+  const w = countVoicedFramesInWindow(profile, windowStartMs, windowEndMs);
+  if (w.voicedFrames >= 18) return true; // >= 360ms active speech inside gap
+  if (w.voicedRatio >= 0.22 && w.voicedFrames >= 12) return true;
+  for (const isl of profile.activeSpeechIslands || []) {
+    const overlap = Math.min(windowEndMs, isl.endMs) - Math.max(windowStartMs, isl.startMs);
+    if (overlap >= 360) return true;
+  }
+  return false;
+}
+
 function shouldFallbackToAcousticIslandAlignment(
   rawSegments: RawAsrSegmentInput[],
   chunkDurationMs: number,
@@ -2976,17 +3069,21 @@ function shouldFallbackToAcousticIslandAlignment(
   const voicedArr = acousticProfile.frameIsVoiced || [];
   if (voicedArr.length < 10) return false;
 
+  const hopMs = acousticProfile.frameHopMs || 20;
   const totalVoicedFrames = voicedArr.filter(Boolean).length;
   if (totalVoicedFrames < 12) return false; // Less than 240ms of speech total
 
-  const parsedBounds: { startMs: number; endMs: number; tokens: number }[] = [];
+  const parsedBounds: { startMs: number; endMs: number; tokens: number; weight: number }[] = [];
   let nonMonotonicOrInvalid = 0;
 
   for (let i = 0; i < rawSegments.length; i++) {
     const seg = rawSegments[i];
     const s = parseFlexibleSeconds(seg.startSec);
     const e = parseFlexibleSeconds(seg.endSec);
-    const tokens = tokenizeTranscriptForVerification(seg.text || '').length;
+    const cleanText = tokenizeTranscriptForVerification(seg.text || '').join(' ');
+    const tokens = tokenizeTranscriptForVerification(cleanText).length;
+    const charCount = Math.max(1, Array.from(cleanText.replace(/\s+/g, '')).length);
+    const weight = charCount + tokens * 2.5;
     if (s === null || e === null || e <= s || s * 1000 > chunkDurationMs + 800) {
       nonMonotonicOrInvalid++;
       continue;
@@ -2999,44 +3096,73 @@ function shouldFallbackToAcousticIslandAlignment(
     ) {
       nonMonotonicOrInvalid++;
     }
-    parsedBounds.push({ startMs, endMs, tokens });
+    parsedBounds.push({ startMs, endMs, tokens, weight });
   }
 
-  if (parsedBounds.length === 0 || nonMonotonicOrInvalid >= Math.max(1, Math.ceil(rawSegments.length * 0.4))) {
+  if (parsedBounds.length === 0 || nonMonotonicOrInvalid >= Math.max(1, Math.ceil(rawSegments.length * 0.35))) {
     return true;
   }
 
-  // Check 1: Single raw segment spanning whole chunk or missing acoustic boundaries -> use island aligner
+  // Check 1: Single raw segment covering partial voiced frames or missing acoustic island breaks
   if (rawSegments.length === 1) {
     const b = parsedBounds[0];
     const segVoiced = countVoicedFramesInWindow(acousticProfile, b.startMs, b.endMs);
-    if (segVoiced.voicedFrames < totalVoicedFrames * 0.7 || acousticProfile.activeSpeechIslands.length >= 2) {
+    if (segVoiced.voicedFrames < totalVoicedFrames * 0.85 || acousticProfile.activeSpeechIslands.length >= 2) {
       return true;
     }
   }
 
-  // Check 2: Did the model leave a giant gap (> 1200ms) right across active speech?
+  // Check 2A: Leading unassigned speech hole before first segment (causes chunk-start gaps)
+  if (
+    parsedBounds[0].startMs - acousticProfile.activeSpeechStartMs > 1100 &&
+    windowHasSubstantialSpeech(acousticProfile, acousticProfile.activeSpeechStartMs, parsedBounds[0].startMs)
+  ) {
+    return true;
+  }
+
+  // Check 2B: Trailing unassigned speech hole after last segment (causes chunk-boundary 5-10s gaps!)
+  const lastBound = parsedBounds[parsedBounds.length - 1];
+  if (
+    acousticProfile.activeSpeechEndMs - lastBound.endMs > 1100 &&
+    windowHasSubstantialSpeech(acousticProfile, lastBound.endMs, acousticProfile.activeSpeechEndMs)
+  ) {
+    return true;
+  }
+
+  // Check 2C: Internal unassigned speech holes (> 1100ms across active spoken audio while preserving true silences!)
   for (let i = 1; i < parsedBounds.length; i++) {
     const gapStart = parsedBounds[i - 1].endMs;
     const gapEnd = parsedBounds[i].startMs;
-    if (gapEnd - gapStart > 1200) {
-      const gapVoice = countVoicedFramesInWindow(acousticProfile, gapStart, gapEnd);
-      if (gapVoice.voicedRatio >= 0.4 && gapVoice.voicedFrames >= 35) {
-        return true;
-      }
+    if (gapEnd - gapStart > 1100 && windowHasSubstantialSpeech(acousticProfile, gapStart, gapEnd)) {
+      return true;
     }
   }
 
-  // Check 3: Compare total voiced speech covered by model segments vs total voiced speech in chunk
-  let coveredVoicedFrames = 0;
+  // Check 3: Union per-frame voiced speech coverage (never double-counts overlapping model bounds)
+  const coveredMask = new Uint8Array(voicedArr.length);
   let placedTotalFrames = 0;
+  let totalSegmentWeight = 0;
+  const perSegVoicedCounts: number[] = [];
+
   for (const b of parsedBounds) {
-    const w = countVoicedFramesInWindow(acousticProfile, b.startMs, b.endMs);
-    coveredVoicedFrames += w.voicedFrames;
-    placedTotalFrames += w.totalFrames;
+    totalSegmentWeight += b.weight;
+    const fStart = Math.max(0, Math.min(voicedArr.length - 1, Math.floor(b.startMs / hopMs)));
+    const fEnd = Math.max(fStart + 1, Math.min(voicedArr.length, Math.ceil(b.endMs / hopMs)));
+    placedTotalFrames += Math.max(1, fEnd - fStart);
+    let segVoiced = 0;
+    for (let f = fStart; f < fEnd; f++) {
+      coveredMask[f] = 1;
+      if (voicedArr[f]) segVoiced++;
+    }
+    perSegVoicedCounts.push(segVoiced);
   }
 
-  if (totalVoicedFrames >= 25 && coveredVoicedFrames < totalVoicedFrames * 0.56) {
+  let coveredVoicedFrames = 0;
+  for (let f = 0; f < voicedArr.length; f++) {
+    if (voicedArr[f] && coveredMask[f]) coveredVoicedFrames++;
+  }
+
+  if (totalVoicedFrames >= 25 && coveredVoicedFrames < totalVoicedFrames * 0.82) {
     return true;
   }
 
@@ -3044,9 +3170,24 @@ function shouldFallbackToAcousticIslandAlignment(
   if (
     placedTotalFrames >= 20 &&
     totalVoicedFrames / voicedArr.length >= 0.25 &&
-    coveredVoicedFrames / placedTotalFrames < 0.26
+    coveredVoicedFrames / placedTotalFrames < 0.28
   ) {
     return true;
+  }
+
+  // Check 5: Catch severe ASR speaking-rate distortion (e.g. cramming 24 words into 5s and stretching 12 words across 11s)
+  if (parsedBounds.length >= 2 && totalSegmentWeight > 0 && coveredVoicedFrames >= 100) {
+    for (let i = 0; i < parsedBounds.length; i++) {
+      const b = parsedBounds[i];
+      const expectedVoiced = (b.weight / totalSegmentWeight) * coveredVoicedFrames;
+      const actualVoiced = perSegVoicedCounts[i];
+      if (b.tokens >= 5 && expectedVoiced >= 45 && actualVoiced < expectedVoiced * 0.45) {
+        return true;
+      }
+      if (b.endMs - b.startMs > 7500 && expectedVoiced >= 30 && actualVoiced > expectedVoiced * 1.8) {
+        return true;
+      }
+    }
   }
 
   return false;
@@ -3181,9 +3322,13 @@ export function segmentChunkAsrIntoReadableSrtBlocks(options: {
         if (wStartSec === null || wEndSec === null) continue;
         const wStart = Math.max(0, Math.round(wStartSec * 1000));
         const wEnd = Math.min(chunkDurationMs, Math.round(wEndSec * 1000));
-        if (wStart - prevEnd > 3500 && rawSeg.words.length > 4) {
-          hadOutlierJump = true;
-          break;
+        // Reject word-level timestamps whenever an inter-word gap > 950ms spans active spoken speech
+        if (wStart - prevEnd > 950) {
+          const gapVoiced = countVoicedFramesInWindow(acousticProfile, prevEnd, wStart);
+          if (gapVoiced.voicedFrames >= 12 || gapVoiced.voicedRatio >= 0.28) {
+            hadOutlierJump = true;
+            break;
+          }
         }
         if (wText && wEnd > wStart && wStart >= prevEnd - 120) {
           validWords.push({
@@ -3192,6 +3337,21 @@ export function segmentChunkAsrIntoReadableSrtBlocks(options: {
             endTimeMs: Math.max(prevEnd + 40, wEnd)
           });
           prevEnd = Math.max(prevEnd, wEnd);
+        }
+      }
+      if (!hadOutlierJump && validWords.length >= 2) {
+        const segVoiced = countVoicedFramesInWindow(acousticProfile, relStartMs, relEndMs);
+        const wordSpanVoiced = countVoicedFramesInWindow(
+          acousticProfile,
+          validWords[0].startTimeMs,
+          validWords[validWords.length - 1].endTimeMs
+        );
+        const tailGapMs = relEndMs - validWords[validWords.length - 1].endTimeMs;
+        if (tailGapMs > 950 && windowHasSubstantialSpeech(acousticProfile, validWords[validWords.length - 1].endTimeMs, relEndMs)) {
+          hadOutlierJump = true;
+        }
+        if (segVoiced.voicedFrames >= 15 && wordSpanVoiced.voicedFrames < segVoiced.voicedFrames * 0.78) {
+          hadOutlierJump = true;
         }
       }
       if (hadOutlierJump || validWords.length < Math.floor(cleanTokens.length * 0.7)) {
@@ -3410,8 +3570,12 @@ export function enforceAndValidateSrtTimelineIntegrity(
       if (ends[i] - starts[i] < 750 && ceilingMs > ends[i]) {
         ends[i] = Math.min(ceilingMs, starts[i] + 800);
       }
-      if (ends[i] - starts[i] > 10_000) {
-        ends[i] = starts[i] + 10_000;
+      // Only cap overly long single blocks if doing so does NOT carve a multi-second gap before the next continuous block
+      if (ends[i] - starts[i] > 12_000) {
+        const capped = starts[i] + 12_000;
+        if (i === n - 1 || starts[i + 1] - capped <= 600) {
+          ends[i] = capped;
+        }
       }
     }
 

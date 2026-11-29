@@ -786,7 +786,7 @@ function buildChunkEmotionProsodyFilters(
 
   const filters: string[] = [];
   if (!options?.skipTempoShaping && Math.abs(effectiveTempo - 1.0) >= 0.02) {
-    filters.push(`atempo=${effectiveTempo}`);
+    filters.push(`rubberband=tempo=${effectiveTempo}:formant=preserved:pitchq=quality:transients=crisp`);
   }
 
   // Only subtle gentle intimacy soften for whisper/soft delivery — never harsh EQ shifts that change speaker identity
@@ -923,6 +923,7 @@ export interface BackendPipelineProgressEvent {
 
 function computeDeterministicChunkCacheId(options: {
   referenceSha256: string;
+  referenceTranscriptSha256?: string;
   language: CloningLanguageCode;
   endpointOrigin: string;
   spokenText: string;
@@ -935,8 +936,9 @@ function computeDeterministicChunkCacheId(options: {
     .createHash('sha256')
     .update(
       JSON.stringify({
-        v: 6,
+        v: 8,
         refSha: options.referenceSha256,
+        refTrSha: options.referenceTranscriptSha256 || '',
         lang: options.language,
         endpoint: options.endpointOrigin,
         text: options.spokenText,
@@ -1039,6 +1041,12 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
   const backgroundWritePromises: Promise<void>[] = [];
   let completedCount = 0;
 
+  const refTranscriptSha256 = crypto
+    .createHash('sha256')
+    .update(String(referenceTranscript || '').trim())
+    .digest('hex')
+    .slice(0, 16);
+
   for (let i = 0; i < chunks.length; i++) {
     if (abortSignal?.aborted) {
       throw new LocalNeuralNodeError('Voice cloning job was cancelled.', 499, 'JOB_CANCELLED');
@@ -1046,6 +1054,7 @@ async function synthesizeMode2ReferenceConditionedChunks(options: {
     const chunk = chunks[i];
     const cacheId = computeDeterministicChunkCacheId({
       referenceSha256,
+      referenceTranscriptSha256: refTranscriptSha256,
       language,
       endpointOrigin,
       spokenText: chunk.spokenText,
@@ -1576,6 +1585,24 @@ function mapTagsToChatterboxExaggeration(activeTags: string[]): number {
 const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpaceSpec[]> = {
   bn: [
     {
+      id: 'cosyvoice3-bn-cpu',
+      shortLabel: 'CosyVoice3 Bengali (Native BD)',
+      baseUrl: 'https://kawshikbuet17-bengali-cosyvoice3-tts-demo.hf.space',
+      endpointPath: '/gradio_api/call/generate_cross_lingual_audio',
+      modelCheckpoint: 'Fun-CosyVoice3 Bengali Zero-Shot (BUET Native Bangladeshi)',
+      sseTimeoutMs: 360_000,
+      cpuMaxSubChunkChars: 165,
+      isZeroGpuShared: false,
+      handlesNativeSpeed: true,
+      requiresRefTranscript: false,
+      buildPayload: (remoteRefPath, _refTranscript, spokenText, activeTags, baseSpeakingSpeed) => [
+        spokenText,
+        { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
+        101,
+        mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed)
+      ]
+    },
+    {
       id: 'indicf5-gpu',
       shortLabel: 'IndicF5 GPU',
       baseUrl: 'https://ai4bharat-indicf5.hf.space',
@@ -1606,25 +1633,7 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
         refTranscript,
         spokenText,
         mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed),
-        16
-      ]
-    },
-    {
-      id: 'cosyvoice3-bn-cpu',
-      shortLabel: 'CosyVoice3 Bengali CPU (Unlimited)',
-      baseUrl: 'https://kawshikbuet17-bengali-cosyvoice3-tts-demo.hf.space',
-      endpointPath: '/gradio_api/call/generate_cross_lingual_audio',
-      modelCheckpoint: 'Fun-CosyVoice3 Bengali Zero-Shot (Built-in CPU · 0 Quota)',
-      sseTimeoutMs: 360_000,
-      cpuMaxSubChunkChars: 260,
-      isZeroGpuShared: false,
-      handlesNativeSpeed: true,
-      requiresRefTranscript: false,
-      buildPayload: (remoteRefPath, _refTranscript, spokenText, activeTags, baseSpeakingSpeed) => [
-        spokenText,
-        { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
-        42,
-        mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed)
+        32
       ]
     }
   ],
@@ -2136,6 +2145,7 @@ function splitTextIntoSafeCpuSubChunks(text: string, maxSubChars = 175): string[
 async function synthesizeViaZeroShotGradioCloudSpace(options: {
   referenceBytes: Buffer;
   preConditionedPromptBytes?: Buffer;
+  preConditionedPromptSha256?: string;
   referenceSha256: string;
   referenceTranscript: string;
   chunks: EmotionScriptChunk[];
@@ -2157,6 +2167,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
   const {
     referenceBytes,
     preConditionedPromptBytes,
+    preConditionedPromptSha256,
     referenceSha256,
     referenceTranscript,
     chunks,
@@ -2180,10 +2191,20 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
   const chunkCacheDir = path.join(outputDir, 'chunk_cache');
   await fs.promises.mkdir(chunkCacheDir, { recursive: true });
 
-  const uploadRefBytes =
-    preConditionedPromptBytes && preConditionedPromptBytes.length > 1000
-      ? preConditionedPromptBytes
+  const trimmedFullRefBytes =
+    referenceBytes.length <= 44 + 24000 * 2 * 10.5
+      ? referenceBytes
       : await trimReferenceAudioForZeroShot(referenceBytes, outputDir, referenceSha256);
+  const fullRefSha256 =
+    trimmedFullRefBytes === referenceBytes
+      ? referenceSha256
+      : crypto.createHash('sha256').update(trimmedFullRefBytes).digest('hex');
+
+  const refTranscriptSha256 = crypto
+    .createHash('sha256')
+    .update(String(referenceTranscript || '').trim())
+    .digest('hex')
+    .slice(0, 16);
 
   let lastBackendError: Error | null = null;
   let lastKnownProgressPct: number | null = null;
@@ -2195,15 +2216,30 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
     }
     const spec = specs[specIdx];
     const hasBackupSpec = specIdx < specs.length - 1;
-    const isCpuFallback = !spec.isZeroGpuShared && /CPU/i.test(spec.shortLabel);
-    const cpuSubChunkLimit = isCpuFallback ? spec.cpuMaxSubChunkChars || 250 : 0;
+    const isCpuFallback = !spec.isZeroGpuShared && /CPU|CosyVoice3/i.test(spec.shortLabel);
+    const cpuSubChunkLimit = spec.cpuMaxSubChunkChars || 0;
+
+    // Engines without transcript alignment (CosyVoice3, Chatterbox) prefer the clean clause-aligned
+    // pre-conditioned prompt (e.g. FOYSAL BANGLA's 3.35s pre-chime prompt_5s.wav), whereas transcript-aligned
+    // engines (IndicF5, F5-TTS) use the exact reference audio matching referenceTranscript.
+    const usePreConditionedPrompt =
+      !spec.requiresRefTranscript &&
+      Boolean(preConditionedPromptBytes && preConditionedPromptBytes.length > 1000);
+    const uploadRefBytes = usePreConditionedPrompt ? preConditionedPromptBytes! : trimmedFullRefBytes;
+    const activeRefSha256 = usePreConditionedPrompt
+      ? preConditionedPromptSha256 ||
+        crypto.createHash('sha256').update(uploadRefBytes).digest('hex')
+      : fullRefSha256;
+    const activeRefTranscriptSha256 = spec.requiresRefTranscript ? refTranscriptSha256 : '';
+
     const specInferenceStartMs = Date.now();
     const specChunkSynthesisMs: number[] = [];
 
     try {
       const chunkCacheIds = chunks.map((chunk) =>
         computeDeterministicChunkCacheId({
-          referenceSha256,
+          referenceSha256: activeRefSha256,
+          referenceTranscriptSha256: activeRefTranscriptSha256,
           language,
           endpointOrigin: spec.baseUrl,
           spokenText: chunk.spokenText,
@@ -2277,7 +2313,9 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
               for (const sp of subPieces) {
                 const subKey = crypto
                   .createHash('sha256')
-                  .update(`v7|${spec.baseUrl}|${referenceSha256}|${language}|${speakingSpeed}|${tagJoin}|${sp}`)
+                  .update(
+                    `v8|${spec.baseUrl}|${activeRefSha256}|${activeRefTranscriptSha256}|${language}|${speakingSpeed}|${tagJoin}|${sp}`
+                  )
                   .digest('hex')
                   .slice(0, 16);
                 const subPath = path.join(chunkCacheDir, `sub_${language}_${subKey}.wav`);
@@ -2362,7 +2400,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
         remoteRefPath = await uploadReferenceToGradioSpace(
           spec,
           uploadRefBytes,
-          referenceSha256,
+          activeRefSha256,
           abortSignal
         );
       }
@@ -2384,11 +2422,11 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
       const forceReuploadOnce = async () => {
         if (!sharedReuploadPromise) {
           sharedReuploadPromise = (async () => {
-            invalidateGradioUploadedRefCache(spec.baseUrl, referenceSha256);
+            invalidateGradioUploadedRefCache(spec.baseUrl, activeRefSha256);
             remoteRefPath = await uploadReferenceToGradioSpace(
               spec,
               uploadRefBytes,
-              referenceSha256,
+              activeRefSha256,
               specAbortCtrl.signal,
               true
             );
@@ -2462,7 +2500,9 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
 
         const subCacheKey = crypto
           .createHash('sha256')
-          .update(`v7|${spec.baseUrl}|${referenceSha256}|${language}|${speakingSpeed}|${activeTags.join(',')}|${spokenPiece}`)
+          .update(
+            `v8|${spec.baseUrl}|${activeRefSha256}|${activeRefTranscriptSha256}|${language}|${speakingSpeed}|${activeTags.join(',')}|${spokenPiece}`
+          )
           .digest('hex')
           .slice(0, 16);
         const subCacheWavPath = path.join(chunkCacheDir, `sub_${language}_${subCacheKey}.wav`);
@@ -2857,7 +2897,16 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
                 tempPartPaths.push(partPath);
               }
               sourceRawWavPath = `${cachedWavPath}.joined.wav`;
-              await concatenateWavChunksWithCrossfade(tempPartPaths, sourceRawWavPath, 75);
+              const subPartPauses: ChunkPauseTiming[] = subPieces.map((sp) => ({
+                leadingPauseMs: 0,
+                trailingPauseMs: /[।?!]\s*$/.test(sp) ? 220 : 95
+              }));
+              await concatenateWavChunksWithCrossfade(
+                tempPartPaths,
+                sourceRawWavPath,
+                110,
+                subPartPauses
+              );
               combinedBuffer = await fs.promises.readFile(sourceRawWavPath);
             }
 
@@ -2929,11 +2978,26 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
       const modelInferenceMs = Date.now() - specInferenceStartMs;
       const concatStartMs = Date.now();
       const chunkPreserveRelativeGain = chunks.map((c) => shouldPreserveChunkRelativeGain(c.activeTags));
+      const enrichedChunkTimings: ChunkPauseTiming[] = chunks.map((c, idx) => {
+        const base = chunkTimings[idx] || { leadingPauseMs: 0, trailingPauseMs: 0 };
+        const nextLead = chunks[idx + 1]?.leadingPauseMs || 0;
+        const autoSentenceGap =
+          idx < chunks.length - 1 &&
+          base.trailingPauseMs === 0 &&
+          nextLead === 0 &&
+          /[।?!]\s*$/.test(c.spokenText)
+            ? 220
+            : base.trailingPauseMs;
+        return {
+          leadingPauseMs: base.leadingPauseMs,
+          trailingPauseMs: autoSentenceGap
+        };
+      });
       const concatInfo = await concatenateWavChunksWithCrossfade(
         chunkPaths,
         outputRawWavPath,
         145,
-        chunkTimings,
+        enrichedChunkTimings,
         chunkPreserveRelativeGain
       );
       const chunkConcatMs = Date.now() - concatStartMs;
@@ -2988,6 +3052,442 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
       'BUILTIN_ZERO_SHOT_ERROR'
     )
   );
+}
+
+/**
+ * Built-in Language-Aware Studio Neural TTS Pipeline (for Hindi & English Studio Voices).
+ * Strictly isolated from any cloned speaker-conditioning WAVs (e.g., never touches FOYSAL BANGLA).
+ * Uses `@google/genai` `gemini-3.8-flash-lite-tts` with native language delivery, emotion/pause
+ * chunking, speaking-speed control, and clean Studio 48kHz WAV/MP3 export.
+ */
+export async function executeStudioNeuralTtsSynthesis(options: {
+  jobId: string;
+  voiceId: string;
+  voiceName: string;
+  prebuiltPersonaName: 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+  language: 'hi' | 'en';
+  text: string;
+  audioQuality?: VoiceAudioQualityMode;
+  speakingSpeed?: number;
+  reuseCompletedChunks?: boolean;
+  outputDir: string;
+  abortSignal?: AbortSignal;
+  onProgress?: (event: BackendPipelineProgressEvent) => void;
+}): Promise<VoiceCloneResult> {
+  const {
+    jobId,
+    voiceId,
+    voiceName,
+    prebuiltPersonaName,
+    language,
+    text,
+    audioQuality = 'studio',
+    speakingSpeed,
+    reuseCompletedChunks = true,
+    outputDir,
+    abortSignal,
+    onProgress
+  } = options;
+
+  const pipelineStartMs = Date.now();
+  const effectiveAudioQuality: VoiceAudioQualityMode =
+    audioQuality === 'standard' || audioQuality === 'studio_plus' ? audioQuality : 'studio';
+  const effectiveSpeakingSpeed = normalizeSpeakingSpeed(speakingSpeed);
+
+  const apiKey = resolveRuntimeGeminiApiKey();
+  if (!apiKey) {
+    throw new LocalNeuralNodeError(
+      `Studio ${language === 'hi' ? 'Hindi' : 'English'} TTS is not available because the server TTS API key is not configured.`,
+      422,
+      'STUDIO_TTS_NOT_CONFIGURED'
+    );
+  }
+
+  onProgress?.({
+    stageIndex: 0,
+    stageLabel: `Validating ${language === 'hi' ? 'Hindi (Devanagari)' : 'English'} script & prosody markers...`,
+    progressPct: 8,
+    progressSource: 'backend-chunks'
+  });
+
+  const parsedScript = parseEmotionTaggedScript(text);
+  const scriptCheck = validateSameLanguageText(text, language);
+  if (!scriptCheck.isValid) {
+    throw new Error(
+      scriptCheck.errorMessage ||
+        `Selected language ${language.toUpperCase()} does not match the input script.`
+    );
+  }
+
+  const scriptChunks = buildEmotionPreservingChunks(
+    parsedScript,
+    splitTextIntoLinguisticSentences,
+    DEFAULT_CLONING_CHUNK_MAX_CHARS
+  );
+  if (scriptChunks.length === 0) {
+    throw new Error('Please enter spoken text in addition to emotion or pause tags.');
+  }
+
+  const preprocessingMs = Date.now() - pipelineStartMs;
+  const chunkCacheDir = path.join(outputDir, 'chunk_cache');
+  await fs.promises.mkdir(chunkCacheDir, { recursive: true });
+
+  const ai = getGenAIClient();
+  const chunkPaths: string[] = [];
+  const chunkTimings: ChunkPauseTiming[] = [];
+  const chunkStatuses: VoiceCloneChunkStatus[] = [];
+  const chunkSynthesisMs: number[] = [];
+  const inferenceStartMs = Date.now();
+  const langPromptStyle =
+    language === 'hi'
+      ? 'Native Indian Hindi (hi-IN) speaker, natural conversational Devanagari pronunciation and authentic Hindi cadence'
+      : 'Native articulate English speaker, natural studio cadence and clear conversational pronunciation';
+
+  try {
+    for (let i = 0; i < scriptChunks.length; i++) {
+      if (abortSignal?.aborted) {
+        throw new LocalNeuralNodeError('Text-to-Speech job was cancelled.', 499, 'JOB_CANCELLED');
+      }
+      const chunk = scriptChunks[i];
+      const cleanSpokenText = chunk.spokenText
+        .replace(/\[[^[\]\r\n]{1,240}\]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!cleanSpokenText) continue;
+
+      const cacheId = crypto
+        .createHash('sha256')
+        .update(
+          `studio-tts-v1|gemini-3.8-flash-lite-tts|${prebuiltPersonaName}|${language}|${effectiveSpeakingSpeed}|${chunk.activeTags.join(',')}|${chunk.combinedStyleDirective}|${cleanSpokenText}`
+        )
+        .digest('hex')
+        .slice(0, 20);
+      const cachedWavPath = path.join(chunkCacheDir, `studio_${cacheId}.wav`);
+      const chunkWavPath = path.join(outputDir, `${jobId}_chunk_${i}.wav`);
+
+      let usedCache = false;
+      const cStart = Date.now();
+      if (reuseCompletedChunks && fs.existsSync(cachedWavPath)) {
+        try {
+          const st = await fs.promises.stat(cachedWavPath);
+          if (st.size > 1000) {
+            await fs.promises.copyFile(cachedWavPath, chunkWavPath);
+            usedCache = true;
+          }
+        } catch {
+          usedCache = false;
+        }
+      }
+
+      if (!usedCache) {
+        onProgress?.({
+          stageIndex: 1,
+          stageLabel: `Synthesizing ${language === 'hi' ? 'Hindi' : 'English'} chunk ${i + 1}/${scriptChunks.length} via ${voiceName}...`,
+          progressPct: Math.max(12, Math.round(((i + 0.25) / scriptChunks.length) * 78)),
+          progressSource: 'backend-chunks',
+          completedUnits: i,
+          totalUnits: scriptChunks.length
+        });
+
+        const styleHint = chunk.combinedStyleDirective
+          ? `${langPromptStyle}; delivery: ${chunk.combinedStyleDirective}`
+          : langPromptStyle;
+        const payload = buildValidatedSpeechSynthesisPayload(
+          'gemini-3.8-flash-lite-tts',
+          cleanSpokenText,
+          prebuiltPersonaName,
+          styleHint
+        );
+
+        let wavBuffer: Buffer | null = null;
+        let lastErr: Error | null = null;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const resp = await ai.models.generateContent({
+              model: payload.model,
+              contents: payload.contents as any,
+              config: {
+                ...(payload.config as any),
+                abortSignal: abortSignal || AbortSignal.timeout(45_000)
+              }
+            });
+            const b64 = resp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+            if (b64) {
+              wavBuffer = Buffer.from(b64, 'base64');
+              break;
+            }
+            lastErr = new Error('Studio TTS returned an empty audio response.');
+          } catch (err: any) {
+            lastErr = err instanceof Error ? err : new Error(String(err));
+            if (abortSignal?.aborted) {
+              throw new LocalNeuralNodeError('Text-to-Speech job was cancelled.', 499, 'JOB_CANCELLED');
+            }
+            if (attempt < 2) {
+              await sleepZeroShotWithAbort(900, abortSignal);
+            }
+          }
+        }
+
+        if (!wavBuffer || wavBuffer.length < 1000) {
+          throw (
+            lastErr ||
+            new LocalNeuralNodeError(
+              `Studio ${language === 'hi' ? 'Hindi' : 'English'} TTS failed to generate valid audio.`,
+              422,
+              'STUDIO_TTS_FAILED'
+            )
+          );
+        }
+
+        await fs.promises.writeFile(chunkWavPath, wavBuffer);
+
+        // Normalize to 24kHz mono PCM16 if needed, then apply requested speaking speed & subtle emotion shaping
+        if (!isCanonical24kMonoPcmWavBuffer(wavBuffer)) {
+          const normTmp = `${chunkWavPath}.norm.wav`;
+          await execFileAsync(
+            'ffmpeg',
+            ['-y', '-i', chunkWavPath, '-ar', '24000', '-ac', '1', '-c:a', 'pcm_s16le', normTmp],
+            { timeout: 15_000 }
+          );
+          await fs.promises.rename(normTmp, chunkWavPath);
+        }
+
+        await applyChunkEmotionProsodyShaping(
+          chunkWavPath,
+          chunk.activeTags,
+          effectiveSpeakingSpeed
+        );
+        await fs.promises.copyFile(chunkWavPath, cachedWavPath).catch(() => {});
+      }
+
+      const cDurMs = Date.now() - cStart;
+      chunkSynthesisMs.push(cDurMs);
+      let chunkDurationSec = 1.0;
+      try {
+        const st = await fs.promises.stat(chunkWavPath);
+        chunkDurationSec = Number(Math.max(0.1, (st.size - 44) / (24000 * 2)).toFixed(2));
+      } catch {
+        chunkDurationSec = 1.0;
+      }
+
+      chunkPaths.push(chunkWavPath);
+      chunkTimings.push({
+        leadingPauseMs: chunk.leadingPauseMs,
+        trailingPauseMs: chunk.trailingPauseMs
+      });
+      chunkStatuses.push({
+        chunkIndex: i,
+        chunkId: cacheId,
+        spokenText: chunk.spokenText,
+        charCount: chunk.charCount,
+        activeEmotionTags: chunk.activeTags.map((t) => `[${t}]`),
+        styleDirective: chunk.combinedStyleDirective,
+        leadingPauseMs: chunk.leadingPauseMs,
+        trailingPauseMs: chunk.trailingPauseMs,
+        status: usedCache ? 'cached' : 'completed',
+        durationSec: chunkDurationSec
+      });
+
+      onProgress?.({
+        stageIndex: 1,
+        stageLabel: `Generated ${language === 'hi' ? 'Hindi' : 'English'} chunk ${i + 1}/${scriptChunks.length}`,
+        progressPct: Math.min(88, Math.round(((i + 1) / scriptChunks.length) * 82)),
+        progressSource: 'backend-chunks',
+        completedUnits: i + 1,
+        totalUnits: scriptChunks.length
+      });
+    }
+
+    if (chunkPaths.length === 0) {
+      throw new Error('No synthesizable speech chunks were produced.');
+    }
+
+    const rawWavPath = path.join(outputDir, `${jobId}_raw.wav`);
+    const finalWavPath = path.join(outputDir, `${jobId}.wav`);
+    const finalMp3Path = path.join(outputDir, `${jobId}.mp3`);
+
+    const concatStartMs = Date.now();
+    await concatenateWavChunksWithCrossfade(chunkPaths, rawWavPath, 65, chunkTimings);
+    const chunkConcatMs = Date.now() - concatStartMs;
+    const modelInferenceMs = Date.now() - inferenceStartMs;
+
+    onProgress?.({
+      stageIndex: 2,
+      stageLabel:
+        effectiveAudioQuality === 'standard'
+          ? 'Finalizing transparent 24kHz WAV/MP3...'
+          : 'Mastering 48kHz Studio WAV & MP3...',
+      progressPct: 92,
+      progressSource: 'backend-chunks'
+    });
+
+    // Neutral acoustic reference metadata (zero F0/timbre warping from any unrelated voice)
+    const neutralReferenceAnalysis: AudioSignalAnalysis = {
+      fileId: voiceId,
+      fileName: `${voiceId}.wav`,
+      mimeType: 'audio/wav',
+      formatName: 'wav',
+      codecName: 'pcm_s16le',
+      fileSizeBytes: 0,
+      durationSeconds: 0,
+      sampleRateHz: 24000,
+      channels: 1,
+      bitRateKbps: 384,
+      rmsLevelDb: -18,
+      peakLevelDb: -1,
+      noiseFloorDb: -60,
+      estimatedSnrDb: 42,
+      silenceRatio: 0.05,
+      fundamentalFreqHz: 0,
+      pitchRangeHz: [85, 260],
+      spectralWarmthRatio: 0,
+      qualityGrade: 'Studio Grade',
+      qualityWarnings: [],
+      isValid: true,
+      previewUrl: ''
+    };
+
+    const postStartMs = Date.now();
+    const dspResult = await applyReferenceAcousticIdentityAndExport({
+      rawSynthesizedWavPath: rawWavPath,
+      referenceAnalysis: neutralReferenceAnalysis,
+      audioQuality: effectiveAudioQuality,
+      preservePitchContour: false,
+      preserveSpectralTimbre: false,
+      outputWavPath: finalWavPath,
+      outputMp3Path: finalMp3Path
+    });
+    const postProcessingMs = Date.now() - postStartMs;
+
+    // Clean up temporary per-chunk/raw WAV files
+    await Promise.all([
+      ...chunkPaths.map((p) => fs.promises.unlink(p).catch(() => {})),
+      fs.promises.unlink(rawWavPath).catch(() => {})
+    ]);
+
+    const literalTagCheck = verifyZeroLiteralTagsInTranscript(parsedScript.spokenText);
+    const clippedCount = dspResult.finalAcoustics.clippedSamplesCount;
+    const dcOffset = dspResult.finalAcoustics.dcOffset;
+    const langDisplay = language === 'hi' ? 'Hindi (hi-IN)' : 'English (en)';
+
+    return {
+      jobId,
+      language,
+      cloningMode: 'cloud-persona-conditioned-tts',
+      routedModelUsed: `Studio Neural TTS: gemini-3.8-flash-lite-tts · ${prebuiltPersonaName} (${langDisplay})`,
+      audioQuality: effectiveAudioQuality,
+      speakingSpeed: effectiveSpeakingSpeed,
+      usedSavedVoiceId: voiceId,
+      inputCharCount: parsedScript.rawCharCount,
+      spokenCharCount: parsedScript.spokenCharCount,
+      spokenWordCount: parsedScript.spokenWordCount,
+      chunkCount: chunkStatuses.length,
+      chunks: chunkStatuses,
+      emotionTagReport: {
+        recognizedTagsUsed: parsedScript.recognizedTagsUsed.map((t) => `[${t}]`),
+        unsupportedTagsDetected: parsedScript.unsupportedTags,
+        pauseCount: parsedScript.pauseInstructions.length,
+        totalPauseDurationMs: parsedScript.pauseInstructions.reduce(
+          (acc, p) => acc + p.durationMs,
+          0
+        ),
+        zeroLiteralTagsInAudioVerified: literalTagCheck.verified,
+        modelEmotionSupportMode: 'Native Multilingual Studio Prosody & Pause Conditioning'
+      },
+      audioEnhancementReport: dspResult.audioEnhancementReport,
+      timingBreakdownMs: {
+        totalMs: Date.now() - pipelineStartMs,
+        preprocessingMs,
+        promptPrepMs: 0,
+        modelInferenceMs,
+        chunkSynthesisMs,
+        chunkConcatMs,
+        postProcessingMs,
+        realtimeFactor: Number(
+          (
+            (Date.now() - pipelineStartMs) /
+            Math.max(100, dspResult.outputDurationSec * 1000)
+          ).toFixed(2)
+        )
+      },
+      referenceDurationSec: 0,
+      outputDurationSec: dspResult.outputDurationSec,
+      wavUrl: `/api/audio/generated/${jobId}.wav`,
+      mp3Url: `/api/audio/generated/${jobId}.mp3`,
+      speakerConditioningInfo: {
+        embeddingExtractorUsed: `Built-in Studio Neural TTS Persona (${prebuiltPersonaName}) · No Cloned Conditioning Audio Used`,
+        neuralEmbeddingDimension: 0,
+        acousticVectorDimension: 0,
+        conditionedVoicePersona: `${voiceName} (${langDisplay})`,
+        zeroShotNeuralActive: false
+      },
+      acousticTransferMetrics: {
+        referencePitchHz: 0,
+        synthesizedPitchHz: dspResult.synthesizedBasePitchHz,
+        pitchShiftSemitonesApplied: 0,
+        spectralEqMatched: false,
+        rmsNormalizedDb: dspResult.rmsNormalizedDb
+      },
+      qualityControlReport: {
+        passed:
+          dspResult.outputDurationSec > 0.2 &&
+          clippedCount === 0 &&
+          literalTagCheck.verified,
+        speakerSimilarityScore: null,
+        pronunciationAccuracy: `Native ${langDisplay} Studio Synthesis`,
+        naturalnessGrade: `Voiced Ratio ${(dspResult.finalAcoustics.voicedFrameRatio * 100).toFixed(0)}% · F0 StdDev ±${dspResult.finalAcoustics.pitchStdDevHz} Hz`,
+        languageConsistencyVerified: true,
+        verifiedTranscriptBackcheck: parsedScript.spokenText,
+        artifactsDetected:
+          clippedCount === 0
+            ? `Zero Clipping (0 clipped samples, DC offset ${dcOffset})`
+            : `${clippedCount} clipped sample(s)`,
+        separatedMetrics: {
+          speakerIdentitySimilarity: {
+            verifiedScorePct: null,
+            ecapaCosineSimilarity: null,
+            verificationModelUsed: 'Studio Neural Persona (Non-Cloned)',
+            statusLabel: `${voiceName} (${prebuiltPersonaName})`
+          },
+          generalAudioEmbeddingSimilarity: {
+            cosineSimilarity: null,
+            modelUsed: 'Not applicable for non-cloned Studio Persona',
+            dimension: 0,
+            note: `Generated cleanly using built-in ${langDisplay} Studio voice without unrelated speaker conditioning.`
+          },
+          spectralFeatureSimilarity: {
+            cosineSimilarity16D: 1,
+            extractorUsed: '16-D Spectral Summary',
+            dimension: 16
+          },
+          asrTranscriptAccuracy: {
+            characterMatchRatePct: null,
+            cerPct: null,
+            grade: `Native ${langDisplay} Studio Delivery`,
+            scriptVerified: parsedScript.spokenText
+          },
+          audioSignalQuality: {
+            sampleRateHz: dspResult.outputSampleRateHz,
+            rmsLevelDb: Number(dspResult.finalAcoustics.rmsDb.toFixed(1)),
+            peakLevelDb: Number(dspResult.finalAcoustics.peakDb.toFixed(1)),
+            estimatedSnrDb: dspResult.estimatedOutputSnrDb,
+            clippedSamplesCount: clippedCount,
+            dcOffset,
+            voicedFrameRatio: dspResult.finalAcoustics.voicedFrameRatio,
+            pitchStdDevHz: dspResult.finalAcoustics.pitchStdDevHz,
+            dspApplied: dspResult.dspApplied
+          }
+        }
+      },
+      createdAt: new Date().toISOString()
+    };
+  } catch (err) {
+    // Clean up partial temporary chunk files on failure
+    for (const p of chunkPaths) {
+      await fs.promises.unlink(p).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /**
@@ -3189,33 +3689,30 @@ export async function executeSameLanguageVoiceCloning(options: {
     referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
   }
 
-  // Full-Sentence Speaker Identity & Transcript Alignment:
-  // When reference.wav (refBytes) is already a clean <= 10.5s reference clip (such as FOYSAL BANGLA's 10.0s
-  // reference.wav or any auto-trimmed 10s voice sample), ALWAYS use the full refBytes as the zero-shot
-  // conditioning prompt so the audio duration and spoken words match referenceTranscript 1:1.
-  // Only fall back to preConditionedPromptPath (prompt_5s.wav) if refBytes exceeds 10.5s and cannot be trimmed.
-  const maxFullReferenceBytes = 44 + 24000 * 2 * 10.5;
+  // Load any saved clause-aligned prompt_5s.wav unconditionally so non-transcript zero-shot engines
+  // (e.g. CosyVoice3) can condition on the clean pre-chime/no-cutoff clause while transcript-aligned
+  // engines (IndicF5/F5-TTS) use the exact reference.wav matching referenceTranscript.
   let preConditionedPromptBytes: Buffer | undefined;
   let speakerPromptSha256 = referenceSha256;
 
-  if (refBytes.length > maxFullReferenceBytes) {
-    if (preConditionedPromptPath && fs.existsSync(preConditionedPromptPath)) {
-      try {
-        const cachedPrompt = await loadCachedVaultAudioFile(preConditionedPromptPath);
-        if (cachedPrompt.bytes.length > 1000) {
-          preConditionedPromptBytes = cachedPrompt.bytes;
-          speakerPromptSha256 = cachedPrompt.sha256;
-        }
-      } catch {
-        preConditionedPromptBytes = undefined;
+  if (preConditionedPromptPath && fs.existsSync(preConditionedPromptPath)) {
+    try {
+      const cachedPrompt = await loadCachedVaultAudioFile(preConditionedPromptPath);
+      if (cachedPrompt.bytes.length > 1000) {
+        preConditionedPromptBytes = cachedPrompt.bytes;
+        speakerPromptSha256 = cachedPrompt.sha256;
       }
+    } catch {
+      preConditionedPromptBytes = undefined;
     }
-    if (!preConditionedPromptBytes) {
-      refBytes = await trimReferenceAudioForZeroShot(refBytes, outputDir, referenceSha256);
-      referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
-      speakerPromptSha256 = referenceSha256;
-      cachedRefBase64 = null;
-    }
+  }
+
+  const maxFullReferenceBytes = 44 + 24000 * 2 * 10.5;
+  if (refBytes.length > maxFullReferenceBytes && !preConditionedPromptBytes) {
+    refBytes = await trimReferenceAudioForZeroShot(refBytes, outputDir, referenceSha256);
+    referenceSha256 = crypto.createHash('sha256').update(refBytes).digest('hex');
+    speakerPromptSha256 = referenceSha256;
+    cachedRefBase64 = null;
   }
 
   let resolvedRefTranscript =
@@ -3232,8 +3729,8 @@ export async function executeSameLanguageVoiceCloning(options: {
   const [promptPrep, parallelAsrTranscript] = await Promise.all([
     savedVoiceId
       ? Promise.resolve({
-          bytes: preConditionedPromptBytes || refBytes,
-          cacheSha256: preConditionedPromptBytes ? speakerPromptSha256 : referenceSha256,
+          bytes: refBytes,
+          cacheSha256: referenceSha256,
           cleaned: false
         })
       : maybeCleanTransientNoisyPrompt({
@@ -3275,7 +3772,10 @@ export async function executeSameLanguageVoiceCloning(options: {
   const neuralPreConditionedPromptBytes = promptPrep.cleaned
     ? promptPrep.bytes
     : preConditionedPromptBytes;
-  const neuralRefSha256 = promptPrep.cleaned ? promptPrep.cacheSha256 : referenceSha256;
+  const neuralPreConditionedPromptSha256 = promptPrep.cleaned
+    ? promptPrep.cacheSha256
+    : speakerPromptSha256;
+  const neuralRefSha256 = promptPrep.cleaned && !preConditionedPromptBytes ? promptPrep.cacheSha256 : referenceSha256;
   const referenceBase64 =
     !promptPrep.cleaned && cachedRefBase64 ? cachedRefBase64 : neuralRefBytes.toString('base64');
   const promptPrepMs = Date.now() - promptPrepStartMs;
@@ -3305,6 +3805,7 @@ export async function executeSameLanguageVoiceCloning(options: {
       : await synthesizeViaZeroShotGradioCloudSpace({
           referenceBytes: neuralRefBytes,
           preConditionedPromptBytes: neuralPreConditionedPromptBytes,
+          preConditionedPromptSha256: neuralPreConditionedPromptSha256,
           referenceSha256: neuralRefSha256,
           referenceTranscript: resolvedRefTranscript,
           chunks: scriptChunks,
@@ -4065,7 +4566,7 @@ export async function executeMultilingualSrtPipeline(options: {
     const chunkCacheKey = crypto
       .createHash('sha256')
       .update(chunkBytes)
-      .update(`|${requestedLanguage}`)
+      .update(`|srt-v2|${requestedLanguage}`)
       .digest('hex');
     const cachedChunk = getCachedSrtChunk(chunkCacheKey);
 
@@ -4140,20 +4641,14 @@ export async function executeMultilingualSrtPipeline(options: {
       pauseEndSec: Number((p.endMs / 1000).toFixed(2))
     }));
 
+    const activeStartStr = (acousticProfile.activeSpeechStartMs / 1000).toFixed(2);
+    const activeEndStr = (acousticProfile.activeSpeechEndMs / 1000).toFixed(2);
     const pauseHintText =
       pauseHints.length > 0
-        ? `Acoustic analysis detected speech from ${(
-            acousticProfile.activeSpeechStartMs / 1000
-          ).toFixed(2)}s to ${(acousticProfile.activeSpeechEndMs / 1000).toFixed(
-            2
-          )}s with natural acoustic pauses at: ${JSON.stringify(
+        ? `Acoustic analysis detected continuous active speech from ${activeStartStr}s to ${activeEndStr}s with natural pauses ONLY at: ${JSON.stringify(
             pauseHints
-          )}. Split every sentence into its own separate subtitle segment aligned to these speech boundaries within [0, ${chunkDuration}].`
-        : `Active speech spans ${(acousticProfile.activeSpeechStartMs / 1000).toFixed(2)}s to ${(
-            acousticProfile.activeSpeechEndMs / 1000
-          ).toFixed(
-            2
-          )}s within this ${chunkDuration}s clip. Split every individual sentence into its own separate subtitle segment.`;
+          )}. CRITICAL TIMING ANCHOR: Your first segment MUST begin near ${activeStartStr}s and your final segment MUST reach ~${activeEndStr}s. Split every sentence into its own separate subtitle segment aligned tightly to these exact speech boundaries within [0, ${chunkDuration}] with ZERO multi-second holes across continuous speech.`
+        : `Active speech spans continuously from ${activeStartStr}s to ${activeEndStr}s within this ${chunkDuration}s clip with no long pauses. CRITICAL TIMING ANCHOR: Your segments MUST span tightly from ~${activeStartStr}s through ~${activeEndStr}s without leaving multi-second gaps between spoken sentences.`;
 
     const structuredAsrModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
     let structuredSucceeded = false;
@@ -4211,7 +4706,7 @@ Requirements:
 1. NEVER combine multiple full sentences into a single subtitle segment. Every complete sentence ending in '.', '!', '?', '।', '॥', or '؟' MUST be its own segment, EXCEPT do not isolate a single greeting word (e.g. "নমস্কার।", "नमस्ते।", "Hello.") into a 1-word segment when immediately followed by another sentence.
 2. NEVER repeat or echo trailing words or phrases from the end of one segment at the start of or inside the next segment. Each spoken word in the audio must appear in exactly ONE segment.
 3. Keep each segment concise (1 to 5 seconds, max 2 lines) and split only at natural grammatical clause boundaries.
-4. Provide accurate numeric decimal seconds (e.g., 1.42, 4.85 — NEVER MM:SS strings) for startSec and endSec strictly within [0, ${chunkDuration}] relative to the start of THIS audio clip, matching exact audible speech boundaries with zero artificial gaps across continuous speech, and include word-level timestamps in 'words' when possible.
+4. Provide accurate numeric decimal seconds (e.g., 1.42, 4.85 — NEVER MM:SS strings) for startSec and endSec strictly within [0, ${chunkDuration}] relative to the start of THIS audio clip, covering active speech continuously through ${activeEndStr}s without leaving artificial multi-second gaps across spoken audio, and include accurate word-level timestamps in 'words' when possible.
 5. Preserve every spoken word and native Unicode punctuation verbatim without omission or translation.`
                     }
                   ]

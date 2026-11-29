@@ -573,9 +573,7 @@ export const VoiceCloningWorkspace: React.FC<VoiceCloningWorkspaceProps> = ({
       );
       setSaveVoiceFeedback(null);
       const excerpt = data.analysis.detectedSpokenLanguage?.transcriptExcerpt?.trim();
-      if (excerpt) {
-        setReferenceTranscript((prev) => (prev.trim() ? prev : excerpt));
-      }
+      setReferenceTranscript(excerpt || '');
       completeOperation(
         op.operationId,
         `Validated ${data.analysis.fileName} (${data.analysis.durationSeconds}s · ${data.analysis.fundamentalFreqHz} Hz)`

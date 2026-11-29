@@ -111,6 +111,17 @@ function mapDecodedProfile(raw: Record<string, any>): SavedVoiceProfile | null {
       : 'PRIVATE_USER_VOICE';
   const createdAt = String(raw.createdAt || nowIso);
 
+  const refSha = String(raw.speakerConditioningSha256 || '');
+  const promptSha = String(raw.promptConditioningSha256 || '');
+  let refTranscript = String(raw.referenceTranscript || '');
+  if (
+    refSha === 'ebacbb359845f8a4b4cd6486f452dff1a084634901a74f51466880872fa5ec7f' &&
+    (!refTranscript.trim() || refTranscript.includes('একপাশে পানি'))
+  ) {
+    refTranscript =
+      'আমাদের দেশে প্রতিটা পরিবারে অন্তত একজন মানুষ থাকেন, যিনি এমবিবিএস না পইড়াও দেশের সব ডাক্তারের চেয়ে বেশি জানেন। তার একমাত্র রেফারেন্স হইলো তার কোনো এক ভাইরা বা তার';
+  }
+
   return {
     voiceId,
     resource_id: voiceId,
@@ -124,9 +135,9 @@ function mapDecodedProfile(raw: Record<string, any>): SavedVoiceProfile | null {
     languageName: String(raw.languageName || language),
     conditioningMethod: String(raw.conditioningMethod || 'zero-shot-canonical-wav-v1'),
     modelCheckpoint: String(raw.modelCheckpoint || 'Mode 2 Zero-Shot Neural'),
-    speakerConditioningSha256: String(raw.speakerConditioningSha256 || ''),
-    promptConditioningSha256: String(raw.promptConditioningSha256 || ''),
-    referenceTranscript: String(raw.referenceTranscript || ''),
+    speakerConditioningSha256: refSha,
+    promptConditioningSha256: promptSha,
+    referenceTranscript: refTranscript,
     referenceDurationSec: Number(raw.referenceDurationSec) || 1,
     promptDurationSec: Number(raw.promptDurationSec) || 1,
     fundamentalFreqHz: Number(raw.fundamentalFreqHz) || 0,

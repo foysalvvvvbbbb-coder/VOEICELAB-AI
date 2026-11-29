@@ -25,6 +25,7 @@ import {
   UserCheck,
   Users,
   UserX,
+  Volume2,
   XCircle
 } from 'lucide-react';
 import {
@@ -38,9 +39,12 @@ import {
   type PaymentSettingsData,
   type TokenPackageData
 } from '../contexts/FirebaseAuthContext';
+import type { TtsCharacterVoice } from '../types/voicelab';
+import { buildAuthenticatedMediaUrl, fetchApiJson } from '../utils/apiClient';
 
 type AdminSectionId =
   | 'overview'
+  | 'voices'
   | 'users'
   | 'features'
   | 'plans'
@@ -110,6 +114,7 @@ const OwnerAdminConsole: React.FC<OwnerAdminConsoleProps> = ({
   onSignOut
 }) => {
   const {
+    user,
     fetchAdminOverview,
     saveAdminGovernance,
     saveAdminFeatures,
@@ -161,6 +166,28 @@ const OwnerAdminConsole: React.FC<OwnerAdminConsoleProps> = ({
   const [entSrt, setEntSrt] = useState(true);
   const [entBundle, setEntBundle] = useState(false);
 
+  // Admin Voice Management state (Original Reference Audio isolated from TTS outputs)
+  const [adminVoices, setAdminVoices] = useState<TtsCharacterVoice[]>([]);
+  const [adminDefaultVoiceId, setAdminDefaultVoiceId] = useState<string>('');
+
+  const loadAdminVoices = useCallback(async () => {
+    try {
+      const headers: Record<string, string> = {};
+      if (user) {
+        const token = await user.getIdToken().catch(() => null);
+        if (token) headers.Authorization = `Bearer ${token}`;
+      }
+      const res = await fetchApiJson<{
+        characterVoices: TtsCharacterVoice[];
+        defaultCharacterVoiceId: string;
+      }>('/api/tts/character-voices', { method: 'GET', headers });
+      setAdminVoices(Array.isArray(res.characterVoices) ? res.characterVoices : []);
+      setAdminDefaultVoiceId(res.defaultCharacterVoiceId || '');
+    } catch {
+      // Keep existing state on transient error
+    }
+  }, [user]);
+
   const loadOverview = useCallback(async () => {
     setLoading(true);
     try {
@@ -173,6 +200,7 @@ const OwnerAdminConsole: React.FC<OwnerAdminConsoleProps> = ({
       setPaymentForm(data.paymentSettings);
       setOrgNameForm(data.ownership.organizationName || 'VoiceLab AI');
       setOwnershipLockedForm(data.ownership.ownershipLocked);
+      await loadAdminVoices();
     } catch (err: any) {
       setBanner({
         type: 'error',
@@ -181,7 +209,7 @@ const OwnerAdminConsole: React.FC<OwnerAdminConsoleProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [fetchAdminOverview]);
+  }, [fetchAdminOverview, loadAdminVoices]);
 
   useEffect(() => {
     void loadOverview();
@@ -211,6 +239,7 @@ const OwnerAdminConsole: React.FC<OwnerAdminConsoleProps> = ({
     badge?: number;
   }> = [
     { id: 'overview', label: 'Overview', icon: Activity },
+    { id: 'voices', label: 'Voice Management', icon: Volume2 },
     { id: 'users', label: 'Users', icon: Users },
     { id: 'features', label: 'Premium Features', icon: Sliders },
     { id: 'plans', label: 'Plans & Pricing', icon: Layers },
@@ -1740,6 +1769,159 @@ const OwnerAdminConsole: React.FC<OwnerAdminConsoleProps> = ({
                   </div>
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* 10. Admin Voice Management (Protected Original Reference Audio Vault) */}
+          {section === 'voices' && (
+            <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Volume2 className="w-4 h-4 text-[#42D9A0]" />
+                    <h2 className="text-sm font-bold text-[#F4F8F5]">
+                      Admin Voice Management ({adminVoices.length})
+                    </h2>
+                  </div>
+                  <p className="text-xs text-[#A2B5AA] mt-0.5">
+                    Inspect protected Original Reference Audio conditioning files (Owner-only) and manage Public Character Voice visibility. Ordinary users can synthesize speech with public characters but cannot access original reference files.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadAdminVoices()}
+                  className="px-3 py-1.5 rounded-xl bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-medium text-[#F4F8F5] flex items-center gap-1.5 cursor-pointer self-start"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#42D9A0]" />
+                  <span>Refresh Voices</span>
+                </button>
+              </div>
+
+              {adminVoices.length === 0 ? (
+                <div className="text-xs text-[#A2B5AA]">
+                  No conditioned character voices found on server storage.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {adminVoices.map((voice) => {
+                    const isDef = voice.voiceId === adminDefaultVoiceId || voice.isDefault;
+                    return (
+                      <div
+                        key={voice.voiceId}
+                        className="rounded-xl bg-[#0B1512] border border-[#19352A] p-4 space-y-3 text-xs"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-sm font-bold text-[#F4F8F5]">
+                                {voice.name}
+                              </span>
+                              {isDef && (
+                                <span className="px-2 py-0.5 rounded bg-[#16A36A] text-[10px] font-bold uppercase text-[#F4F8F5]">
+                                  Default Character
+                                </span>
+                              )}
+                              <span className="px-2 py-0.5 rounded bg-[#12231D] border border-[#16A36A]/40 text-[10px] font-mono text-[#42D9A0]">
+                                {voice.visibility}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[#A2B5AA] font-mono">
+                              {voice.isBuiltinStudioVoice
+                                ? `ID: ${voice.voiceId} · ${voice.languageName} · ${voice.modelCheckpoint}`
+                                : `ID: ${voice.voiceId} · ${voice.languageName} · F0 ${voice.fundamentalFreqHz} Hz · ${voice.referenceDurationSec}s ref · SHA256: ${voice.speakerConditioningSha256.slice(0, 14)}`}
+                            </div>
+                          </div>
+
+                          {voice.isProtectedAdminVoice && (
+                            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                              {!isDef && (
+                                <button
+                                  type="button"
+                                  disabled={busy === `def-${voice.voiceId}`}
+                                  onClick={() =>
+                                    void runAction(
+                                      `def-${voice.voiceId}`,
+                                      async () => {
+                                        const headers: Record<string, string> = {
+                                          'Content-Type': 'application/json'
+                                        };
+                                        if (user) {
+                                          const tok = await user.getIdToken().catch(() => null);
+                                          if (tok) headers.Authorization = `Bearer ${tok}`;
+                                        }
+                                        await fetchApiJson('/api/tts/default-character-voice', {
+                                          method: 'POST',
+                                          headers,
+                                          body: JSON.stringify({ voiceId: voice.voiceId })
+                                        });
+                                      },
+                                      `Set "${voice.name}" as Default Character Voice.`
+                                    )
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 text-[11px] font-semibold text-[#F4F8F5] cursor-pointer"
+                                >
+                                  Set Default
+                                </button>
+                              )}
+                              {!isDef && (
+                                <button
+                                  type="button"
+                                  disabled={busy === `vis-${voice.voiceId}`}
+                                  onClick={() =>
+                                    void runAction(
+                                      `vis-${voice.voiceId}`,
+                                      async () => {
+                                        const headers: Record<string, string> = {
+                                          'Content-Type': 'application/json'
+                                        };
+                                        if (user) {
+                                          const tok = await user.getIdToken().catch(() => null);
+                                          if (tok) headers.Authorization = `Bearer ${tok}`;
+                                        }
+                                        const act = voice.isPublicCharacter ? 'unpublish' : 'publish';
+                                        await fetchApiJson(
+                                          `/api/admin/voices/${encodeURIComponent(voice.voiceId)}/${act}`,
+                                          { method: 'POST', headers }
+                                        );
+                                      },
+                                      voice.isPublicCharacter
+                                        ? `Moved "${voice.name}" to Private.`
+                                        : `Published "${voice.name}" as Public Character Voice.`
+                                    )
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#19352A] text-[11px] font-semibold text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer"
+                                >
+                                  {voice.isPublicCharacter ? 'Unpublish' : 'Publish'}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {voice.canPreviewReferenceAudio && voice.previewUrl && (
+                          <div className="rounded-lg bg-[#12231D] border border-[#19352A] p-3 space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="font-semibold text-[#F4F8F5]">
+                                Original Reference Audio ({voice.name})
+                              </span>
+                              <span className="font-mono text-[#A2B5AA]">
+                                Owner-Only · Never in Recent Audios
+                              </span>
+                            </div>
+                            <audio
+                              controls
+                              preload="none"
+                              controlsList="nodownload"
+                              src={buildAuthenticatedMediaUrl(voice.previewUrl) || undefined}
+                              className="w-full h-9 rounded-lg"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>

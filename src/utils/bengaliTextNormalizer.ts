@@ -406,7 +406,35 @@ const ENGLISH_WORD_TO_BENGALI_PHONETIC: Record<string, string> = {
   subhanallah: 'সুবহানাল্লাহ',
   assalamu: 'আসসালামু',
   alaikum: 'আলাইকুম',
-  ai4bharat: 'এ আই ফোর ভারত'
+  ai4bharat: 'এ আই ফোর ভারত',
+  office: 'অফিস',
+  meeting: 'মিটিং',
+  report: 'রিপোর্ট',
+  client: 'ক্লায়েন্ট',
+  busy: 'বিজি',
+  ready: 'রেডি',
+  actually: 'অ্যাকচুয়ালি',
+  basically: 'বেসিক্যালি',
+  serious: 'সিরিয়াস',
+  normal: 'নরমাল',
+  simple: 'সিম্পল',
+  perfect: 'পারফেক্ট',
+  important: 'ইম্পর্ট্যান্ট',
+  morning: 'মর্নিং',
+  evening: 'ইভিনিং',
+  night: 'নাইট',
+  call: 'কল',
+  schedule: 'শিডিউল',
+  deadline: 'ডেডলাইন',
+  present: 'প্রেজেন্ট',
+  presentation: 'প্রেজেন্টেশন',
+  feedback: 'ফিডব্যাক',
+  discussion: 'ডিসকাশন',
+  decision: 'ডিসিশন',
+  session: 'সেশন',
+  question: 'কোয়েশ্চন',
+  information: 'ইনফরমেশন',
+  version2: 'ভার্সন টু'
 };
 
 const LATIN_LETTER_NAMES_BN: Record<string, string> = {
@@ -554,6 +582,8 @@ function transliterateGenericEnglishWordToBengali(word: string): string {
   for (const [pattern, repl] of rules) {
     s = s.replace(pattern, repl);
   }
+  // Collapse accidental doubled English geminate consonants in generic transliteration (ff->ফ, ss->স, tt->ট, ll->ল)
+  s = s.replace(/([কগচজটডতদপবফভমরলসশহ])\1+/g, '$1');
   // Repair accidental kar without consonant host
   s = s
     .replace(/([আএিোুা-ৌ\s]|^)্যা/g, '$1অ্যা')
