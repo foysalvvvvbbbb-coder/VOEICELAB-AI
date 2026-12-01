@@ -21,6 +21,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Shield,
   SlidersHorizontal,
   Square,
   Trash2,
@@ -33,6 +34,7 @@ import type {
   DevAgentContextSummary,
   DevAgentConversation,
   DevModeSettings,
+  DevPendingToolApproval,
   DevProviderPublicSummary,
   DevTaskType,
   DevToolExecutionRecord,
@@ -188,6 +190,12 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
     Record<string, ProductionAiRevision>
   >({});
   const [resolvingRevId, setResolvingRevId] = useState<string | null>(null);
+
+  // Server-side Level 2 / Level 3 tool action approval tracking
+  const [resolvedToolApprovals, setResolvedToolApprovals] = useState<
+    Record<string, DevPendingToolApproval>
+  >({});
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
 
   // Universal File & Media Upload states
   const [attachments, setAttachments] = useState<LocalAttachmentItem[]>([]);
@@ -743,6 +751,44 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
     }
   };
 
+  const handleResolveToolApproval = async (
+    approval: DevPendingToolApproval,
+    action: 'approve' | 'reject'
+  ) => {
+    setResolvingApprovalId(approval.approvalId);
+    try {
+      const res = await fetchApiJson<{
+        approval: DevPendingToolApproval;
+        record?: DevToolExecutionRecord;
+      }>(
+        `/api/production-studio/dev/tool-approvals/${encodeURIComponent(approval.approvalId)}/${action}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        }
+      );
+      setResolvedToolApprovals((prev) => ({
+        ...prev,
+        [approval.approvalId]: res.approval
+      }));
+      await onRefreshState();
+      if (action === 'approve') {
+        if (res.approval.status === 'approved-executed') {
+          onNotify('ok', `Approved and executed ${approval.toolName}: ${res.approval.resultSummary || 'Success'}`);
+        } else {
+          onNotify('error', `Approved ${approval.toolName}, but execution returned error: ${res.approval.resultSummary || 'Failed'}`);
+        }
+      } else {
+        onNotify('ok', `Rejected tool action ${approval.toolName}.`);
+      }
+    } catch (err: any) {
+      onNotify('error', err?.message || `Failed to ${action} tool approval.`);
+    } finally {
+      setResolvingApprovalId(null);
+    }
+  };
+
   const handleValidateAndProposeCode = async (
     blockKey: string,
     language: string,
@@ -1236,6 +1282,90 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
                         <pre className="p-3 overflow-x-auto text-[11px] font-mono text-[#F4F8F5] max-h-60">
                           {blk.code}
                         </pre>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Server-Enforced Level 2 / Level 3 Pending Tool Action Approvals */}
+              {msg.pendingToolApprovals && msg.pendingToolApprovals.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  {msg.pendingToolApprovals.map((rawApproval) => {
+                    const approval =
+                      resolvedToolApprovals[rawApproval.approvalId] || rawApproval;
+                    const isPending = approval.status === 'pending';
+                    return (
+                      <div
+                        key={approval.approvalId}
+                        className="rounded-xl border border-amber-500/40 bg-[#12231D] p-3 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-[#F4F8F5] flex items-center gap-1.5">
+                            <Shield className="w-3.5 h-3.5 text-amber-400" />
+                            <span className="font-mono">{approval.toolName}</span>
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#0B1512] text-amber-300 border border-amber-600/40">
+                              {approval.tier === 'level3-sensitive' ? 'LEVEL 3' : 'LEVEL 2'}
+                            </span>
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#0B1512] ${
+                              approval.status === 'approved-executed'
+                                ? 'text-[#42D9A0]'
+                                : approval.status === 'rejected' ||
+                                    approval.status === 'execution-error'
+                                  ? 'text-red-300'
+                                  : 'text-amber-300'
+                            }`}
+                          >
+                            {approval.status}
+                          </span>
+                        </div>
+
+                        <div className="text-[11px] text-[#A2B5AA]">{approval.summary}</div>
+
+                        {approval.diffPreview && (
+                          <pre className="p-2.5 rounded-lg bg-[#0B1512] border border-[#19352A] text-[10px] font-mono text-[#F4F8F5] overflow-x-auto max-h-48">
+                            {approval.diffPreview}
+                          </pre>
+                        )}
+
+                        {approval.resultSummary && (
+                          <div className="text-[11px] font-mono text-[#42D9A0] bg-[#0B1512] border border-[#19352A] rounded-lg px-2.5 py-1.5">
+                            Result: {approval.resultSummary}
+                          </div>
+                        )}
+
+                        {isPending && (
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              disabled={resolvingApprovalId === approval.approvalId}
+                              onClick={() =>
+                                void handleResolveToolApproval(approval, 'approve')
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-[#16A36A] text-[#F4F8F5] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              {resolvingApprovalId === approval.approvalId ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5" />
+                              )}
+                              <span>Approve &amp; Execute</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={resolvingApprovalId === approval.approvalId}
+                              onClick={() =>
+                                void handleResolveToolApproval(approval, 'reject')
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#A2B5AA] hover:text-[#F4F8F5] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Reject</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })}

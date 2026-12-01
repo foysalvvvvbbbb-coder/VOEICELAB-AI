@@ -45,6 +45,10 @@ import {
 import { testAndDiscoverProviderModels } from './devProviderAdapters.ts';
 import { DevEndpointSecurityError } from './devSecretStore.ts';
 import {
+  approveAndExecutePendingToolApprovalForActor,
+  rejectPendingToolApprovalForActor
+} from './devToolRegistry.ts';
+import {
   deleteAgentUploadForActor,
   getAgentUploadsRootDir,
   getStoredAgentUploadForActor,
@@ -536,6 +540,37 @@ export function createProductionDevModeRouter(
           String(req.params.revisionId || '').trim()
         );
         res.status(200).type('application/json').json(result);
+      } catch (err) {
+        handleRouteError(res, err);
+      }
+    }
+  );
+
+  // 7b. Level 2 & Level 3 Server-Side Pending Tool Action Approval / Rejection
+  router.post(
+    '/tool-approvals/:approvalId/approve',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const approvalId = String(req.params.approvalId || '').trim();
+        const result = await approveAndExecutePendingToolApprovalForActor(actor, approvalId);
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        handleRouteError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/tool-approvals/:approvalId/reject',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const approvalId = String(req.params.approvalId || '').trim();
+        const approval = await rejectPendingToolApprovalForActor(actor, approvalId);
+        res.status(200).type('application/json').json({ approval });
       } catch (err) {
         handleRouteError(res, err);
       }

@@ -411,6 +411,8 @@ export const DevToolPermissionsPanel: React.FC<PermissionsPanelProps> = ({
   onRefreshState,
   onNotify
 }) => {
+  const [applyingPreset, setApplyingPreset] = useState(false);
+
   const handleChangePerm = async (tool: DevToolName, level: DevPermissionLevel) => {
     try {
       await fetchApiJson('/api/production-studio/dev/permissions', {
@@ -421,6 +423,42 @@ export const DevToolPermissionsPanel: React.FC<PermissionsPanelProps> = ({
       await onRefreshState();
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to update permission rule.');
+    }
+  };
+
+  const handleApplyTierPreset = async (mode: 'autonomous-l2' | 'ask-l2') => {
+    setApplyingPreset(true);
+    try {
+      const updates = permissions.map((r) => {
+        if (r.tier === 'level1-read-inspect') {
+          return { tool: r.tool, level: 'allow-approved' as DevPermissionLevel };
+        }
+        if (r.tier === 'level2-modify-execute') {
+          return {
+            tool: r.tool,
+            level: (mode === 'autonomous-l2'
+              ? 'allow-approved'
+              : 'ask-before-changes') as DevPermissionLevel
+          };
+        }
+        return { tool: r.tool, level: 'ask-before-changes' as DevPermissionLevel };
+      });
+      await fetchApiJson('/api/production-studio/dev/permissions', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ updates })
+      });
+      await onRefreshState();
+      onNotify(
+        'ok',
+        mode === 'autonomous-l2'
+          ? 'Autonomous Development Mode enabled: Level 1 & Level 2 tools can execute directly; Level 3 sensitive actions still require explicit per-action approval.'
+          : 'Standard Approval Mode enabled: Level 1 read tools run automatically; Level 2 & Level 3 changes queue for user approval.'
+      );
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Could not apply permission preset.');
+    } finally {
+      setApplyingPreset(false);
     }
   };
 
@@ -437,60 +475,149 @@ export const DevToolPermissionsPanel: React.FC<PermissionsPanelProps> = ({
     }
   };
 
+  const tierGroups: Array<{
+    tier: 'level1-read-inspect' | 'level2-modify-execute' | 'level3-sensitive';
+    title: string;
+    badge: string;
+    subtitle: string;
+    rules: DevToolPermissionRule[];
+  }> = [
+    {
+      tier: 'level1-read-inspect',
+      title: 'Level 1 — Read & Inspect (Default Allowed)',
+      badge: 'LEVEL 1 · SAFE READ',
+      subtitle:
+        'Repository Read, Workspace Filesystem Read, Uploaded Media & Error Log Inspection, and Hybrid Worker Status.',
+      rules: permissions.filter((r) => r.tier === 'level1-read-inspect' || (!r.tier && r.category === 'read'))
+    },
+    {
+      tier: 'level2-modify-execute',
+      title: 'Level 2 — Modify & Execute (Approval or Autonomous)',
+      badge: 'LEVEL 2 · WRITE & RUN',
+      subtitle:
+        'Workspace File Create/Write, Restricted Sandbox Terminal Command Execution, Build, Test, Studio Scene/Code Edits, and External MCP Calls.',
+      rules: permissions.filter(
+        (r) => r.tier === 'level2-modify-execute' || (!r.tier && (r.category === 'write' || r.category === 'external'))
+      )
+    },
+    {
+      tier: 'level3-sensitive',
+      title: 'Level 3 — Sensitive Operations (Mandatory Per-Action Approval)',
+      badge: 'LEVEL 3 · SENSITIVE',
+      subtitle:
+        'Destructive Scene/Layer Deletion and Sensitive System Operations. Server enforces separate user approval for every action.',
+      rules: permissions.filter((r) => r.tier === 'level3-sensitive' || (!r.tier && r.category === 'destructive'))
+    }
+  ];
+
   return (
     <div className="space-y-4">
-      <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h3 className="text-sm font-bold text-[#F4F8F5] flex items-center gap-2">
-            <Shield className="w-4 h-4 text-[#42D9A0]" />
-            <span>AI Agent Tool Permission Policy</span>
-          </h3>
-          <p className="text-xs text-[#A2B5AA] mt-0.5">
-            Control what the AI Agent can read, propose, or apply. Destructive deletions (scenes &amp; layers) always generate a review proposal requiring explicit user confirmation.
-          </p>
+      <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-[#F4F8F5] flex items-center gap-2">
+              <Shield className="w-4 h-4 text-[#42D9A0]" />
+              <span>Server-Enforced 3-Tier Agent Tool Permission Policy</span>
+            </h3>
+            <p className="text-xs text-[#A2B5AA] mt-0.5">
+              All permissions are enforced on the server before any tool runs. Secrets, .env files, and path traversal are unconditionally blocked.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs text-[#F4F8F5] cursor-pointer shrink-0 bg-[#0B1512] border border-[#19352A] px-3 py-2 rounded-xl">
+            <input
+              type="checkbox"
+              checked={settings.confirmDestructiveActions}
+              onChange={(e) => void handleToggleDestructiveConfirm(e.target.checked)}
+              className="accent-[#16A36A]"
+            />
+            <span>Enforce Destructive Confirmation</span>
+          </label>
         </div>
-        <label className="inline-flex items-center gap-2 text-xs text-[#F4F8F5] cursor-pointer shrink-0 bg-[#0B1512] border border-[#19352A] px-3 py-2 rounded-xl">
-          <input
-            type="checkbox"
-            checked={settings.confirmDestructiveActions}
-            onChange={(e) => void handleToggleDestructiveConfirm(e.target.checked)}
-            className="accent-[#16A36A]"
-          />
-          <span>Enforce Destructive Confirmation</span>
-        </label>
+
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#19352A]">
+          <span className="text-[11px] font-semibold text-[#A2B5AA]">Quick Mode Presets:</span>
+          <button
+            type="button"
+            disabled={applyingPreset}
+            onClick={() => void handleApplyTierPreset('ask-l2')}
+            className="px-3 py-1.5 rounded-xl bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
+          >
+            Standard Approval Mode (Level 1 Auto · Ask Before Level 2)
+          </button>
+          <button
+            type="button"
+            disabled={applyingPreset}
+            onClick={() => void handleApplyTierPreset('autonomous-l2')}
+            className="px-3 py-1.5 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
+          >
+            Enable Autonomous Level 2 (Allow File Write, Build, Test &amp; Sandbox Terminal)
+          </button>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-        {permissions.map((rule) => (
-          <div
-            key={rule.tool}
-            className="bg-[#12231D] border border-[#19352A] rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs"
-          >
-            <div className="min-w-0">
+      {tierGroups.map((group) => (
+        <div
+          key={group.tier}
+          className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 space-y-3"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#19352A] pb-2.5">
+            <div>
               <div className="flex items-center gap-2">
-                <span className="font-semibold text-[#F4F8F5]">{rule.label}</span>
-                {rule.category === 'destructive' && (
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                )}
+                <span className="text-xs font-bold text-[#F4F8F5]">{group.title}</span>
+                <span
+                  className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                    group.tier === 'level3-sensitive'
+                      ? 'bg-amber-950/40 border-amber-600/50 text-amber-300'
+                      : group.tier === 'level2-modify-execute'
+                        ? 'bg-[#0B1512] border-[#42D9A0]/50 text-[#42D9A0]'
+                        : 'bg-[#0B1512] border-[#19352A] text-[#A2B5AA]'
+                  }`}
+                >
+                  {group.badge}
+                </span>
               </div>
-              <div className="text-[11px] text-[#A2B5AA] mt-0.5">{rule.description}</div>
-              <div className="text-[10px] font-mono text-[#42D9A0]/80 mt-0.5">{rule.tool}</div>
+              <p className="text-[11px] text-[#A2B5AA] mt-0.5">{group.subtitle}</p>
             </div>
-            <select
-              value={rule.level}
-              onChange={(e) =>
-                void handleChangePerm(rule.tool, e.target.value as DevPermissionLevel)
-              }
-              className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] border border-[#19352A] text-xs text-[#F4F8F5] shrink-0"
-            >
-              <option value="read-only">Read-Only</option>
-              <option value="ask-before-changes">Ask Before Changes</option>
-              <option value="allow-approved">Allow Approved</option>
-              <option value="restricted">Restricted</option>
-            </select>
           </div>
-        ))}
-      </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {group.rules.map((rule) => {
+              const isLevel3 = group.tier === 'level3-sensitive' || rule.tier === 'level3-sensitive';
+              return (
+                <div
+                  key={rule.tool}
+                  className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-[#F4F8F5]">{rule.label}</span>
+                      {isLevel3 && (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[#A2B5AA] mt-0.5">{rule.description}</div>
+                    <div className="text-[10px] font-mono text-[#42D9A0]/80 mt-0.5">
+                      {rule.tool}
+                    </div>
+                  </div>
+                  <select
+                    value={rule.level}
+                    onChange={(e) =>
+                      void handleChangePerm(rule.tool, e.target.value as DevPermissionLevel)
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] text-xs text-[#F4F8F5] shrink-0"
+                  >
+                    <option value="read-only">Read-Only</option>
+                    <option value="ask-before-changes">Ask Before Changes</option>
+                    {!isLevel3 && <option value="allow-approved">Allow Approved</option>}
+                    <option value="restricted">Restricted</option>
+                  </select>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ))}
     </div>
   );
 };

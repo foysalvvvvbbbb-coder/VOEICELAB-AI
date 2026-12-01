@@ -12,7 +12,9 @@ import type {
   DevMcpServerUpdateInput,
   DevMcpToolDescriptor,
   DevModeSettings,
+  DevPendingToolApproval,
   DevPermissionLevel,
+  DevPermissionTier,
   DevProviderCreateInput,
   DevProviderPublicSummary,
   DevProviderUpdateInput,
@@ -110,165 +112,239 @@ interface ActorDevModeWorkspaceFile {
   mcpServers: StoredMcpServerRecord[];
   usage: DevUsageStats;
   toolHistory: DevToolExecutionRecord[];
+  toolApprovals: DevPendingToolApproval[];
   diagnostics: DevDiagnosticLogEntry[];
   conversations: DevAgentConversation[];
 }
 
 export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
+  // =========================================================================
+  // LEVEL 1 — Read & Inspect (Default: allow-approved)
+  // =========================================================================
+  {
+    tool: 'read_github_repo',
+    label: 'Read Approved GitHub Repository',
+    description:
+      'Level 1 (Read & Inspect): Read-only access to the approved public repository tree, directories, and source files (github.list_repository_files, github.read_file).',
+    category: 'read',
+    tier: 'level1-read-inspect',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'read_workspace_filesystem',
+    label: 'Read Application Workspace Filesystem',
+    description:
+      'Level 1 (Read & Inspect): List and read application project files (filesystem.list, filesystem.read) with secret & .env protection.',
+    category: 'read',
+    tier: 'level1-read-inspect',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'analyze_uploaded_files',
+    label: 'Inspect & Analyze Uploaded Files & Media',
+    description:
+      'Level 1 (Read & Inspect): Analyze user-uploaded screenshots, PDFs, DOCX, source code, ZIP bundles, audio, short videos, and error logs (media.upload, media.inspect, media.analyze).',
+    category: 'read',
+    tier: 'level1-read-inspect',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
   {
     tool: 'read_project',
-    label: 'Read Project Metadata & Scenes',
-    description: 'Inspect scenes, timeline structure, subtitle summary, and studio settings.',
+    label: 'Read Studio Project Metadata & Scenes',
+    description:
+      'Level 1 (Read & Inspect): Inspect video project scenes, timeline structure, subtitle summary, and studio settings.',
     category: 'read',
+    tier: 'level1-read-inspect',
     level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'read_assets',
-    label: 'Read Project Assets',
-    description: 'List asset metadata (images, SVGs, audio, video, fonts, subtitles).',
+    label: 'Read Project & VoiceLab Assets',
+    description:
+      'Level 1 (Read & Inspect): List project asset metadata (images, SVGs, audio, video, fonts, subtitles) and owned VoiceLab TTS clips.',
     category: 'read',
+    tier: 'level1-read-inspect',
     level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'read_source_code',
-    label: 'Read Source Code',
-    description: 'Inspect HTML, CSS, JS, React/TSX, and SVG source files on demand.',
+    label: 'Read & Validate Studio Source Code',
+    description:
+      'Level 1 (Read & Inspect): Inspect and validate HTML, CSS, JS, React/TSX, and SVG source files on demand.',
     category: 'read',
+    tier: 'level1-read-inspect',
     level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
-    tool: 'read_github_repo',
-    label: 'Read Approved GitHub Repository',
+    tool: 'inspect_hybrid_workers',
+    label: 'Inspect Hybrid Workers & Render Queue',
     description:
-      'Read-only access to the approved public repository tree, directories, and source files (foysalvvvvbbbb-coder/VOEICELAB-AI).',
+      'Level 1 (Read & Inspect): Inspect connected Android, Computer, and Cloud Render Workers health, capabilities, and active render queue status.',
     category: 'read',
+    tier: 'level1-read-inspect',
     level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
+
+  // =========================================================================
+  // LEVEL 2 — Modify & Execute (Default: ask-before-changes; user can approve or enable allow-approved)
+  // =========================================================================
   {
-    tool: 'analyze_uploaded_files',
-    label: 'Inspect Uploaded Files & Media',
+    tool: 'write_workspace_filesystem',
+    label: 'Create & Edit Workspace Project Files',
     description:
-      'Analyze user-uploaded screenshots, documents, source code, ZIP bundles, audio, short videos, and error logs attached to the conversation.',
-    category: 'read',
-    level: 'allow-approved',
+      'Level 2 (Modify & Execute): Create new files and modify existing source code files in the application workspace (filesystem.create, filesystem.write).',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
-    tool: 'analyze_uploaded_files',
-    label: 'Inspect Uploaded Files & Media',
+    tool: 'execute_terminal_sandbox',
+    label: 'Execute Restricted Sandbox Terminal, Build & Test',
     description:
-      'Analyze user-uploaded screenshots, documents, source code, ZIP bundles, audio, short videos, and error logs attached to the conversation.',
-    category: 'read',
-    level: 'allow-approved',
+      'Level 2 (Modify & Execute): Run allowlisted terminal commands, TypeScript/Vite builds, and verification tests (terminal.execute, terminal.get_output, project.build, project.test).',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'create_scene',
     label: 'Create Scene',
-    description: 'Propose or insert new scenes into the active video project.',
+    description: 'Level 2 (Modify & Execute): Propose or insert new scenes into the active video project.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'edit_scene',
-    label: 'Edit Scene',
-    description: 'Modify scene title, background, duration, transitions, or notes.',
+    label: 'Edit Scene & Studio Code',
+    description: 'Level 2 (Modify & Execute): Modify scene title, background, duration, transitions, or studio code.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
-    tool: 'delete_scene',
-    label: 'Delete Scene',
-    description: 'Remove an existing scene from the project (requires explicit confirmation).',
-    category: 'destructive',
-    level: 'ask-before-changes',
-    requiresConfirmationWhenDestructive: true
-  },
-  {
     tool: 'create_layer',
     label: 'Create Layer',
-    description: 'Add text, shape, SVG, graphic, or animation layers to a scene.',
+    description: 'Level 2 (Modify & Execute): Add text, shape, SVG, graphic, or animation layers to a scene.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'edit_layer',
     label: 'Edit Layer',
-    description: 'Modify text content, typography, layout coordinates, styles, or opacity.',
+    description: 'Level 2 (Modify & Execute): Modify text content, typography, layout coordinates, styles, or opacity.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
-    tool: 'delete_layer',
-    label: 'Delete Layer',
-    description: 'Remove a layer from a scene (requires explicit confirmation).',
-    category: 'destructive',
-    level: 'ask-before-changes',
-    requiresConfirmationWhenDestructive: true
-  },
-  {
     tool: 'modify_timeline',
-    label: 'Modify Timeline',
-    description: 'Adjust tracks, clip timing, scene sequencing, FPS, or duration.',
+    label: 'Modify Timeline & Checkpoints',
+    description: 'Level 2 (Modify & Execute): Adjust tracks, clip timing, scene sequencing, FPS, or save version snapshots.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'edit_keyframes',
     label: 'Edit Keyframes & Animation',
-    description: 'Update animation easing presets, motion curves, or layer keyframes.',
+    description: 'Level 2 (Modify & Execute): Update animation easing presets, motion curves, or layer keyframes.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'import_assets',
     label: 'Import VoiceLab Audio / Assets',
-    description: 'Attach existing owned VoiceLab audio or SVG/text assets into the project.',
+    description: 'Level 2 (Modify & Execute): Attach existing owned VoiceLab audio or SVG/text assets into the project.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'modify_subtitles',
     label: 'Modify Subtitles',
-    description: 'Create, update, or style Bengali/English subtitle cues and presets.',
+    description: 'Level 2 (Modify & Execute): Create, update, or style Bengali/English subtitle cues and presets.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'modify_render_settings',
     label: 'Modify Render Settings',
-    description: 'Update aspect ratio, resolution, FPS, codec, or hybrid executor target.',
+    description: 'Level 2 (Modify & Execute): Update aspect ratio, resolution, FPS, codec, or hybrid executor target.',
     category: 'write',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'export_video',
-    label: 'Trigger Export / Manifest Action',
-    description: 'Prepare project validation, manifest export metadata, or render handoff.',
+    label: 'Prepare Export Manifest & Render Handoff',
+    description: 'Level 2 (Modify & Execute): Prepare project validation, export manifest metadata, or hybrid worker render handoff.',
     category: 'write',
-    level: 'read-only',
+    tier: 'level2-modify-execute',
+    level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'access_external_mcp',
-    label: 'Access External MCP Tools',
-    description: 'Allow AI agent to invoke tools on enabled external MCP servers.',
+    label: 'Access Connected External MCP Tools',
+    description: 'Level 2 (Modify & Execute): Allow AI agent to list and invoke tools on enabled external MCP servers (mcp.list_tools, mcp.call_tool).',
     category: 'external',
+    tier: 'level2-modify-execute',
     level: 'ask-before-changes',
     requiresConfirmationWhenDestructive: false
+  },
+
+  // =========================================================================
+  // LEVEL 3 — Sensitive Operations (Always requires separate approval per action)
+  // =========================================================================
+  {
+    tool: 'delete_scene',
+    label: 'Delete Scene (Destructive)',
+    description: 'Level 3 (Sensitive Operations): Remove an existing scene from the project (always requires explicit confirmation per action).',
+    category: 'destructive',
+    tier: 'level3-sensitive',
+    level: 'ask-before-changes',
+    requiresConfirmationWhenDestructive: true
+  },
+  {
+    tool: 'delete_layer',
+    label: 'Delete Layer (Destructive)',
+    description: 'Level 3 (Sensitive Operations): Remove a layer from a scene (always requires explicit confirmation per action).',
+    category: 'destructive',
+    tier: 'level3-sensitive',
+    level: 'ask-before-changes',
+    requiresConfirmationWhenDestructive: true
+  },
+  {
+    tool: 'sensitive_system_operations',
+    label: 'Sensitive & Destructive System Operations',
+    description:
+      'Level 3 (Sensitive Operations): File deletion, Git push/deployment preparation, or sensitive project resets (every action requires separate explicit user approval).',
+    category: 'destructive',
+    tier: 'level3-sensitive',
+    level: 'ask-before-changes',
+    requiresConfirmationWhenDestructive: true
   }
 ];
 
@@ -312,6 +388,7 @@ function createDefaultWorkspace(actorKey: string): ActorDevModeWorkspaceFile {
       byProvider: {}
     },
     toolHistory: [],
+    toolApprovals: [],
     diagnostics: [],
     conversations: []
   };
@@ -360,7 +437,14 @@ function readActorWorkspace(actor: CallerActorContext): ActorDevModeWorkspaceFil
     const defaults = createDefaultWorkspace(actorKey);
     const mergedPerms = DEFAULT_DEV_TOOL_PERMISSIONS.map((def) => {
       const existing = parsed.permissions?.find((p) => p.tool === def.tool);
-      return existing ? { ...def, level: existing.level } : { ...def };
+      // Level 3 Sensitive Operations always enforce ask-before-changes (or restricted) — never silent auto-run
+      const nextLevel: DevPermissionLevel =
+        def.tier === 'level3-sensitive' && existing?.level === 'allow-approved'
+          ? 'ask-before-changes'
+          : existing
+            ? existing.level
+            : def.level;
+      return { ...def, level: nextLevel };
     });
     return {
       ...defaults,
@@ -383,6 +467,7 @@ function readActorWorkspace(actor: CallerActorContext): ActorDevModeWorkspaceFil
         byProvider: { ...(parsed.usage?.byProvider || {}) }
       },
       toolHistory: Array.isArray(parsed.toolHistory) ? parsed.toolHistory : [],
+      toolApprovals: Array.isArray(parsed.toolApprovals) ? parsed.toolApprovals : [],
       diagnostics: Array.isArray(parsed.diagnostics) ? parsed.diagnostics : [],
       conversations: Array.isArray(parsed.conversations) ? parsed.conversations : []
     };
@@ -488,6 +573,7 @@ export function getDeveloperStateForActor(actor: CallerActorContext): DevDevelop
     mcpServers: ws.mcpServers.map(toMcpServerSummary),
     usage: ws.usage,
     toolHistory: ws.toolHistory,
+    toolApprovals: ws.toolApprovals,
     diagnostics: ws.diagnostics,
     conversations: ws.conversations
   };
@@ -959,7 +1045,12 @@ export async function updateToolPermissionsForActor(
       if (!validLevels.has(u.level)) continue;
       const target = ws.permissions.find((p) => p.tool === u.tool);
       if (target) {
-        target.level = u.level;
+        // Level 3 Sensitive Operations can never be set to silent allow-approved; enforce separate approval
+        if (target.tier === 'level3-sensitive' && u.level === 'allow-approved') {
+          target.level = 'ask-before-changes';
+        } else {
+          target.level = u.level;
+        }
       }
     }
     await writeActorWorkspace(ws);
@@ -979,10 +1070,103 @@ export function getToolPermissionForActor(
       label: tool,
       description: '',
       category: 'write',
+      tier: 'level2-modify-execute',
       level: 'ask-before-changes',
       requiresConfirmationWhenDestructive: false
     }
   );
+}
+
+export async function createPendingToolApprovalForActor(
+  actor: CallerActorContext,
+  input: {
+    conversationId: string;
+    projectId: string | null;
+    toolName: string;
+    permissionTool: DevToolName;
+    tier: DevPermissionTier;
+    summary: string;
+    args: Record<string, unknown>;
+    diffPreview?: string;
+  }
+): Promise<DevPendingToolApproval> {
+  return enqueueDevStore(async () => {
+    const ws = readActorWorkspace(actor);
+    const approval: DevPendingToolApproval = {
+      approvalId: `appr_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      conversationId: input.conversationId,
+      projectId: input.projectId,
+      toolName: input.toolName,
+      permissionTool: input.permissionTool,
+      tier: input.tier,
+      summary: input.summary,
+      args: input.args,
+      diffPreview: input.diffPreview,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      decidedAt: null
+    };
+    ws.toolApprovals = [approval, ...(ws.toolApprovals || [])].slice(0, 120);
+    await writeActorWorkspace(ws);
+    return approval;
+  });
+}
+
+export function getPendingToolApprovalForActor(
+  actor: CallerActorContext,
+  approvalId: string
+): DevPendingToolApproval {
+  const cleanId = String(approvalId || '').trim();
+  if (!SAFE_ID_REGEX.test(cleanId)) {
+    throw new DevModeStoreError(400, 'INVALID_APPROVAL_ID', 'Invalid tool approval ID.');
+  }
+  const ws = readActorWorkspace(actor);
+  const found = (ws.toolApprovals || []).find((a) => a.approvalId === cleanId);
+  if (!found) {
+    throw new DevModeStoreError(404, 'APPROVAL_NOT_FOUND', `Tool approval "${cleanId}" not found.`);
+  }
+  return found;
+}
+
+export async function updatePendingToolApprovalForActor(
+  actor: CallerActorContext,
+  approvalId: string,
+  patch: {
+    status: DevPendingToolApproval['status'];
+    resultSummary?: string;
+    resultPayload?: Record<string, unknown>;
+  }
+): Promise<DevPendingToolApproval> {
+  const cleanId = String(approvalId || '').trim();
+  return enqueueDevStore(async () => {
+    const ws = readActorWorkspace(actor);
+    const idx = (ws.toolApprovals || []).findIndex((a) => a.approvalId === cleanId);
+    if (idx === -1) {
+      throw new DevModeStoreError(404, 'APPROVAL_NOT_FOUND', `Tool approval "${cleanId}" not found.`);
+    }
+    const updated: DevPendingToolApproval = {
+      ...ws.toolApprovals[idx],
+      status: patch.status,
+      resultSummary: patch.resultSummary ?? ws.toolApprovals[idx].resultSummary,
+      resultPayload: patch.resultPayload ?? ws.toolApprovals[idx].resultPayload,
+      decidedAt: new Date().toISOString()
+    };
+    ws.toolApprovals[idx] = updated;
+
+    // Also sync status inside any conversation message holding this pending approval card
+    for (const conv of ws.conversations) {
+      for (const msg of conv.messages) {
+        if (Array.isArray(msg.pendingToolApprovals)) {
+          msg.pendingToolApprovals = msg.pendingToolApprovals.map((item) =>
+            item.approvalId === cleanId ? updated : item
+          );
+        }
+      }
+    }
+
+    await writeActorWorkspace(ws);
+    return updated;
+  });
 }
 
 // MCP Server CRUD

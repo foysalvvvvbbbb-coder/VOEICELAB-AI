@@ -1,6 +1,10 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import type {
   DevMcpServerSummary,
+  DevPendingToolApproval,
   DevToolExecutionRecord,
   DevToolName
 } from '../../types/productionDevMode.ts';
@@ -13,7 +17,14 @@ import type {
 import { validateProductionCodeBundle } from '../../utils/productionAiInterpreter.ts';
 import type { CallerActorContext } from '../externalStudioStore.ts';
 import {
+  detectFfmpegCapabilities,
+  getRenderSystemTelemetryForActor,
+  listRenderJobsForActor
+} from '../phase6/renderQueueStore.ts';
+import { listWorkersForActor } from '../phase6/workerSecurityManager.ts';
+import {
   acceptProjectRevisionForActor,
+  buildProductionManifest,
   createProjectRevisionProposalForActor,
   getProductionProjectForActor,
   importVoiceLabTtsAudioIntoProject,
@@ -23,8 +34,13 @@ import {
 import { listImportableVoiceLabAudioForActor } from '../productionVoiceLabAdapter.ts';
 import { invokeMcpServerTool } from './devMcpManager.ts';
 import {
+  appendToolExecutionsForActor,
+  createPendingToolApprovalForActor,
+  DevModeStoreError,
   getDeveloperStateForActor,
-  getToolPermissionForActor
+  getPendingToolApprovalForActor,
+  getToolPermissionForActor,
+  updatePendingToolApprovalForActor
 } from './devModeStore.ts';
 import type { UnifiedAgentToolDefinition } from './devProviderAdapters.ts';
 import {
@@ -39,10 +55,23 @@ import {
   analyzeUploadedAudioForActor,
   analyzeUploadedDocumentForActor,
   analyzeUploadedVideoForActor,
+  getStoredAgentUploadForActor,
   inspectUploadedArchiveForActor,
   inspectUploadedCodeForActor,
-  inspectUploadedImageForActor
+  inspectUploadedImageForActor,
+  listAgentUploadsForActor,
+  registerStreamedAgentUploadForActor
 } from './devUploadManager.ts';
+import {
+  executeSandboxTerminalCommand,
+  getSandboxTerminalOutput,
+  listWorkspaceDirectory,
+  previewOrExecuteWorkspaceFileWrite,
+  readWorkspaceFile,
+  runWorkspaceProjectBuild,
+  runWorkspaceProjectTest,
+  validateAndResolveSandboxCommand
+} from './devWorkspaceFsAndTerminal.ts';
 
 export interface StudioToolContext {
   actor: CallerActorContext;
@@ -51,11 +80,13 @@ export interface StudioToolContext {
   providerLabel: string;
   mcpServers: DevMcpServerSummary[];
   signal?: AbortSignal;
+  bypassApprovalForApprovedAction?: boolean;
 }
 
 export interface StudioToolRunOutcome {
   toolResultJson: string;
   record: DevToolExecutionRecord;
+  pendingApproval?: DevPendingToolApproval;
   proposedRevision?: {
     projectId: string;
     revision: ProductionAiRevision;
@@ -66,10 +97,16 @@ export interface StudioToolRunOutcome {
 
 interface RegisteredToolSpec {
   name: string;
+  canonicalName?: string;
+  aliases?: string[];
   permissionTool: DevToolName;
   destructive?: boolean;
   requiresProject?: boolean;
   definition: UnifiedAgentToolDefinition;
+  buildApprovalPreview?: (
+    args: Record<string, unknown>,
+    ctx: StudioToolContext
+  ) => Promise<{ summary: string; diffPreview?: string }> | { summary: string; diffPreview?: string };
   handler: (
     args: Record<string, unknown>,
     ctx: StudioToolContext
@@ -288,12 +325,14 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
     }
   },
   {
-    name: 'github_get_repo_tree',
+    name: 'github_list_repository_files',
+    canonicalName: 'github.list_repository_files',
+    aliases: ['github.list_repository_files', 'github_get_repo_tree'],
     permissionTool: 'read_github_repo',
     requiresProject: false,
     definition: {
-      name: 'github_get_repo_tree',
-      description: `List the file tree of the approved public GitHub repository (${APPROVED_GITHUB_REPO_SLUG}) using GitHub API. Supports optional pathPrefix (e.g. "src", "src/components") and ref/branch (default "main").`,
+      name: 'github_list_repository_files',
+      description: `[Capability: github.list_repository_files] List the file tree of the approved public GitHub repository (${APPROVED_GITHUB_REPO_SLUG}) using GitHub API with caching and fallback. Supports optional pathPrefix (e.g. "src", "src/components") and ref/branch (default "main").`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -329,6 +368,8 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
   },
   {
     name: 'github_list_directory',
+    canonicalName: 'github.list_directory',
+    aliases: ['github.list_directory'],
     permissionTool: 'read_github_repo',
     requiresProject: false,
     definition: {
@@ -405,11 +446,13 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
   },
   {
     name: 'github_read_file',
+    canonicalName: 'github.read_file',
+    aliases: ['github.read_file'],
     permissionTool: 'read_github_repo',
     requiresProject: false,
     definition: {
       name: 'github_read_file',
-      description: `Read source code or text file content from the approved public GitHub repository (${APPROVED_GITHUB_REPO_SLUG}), such as README.md, package.json, server.ts, or files under src/. Supports optional startLine and endLine (1-indexed) for large files.`,
+      description: `[Capability: github.read_file] Read source code or text file content from the approved public GitHub repository (${APPROVED_GITHUB_REPO_SLUG}), such as README.md, package.json, server.ts, or files under src/. Supports optional startLine and endLine (1-indexed) for large files.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -1142,8 +1185,714 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
         }
       };
     }
+  },
+  // =========================================================================
+  // Workspace Filesystem Tools (filesystem.list, filesystem.read, filesystem.write, filesystem.create)
+  // =========================================================================
+  {
+    name: 'filesystem_list',
+    canonicalName: 'filesystem.list',
+    aliases: ['filesystem.list'],
+    permissionTool: 'read_workspace_filesystem',
+    requiresProject: false,
+    definition: {
+      name: 'filesystem_list',
+      description:
+        '[Capability: filesystem.list] List files and directories inside the VoiceLab AI application workspace (e.g. "", "src", "src/components", "src/server"). Excludes .env, secrets, .git, and node_modules.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative workspace directory path ("" or "." for root, "src", "src/server", etc.).'
+          },
+          recursive: {
+            type: 'boolean',
+            description: 'If true, recursively list nested files and folders.'
+          },
+          limit: {
+            type: 'number',
+            description: 'Max entries to return (1-400, default 150).'
+          }
+        }
+      }
+    },
+    handler: async (args) => {
+      const res = listWorkspaceDirectory({
+        path: typeof args.path === 'string' ? args.path : '',
+        recursive: Boolean(args.recursive),
+        limit: typeof args.limit === 'number' ? args.limit : undefined
+      });
+      return { result: res as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'filesystem_read',
+    canonicalName: 'filesystem.read',
+    aliases: ['filesystem.read'],
+    permissionTool: 'read_workspace_filesystem',
+    requiresProject: false,
+    definition: {
+      name: 'filesystem_read',
+      description:
+        '[Capability: filesystem.read] Read source code or text file content from the local application workspace (e.g. "package.json", "server.ts", "src/App.tsx"). Automatically blocks .env/secrets and redacts inline credentials.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative path inside the application workspace (e.g. "src/App.tsx", "server.ts", "README.md").'
+          },
+          startLine: {
+            type: 'number',
+            description: 'Optional 1-indexed start line.'
+          },
+          endLine: {
+            type: 'number',
+            description: 'Optional 1-indexed end line.'
+          }
+        },
+        required: ['path']
+      }
+    },
+    handler: async (args) => {
+      const res = readWorkspaceFile({
+        path: String(args.path || ''),
+        startLine: typeof args.startLine === 'number' ? args.startLine : undefined,
+        endLine: typeof args.endLine === 'number' ? args.endLine : undefined
+      });
+      return { result: res as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'filesystem_write',
+    canonicalName: 'filesystem.write',
+    aliases: ['filesystem.write'],
+    permissionTool: 'write_workspace_filesystem',
+    requiresProject: false,
+    definition: {
+      name: 'filesystem_write',
+      description:
+        '[Capability: filesystem.write] Modify or overwrite an existing file in the application workspace (src/, public/, server.ts, README.md, index.html, package.json). Validates TypeScript/JSX/JSON syntax before writing.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative file path inside the workspace (e.g. "src/components/Example.tsx").'
+          },
+          content: {
+            type: 'string',
+            description: 'Complete updated file content.'
+          }
+        },
+        required: ['path', 'content']
+      }
+    },
+    buildApprovalPreview: (args) => {
+      const preview = previewOrExecuteWorkspaceFileWrite({
+        path: String(args.path || ''),
+        content: String(args.content ?? ''),
+        mode: 'write',
+        overwrite: true,
+        executeNow: false
+      });
+      return {
+        summary: `Modify workspace file "${preview.path}" (${preview.lineCount} lines, ${preview.bytesWritten} bytes, syntax verified)`,
+        diffPreview: preview.diffPreview
+      };
+    },
+    handler: async (args) => {
+      const written = previewOrExecuteWorkspaceFileWrite({
+        path: String(args.path || ''),
+        content: String(args.content ?? ''),
+        mode: 'write',
+        overwrite: true,
+        executeNow: true
+      });
+      return { result: written as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'filesystem_create',
+    canonicalName: 'filesystem.create',
+    aliases: ['filesystem.create'],
+    permissionTool: 'write_workspace_filesystem',
+    requiresProject: false,
+    definition: {
+      name: 'filesystem_create',
+      description:
+        '[Capability: filesystem.create] Create a new file in the application workspace (under src/ or public/). Validates TypeScript/JSX/JSON syntax before creating.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative path for the new file (e.g. "src/utils/newHelper.ts").'
+          },
+          content: {
+            type: 'string',
+            description: 'Complete file content to write.'
+          },
+          overwrite: {
+            type: 'boolean',
+            description: 'If true, allow overwriting if the file already exists (default false).'
+          }
+        },
+        required: ['path', 'content']
+      }
+    },
+    buildApprovalPreview: (args) => {
+      const preview = previewOrExecuteWorkspaceFileWrite({
+        path: String(args.path || ''),
+        content: String(args.content ?? ''),
+        mode: 'create',
+        overwrite: Boolean(args.overwrite),
+        executeNow: false
+      });
+      return {
+        summary: `Create new workspace file "${preview.path}" (${preview.lineCount} lines, ${preview.bytesWritten} bytes, syntax verified)`,
+        diffPreview: preview.diffPreview
+      };
+    },
+    handler: async (args) => {
+      const created = previewOrExecuteWorkspaceFileWrite({
+        path: String(args.path || ''),
+        content: String(args.content ?? ''),
+        mode: 'create',
+        overwrite: Boolean(args.overwrite),
+        executeNow: true
+      });
+      return { result: created as unknown as Record<string, unknown> };
+    }
+  },
+  // =========================================================================
+  // Restricted Sandbox Terminal, Build & Test Tools (terminal.execute, terminal.get_output, project.build, project.test)
+  // =========================================================================
+  {
+    name: 'terminal_execute',
+    canonicalName: 'terminal.execute',
+    aliases: ['terminal.execute'],
+    permissionTool: 'execute_terminal_sandbox',
+    requiresProject: false,
+    definition: {
+      name: 'terminal_execute',
+      description:
+        '[Capability: terminal.execute] Execute an allowlisted development/diagnostic command inside the Restricted Sandbox (e.g. "npx tsc --noEmit", "npm run lint", "npm run build", "git status", "git diff", "git log -n 5", "ls src", "ffmpeg -version"). Arbitrary shell operators and secret access are blocked.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          command: {
+            type: 'string',
+            description: 'Safe command string to execute in the workspace root.'
+          },
+          timeoutMs: {
+            type: 'number',
+            description: 'Optional timeout in milliseconds (2000-60000, default 35000).'
+          }
+        },
+        required: ['command']
+      }
+    },
+    buildApprovalPreview: (args) => {
+      const resolved = validateAndResolveSandboxCommand(String(args.command || ''));
+      return {
+        summary: `Execute sandbox command: ${resolved.normalizedCommand}`,
+        diffPreview: `$ ${resolved.normalizedCommand}\n(Working directory: workspace root, restricted sandbox env)`
+      };
+    },
+    handler: async (args) => {
+      const res = await executeSandboxTerminalCommand({
+        command: String(args.command || ''),
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined
+      });
+      return { result: res as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'terminal_get_output',
+    canonicalName: 'terminal.get_output',
+    aliases: ['terminal.get_output'],
+    permissionTool: 'read_workspace_filesystem',
+    requiresProject: false,
+    definition: {
+      name: 'terminal_get_output',
+      description:
+        '[Capability: terminal.get_output] Retrieve stdout, stderr, exit code, and recent run history from the Restricted Sandbox terminal by terminalRunId (or the most recent run if omitted).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          terminalRunId: {
+            type: 'string',
+            description: 'Optional terminalRunId returned by terminal.execute, project.build, or project.test.'
+          },
+          tailLines: {
+            type: 'number',
+            description: 'Optional number of trailing lines to return from stdout/stderr.'
+          }
+        }
+      }
+    },
+    handler: async (args) => {
+      const res = getSandboxTerminalOutput({
+        terminalRunId: typeof args.terminalRunId === 'string' ? args.terminalRunId : undefined,
+        tailLines: typeof args.tailLines === 'number' ? args.tailLines : undefined
+      });
+      return { result: res as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'project_build',
+    canonicalName: 'project.build',
+    aliases: ['project.build'],
+    permissionTool: 'execute_terminal_sandbox',
+    requiresProject: false,
+    definition: {
+      name: 'project_build',
+      description:
+        '[Capability: project.build] Run real TypeScript compiler check ("typecheck" -> npx tsc --noEmit) or full production Vite bundle build ("full-build" -> npm run build) and return structured compiler diagnostics.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: {
+            type: 'string',
+            enum: ['typecheck', 'full-build'],
+            description: 'Build verification mode: "typecheck" (fast tsc --noEmit) or "full-build" (npm run build).'
+          }
+        }
+      }
+    },
+    buildApprovalPreview: (args) => {
+      const mode = args.mode === 'full-build' ? 'full-build (npm run build)' : 'typecheck (npx tsc --noEmit)';
+      return {
+        summary: `Run project build verification: ${mode}`
+      };
+    },
+    handler: async (args) => {
+      const res = await runWorkspaceProjectBuild({
+        mode: args.mode === 'full-build' ? 'full-build' : 'typecheck'
+      });
+      return { result: res as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'project_test',
+    canonicalName: 'project.test',
+    aliases: ['project.test'],
+    permissionTool: 'execute_terminal_sandbox',
+    requiresProject: false,
+    definition: {
+      name: 'project_test',
+      description:
+        '[Capability: project.test] Run syntax and TypeScript verification tests across the workspace and optionally on a specific targetFile.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetFile: {
+            type: 'string',
+            description: 'Optional relative workspace file path to syntax-check before running project typecheck.'
+          }
+        }
+      }
+    },
+    buildApprovalPreview: (args) => {
+      const tf = typeof args.targetFile === 'string' && args.targetFile.trim() ? ` (target: ${args.targetFile.trim()})` : '';
+      return {
+        summary: `Run project verification test suite${tf}`
+      };
+    },
+    handler: async (args) => {
+      const res = await runWorkspaceProjectTest({
+        targetFile: typeof args.targetFile === 'string' ? args.targetFile : undefined
+      });
+      return { result: res as unknown as Record<string, unknown> };
+    }
+  },
+  // =========================================================================
+  // Unified Media Upload, Inspect & Analyze Tools (media.upload, media.inspect, media.analyze)
+  // =========================================================================
+  {
+    name: 'media_upload',
+    canonicalName: 'media.upload',
+    aliases: ['media.upload'],
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'media_upload',
+      description:
+        '[Capability: media.upload] List all files/media uploaded by the user in the current conversation or register an inline text/code/log diagnostic snippet into the upload analysis pipeline.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'register_inline_text'],
+            description: 'Use "list" to inspect currently attached user uploads, or "register_inline_text" to save a text/code/log snippet as an analyzable upload.'
+          },
+          fileName: {
+            type: 'string',
+            description: 'When action="register_inline_text", the file name (e.g. "diagnostic.log", "snippet.tsx", "notes.md").'
+          },
+          content: {
+            type: 'string',
+            description: 'When action="register_inline_text", the text content to register.'
+          }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      if (args.action === 'register_inline_text' && typeof args.content === 'string' && args.content.trim()) {
+        const rawName = String(args.fileName || 'inline_snippet.txt').trim();
+        const ext = path.extname(rawName).toLowerCase() || '.txt';
+        const allowedInline = new Set(['.txt', '.md', '.log', '.ts', '.tsx', '.js', '.jsx', '.json', '.css', '.html', '.py']);
+        const safeName = allowedInline.has(ext) ? rawName : `${rawName}.txt`;
+        const tmpFile = path.join(
+          os.tmpdir(),
+          `voicelab_inline_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${path.basename(safeName)}`
+        );
+        fs.writeFileSync(tmpFile, args.content, 'utf8');
+        const sizeBytes = fs.statSync(tmpFile).size;
+        const registered = await registerStreamedAgentUploadForActor({
+          actor: ctx.actor,
+          tempDiskPath: tmpFile,
+          originalName: safeName,
+          declaredMimeType: 'text/plain',
+          sizeBytes,
+          conversationId: ctx.conversationId
+        });
+        return {
+          result: {
+            action: 'register_inline_text',
+            uploaded: registered
+          }
+        };
+      }
+      const uploads = listAgentUploadsForActor(ctx.actor, ctx.conversationId);
+      return {
+        result: {
+          action: 'list',
+          totalUploads: uploads.length,
+          uploads
+        }
+      };
+    }
+  },
+  {
+    name: 'media_inspect',
+    canonicalName: 'media.inspect',
+    aliases: ['media.inspect'],
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'media_inspect',
+      description:
+        '[Capability: media.inspect] Universal media & file inspector: automatically inspects an uploaded screenshot/image, source code file, ZIP archive, document, audio, or video by uploadId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'The uploadId of the attached file to inspect.'
+          },
+          startLine: {
+            type: 'number',
+            description: 'Optional 1-indexed startLine for code inspection.'
+          },
+          endLine: {
+            type: 'number',
+            description: 'Optional 1-indexed endLine for code inspection.'
+          },
+          targetEntryPath: {
+            type: 'string',
+            description: 'Optional file path inside a ZIP archive to read.'
+          }
+        },
+        required: ['uploadId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const uploadId = String(args.uploadId || '').trim();
+      const { record } = getStoredAgentUploadForActor(ctx.actor, uploadId);
+      if (record.category === 'image') {
+        return { result: await inspectUploadedImageForActor(ctx.actor, uploadId) };
+      }
+      if (record.category === 'code') {
+        return {
+          result: await inspectUploadedCodeForActor(ctx.actor, uploadId, {
+            startLine: typeof args.startLine === 'number' ? args.startLine : undefined,
+            endLine: typeof args.endLine === 'number' ? args.endLine : undefined
+          })
+        };
+      }
+      if (record.category === 'archive') {
+        return {
+          result: await inspectUploadedArchiveForActor(ctx.actor, uploadId, {
+            targetEntryPath: typeof args.targetEntryPath === 'string' ? args.targetEntryPath : undefined
+          })
+        };
+      }
+      if (record.category === 'audio') {
+        return { result: await analyzeUploadedAudioForActor(ctx.actor, uploadId) };
+      }
+      if (record.category === 'video') {
+        return { result: await analyzeUploadedVideoForActor(ctx.actor, uploadId) };
+      }
+      if (record.category === 'log') {
+        return { result: await analyzeErrorLogsForActor(ctx.actor, { uploadId }) };
+      }
+      return { result: await analyzeUploadedDocumentForActor(ctx.actor, uploadId) };
+    }
+  },
+  {
+    name: 'media_analyze',
+    canonicalName: 'media.analyze',
+    aliases: ['media.analyze'],
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'media_analyze',
+      description:
+        '[Capability: media.analyze] Deep analysis tool for uploaded documents (PDF, DOCX, MD, TXT), audio files (WAV, MP3, M4A, AAC, OGG, FLAC), short videos (MP4, WEBM, MOV), code, screenshots, and error logs by uploadId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'The uploadId of the uploaded file or media attachment.'
+          },
+          maxChars: {
+            type: 'number',
+            description: 'Optional maxChars for document text extraction.'
+          }
+        },
+        required: ['uploadId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const uploadId = String(args.uploadId || '').trim();
+      const { record } = getStoredAgentUploadForActor(ctx.actor, uploadId);
+      if (record.category === 'audio') {
+        return { result: await analyzeUploadedAudioForActor(ctx.actor, uploadId) };
+      }
+      if (record.category === 'video') {
+        return { result: await analyzeUploadedVideoForActor(ctx.actor, uploadId) };
+      }
+      if (record.category === 'log') {
+        return { result: await analyzeErrorLogsForActor(ctx.actor, { uploadId }) };
+      }
+      if (record.category === 'code') {
+        return { result: await inspectUploadedCodeForActor(ctx.actor, uploadId) };
+      }
+      if (record.category === 'image') {
+        return { result: await inspectUploadedImageForActor(ctx.actor, uploadId) };
+      }
+      if (record.category === 'archive') {
+        return { result: await inspectUploadedArchiveForActor(ctx.actor, uploadId) };
+      }
+      return {
+        result: await analyzeUploadedDocumentForActor(ctx.actor, uploadId, {
+          maxChars: typeof args.maxChars === 'number' ? args.maxChars : undefined
+        })
+      };
+    }
+  },
+  // =========================================================================
+  // Unified MCP Tools (mcp.list_tools, mcp.call_tool) & Hybrid Workers / Export
+  // =========================================================================
+  {
+    name: 'mcp_list_tools',
+    canonicalName: 'mcp.list_tools',
+    aliases: ['mcp.list_tools'],
+    permissionTool: 'read_project',
+    requiresProject: false,
+    definition: {
+      name: 'mcp_list_tools',
+      description:
+        '[Capability: mcp.list_tools] List all configured external MCP servers, their connection statuses, and all discovered MCP tools with their permission levels.',
+      inputSchema: {
+        type: 'object',
+        properties: {}
+      }
+    },
+    handler: async (_args, ctx) => {
+      const servers = ctx.mcpServers.map((s) => ({
+        serverId: s.serverId,
+        name: s.name,
+        enabled: s.enabled,
+        connectionStatus: s.connectionStatus,
+        transport: s.transport,
+        discoveredToolsCount: s.discoveredTools.length,
+        tools: s.discoveredTools.map((t) => ({
+          name: t.name,
+          description: t.description || '',
+          permission: s.toolPermissions[t.name] || 'ask-before-changes'
+        }))
+      }));
+      return {
+        result: {
+          connectedServersCount: servers.filter((s) => s.enabled && s.connectionStatus === 'connected').length,
+          totalServersCount: servers.length,
+          servers
+        }
+      };
+    }
+  },
+  {
+    name: 'mcp_call_tool',
+    canonicalName: 'mcp.call_tool',
+    aliases: ['mcp.call_tool'],
+    permissionTool: 'access_external_mcp',
+    requiresProject: false,
+    definition: {
+      name: 'mcp_call_tool',
+      description:
+        '[Capability: mcp.call_tool] Invoke a discovered tool on an enabled external MCP server by serverId (or serverName) and toolName.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          serverId: {
+            type: 'string',
+            description: 'The serverId (or server name) of the target connected MCP server.'
+          },
+          toolName: {
+            type: 'string',
+            description: 'Exact name of the tool on the MCP server.'
+          },
+          arguments: {
+            type: 'object',
+            description: 'JSON object arguments for the MCP tool.'
+          }
+        },
+        required: ['serverId', 'toolName']
+      }
+    },
+    buildApprovalPreview: (args) => ({
+      summary: `Invoke external MCP tool "${String(args.toolName || '')}" on server "${String(args.serverId || '')}"`,
+      diffPreview: JSON.stringify(args.arguments || {}, null, 2)
+    }),
+    handler: async (args, ctx) => {
+      const targetKey = String(args.serverId || '').trim();
+      const srv = ctx.mcpServers.find(
+        (s) => s.serverId === targetKey || s.name.toLowerCase() === targetKey.toLowerCase()
+      );
+      if (!srv) {
+        throw new DevModeStoreError(
+          404,
+          'MCP_SERVER_NOT_FOUND',
+          `MCP server "${targetKey}" not found. Call mcp.list_tools first to see configured MCP servers.`
+        );
+      }
+      const outcome = await invokeMcpServerTool({
+        actor: ctx.actor,
+        serverId: srv.serverId,
+        toolName: String(args.toolName || '').trim(),
+        argumentsPayload:
+          args.arguments && typeof args.arguments === 'object'
+            ? (args.arguments as Record<string, unknown>)
+            : {},
+        allowAskApproved: true,
+        signal: ctx.signal
+      });
+      if (outcome.status !== 'executed') {
+        throw new DevModeStoreError(403, 'MCP_CALL_BLOCKED', outcome.reason);
+      }
+      return {
+        result: {
+          serverId: srv.serverId,
+          serverName: srv.name,
+          toolName: String(args.toolName || '').trim(),
+          mcpResult: outcome.result
+        }
+      };
+    }
+  },
+  {
+    name: 'workers_inspect_status',
+    canonicalName: 'workers.inspect_status',
+    aliases: ['workers.inspect_status'],
+    permissionTool: 'inspect_hybrid_workers',
+    requiresProject: false,
+    definition: {
+      name: 'workers_inspect_status',
+      description:
+        'Inspect registered Hybrid Render Workers (Android, Computer, Cloud), FFmpeg/FFprobe capabilities, and active render queue telemetry.',
+      inputSchema: {
+        type: 'object',
+        properties: {}
+      }
+    },
+    handler: async (_args, ctx) => {
+      const workers = listWorkersForActor(ctx.actor);
+      const jobs = listRenderJobsForActor(ctx.actor).slice(0, 15);
+      const telemetry = getRenderSystemTelemetryForActor(ctx.actor);
+      const ffmpeg = detectFfmpegCapabilities();
+      return {
+        result: {
+          ffmpegCapabilities: ffmpeg,
+          telemetry,
+          workersCount: workers.length,
+          onlineWorkersCount: workers.filter((w) => w.status === 'online' || w.status === 'busy').length,
+          workers,
+          recentRenderJobs: jobs
+        }
+      };
+    }
+  },
+  {
+    name: 'studio_prepare_export',
+    canonicalName: 'project.export_video',
+    aliases: ['project.export_video'],
+    permissionTool: 'export_video',
+    requiresProject: true,
+    definition: {
+      name: 'studio_prepare_export',
+      description:
+        'Validate active Production Studio project source code and build the v1 export manifest for browser, cloud, or hybrid worker rendering.',
+      inputSchema: {
+        type: 'object',
+        properties: {}
+      }
+    },
+    buildApprovalPreview: (_args, ctx) => ({
+      summary: `Validate and prepare export manifest for project "${ctx.projectId}"`
+    }),
+    handler: async (_args, ctx) => {
+      const project = getProductionProjectForActor(ctx.actor, ctx.projectId!);
+      const validation = validateProductionCodeBundle({
+        entryMode: project.sourceCode.entryMode,
+        reactCode: project.sourceCode.reactCode,
+        htmlCode: project.sourceCode.htmlCode,
+        cssCode: project.sourceCode.cssCode,
+        jsCode: project.sourceCode.jsCode
+      });
+      const manifest = buildProductionManifest(project);
+      return {
+        validationReport: validation,
+        result: {
+          projectId: project.projectId,
+          projectName: project.name,
+          codeValid: validation.valid,
+          issuesCount: validation.issues.length,
+          manifestSchemaVersion: manifest.schemaVersion,
+          renderConfig: manifest.project.renderConfig,
+          scenesCount: manifest.project.scenes.length
+        }
+      };
+    }
   }
 ];
+
+function findRegisteredToolSpec(requestedToolName: string): RegisteredToolSpec | undefined {
+  const clean = String(requestedToolName || '').trim();
+  const normalizedUnderscore = clean.replace(/\./g, '_');
+  return CORE_STUDIO_TOOLS.find(
+    (s) =>
+      s.name === clean ||
+      s.name === normalizedUnderscore ||
+      s.canonicalName === clean ||
+      (Array.isArray(s.aliases) && (s.aliases.includes(clean) || s.aliases.includes(normalizedUnderscore)))
+  );
+}
 
 export function buildAvailableToolsForActor(
   ctx: StudioToolContext
@@ -1159,6 +1908,13 @@ export function buildAvailableToolsForActor(
     if (spec.requiresProject && !ctx.projectId) continue;
     const rule = permMap.get(spec.permissionTool);
     if (rule && rule.level === 'restricted') continue;
+    if (
+      rule &&
+      rule.level === 'read-only' &&
+      (rule.category === 'write' || rule.category === 'destructive' || rule.category === 'external')
+    ) {
+      continue;
+    }
     definitions.push(spec.definition);
   }
 
@@ -1198,15 +1954,63 @@ export async function executeStudioOrMcpToolCall(
 ): Promise<StudioToolRunOutcome> {
   const startedAt = Date.now();
 
-  // 1. Check MCP tool lookup first
+  // 1. Check dynamically discovered MCP tool lookup first
   const mcpTarget = mcpLookup.get(toolName);
   if (mcpTarget) {
     try {
+      const globalPerm = getToolPermissionForActor(ctx.actor, 'access_external_mcp');
+      const srv = ctx.mcpServers.find((s) => s.serverId === mcpTarget.serverId);
+      const effectiveLevel = srv?.toolPermissions[mcpTarget.toolName] || globalPerm.level;
+
+      if (
+        (effectiveLevel === 'ask-before-changes' || globalPerm.level === 'ask-before-changes') &&
+        !ctx.bypassApprovalForApprovedAction
+      ) {
+        const pendingApproval = await createPendingToolApprovalForActor(ctx.actor, {
+          conversationId: ctx.conversationId,
+          projectId: ctx.projectId,
+          toolName: 'mcp.call_tool',
+          permissionTool: 'access_external_mcp',
+          tier: 'level2-modify-execute',
+          summary: `Invoke external MCP tool "${mcpTarget.toolName}" on "${mcpTarget.serverName}"`,
+          args: {
+            serverId: mcpTarget.serverId,
+            toolName: mcpTarget.toolName,
+            arguments: args
+          },
+          diffPreview: JSON.stringify(args || {}, null, 2)
+        });
+        const record = makeRecord(
+          ctx,
+          mcpTarget.toolName,
+          'mcp',
+          'requires-confirmation',
+          `Pending Level 2 user approval for MCP tool "${mcpTarget.toolName}" on "${mcpTarget.serverName}".`,
+          startedAt,
+          {
+            mcpServerId: mcpTarget.serverId,
+            argsPreview: args
+          }
+        );
+        return {
+          toolResultJson: JSON.stringify({
+            ok: true,
+            requiresApproval: true,
+            approvalId: pendingApproval.approvalId,
+            status: 'requires-confirmation',
+            message: `Action queued for Level 2 user approval (approvalId: ${pendingApproval.approvalId}). The user can click Approve & Execute in the chat workspace.`
+          }),
+          record,
+          pendingApproval
+        };
+      }
+
       const outcome = await invokeMcpServerTool({
         actor: ctx.actor,
         serverId: mcpTarget.serverId,
         toolName: mcpTarget.toolName,
         argumentsPayload: args,
+        allowAskApproved: Boolean(ctx.bypassApprovalForApprovedAction),
         signal: ctx.signal
       });
       if (outcome.status === 'blocked' || outcome.status === 'requires-confirmation') {
@@ -1252,8 +2056,8 @@ export async function executeStudioOrMcpToolCall(
     }
   }
 
-  // 2. Built-in Production Studio tool
-  const spec = CORE_STUDIO_TOOLS.find((s) => s.name === toolName);
+  // 2. Built-in Production Studio / Autonomous Developer Agent tool
+  const spec = findRegisteredToolSpec(toolName);
   if (!spec) {
     const record = makeRecord(
       ctx,
@@ -1269,10 +2073,12 @@ export async function executeStudioOrMcpToolCall(
     };
   }
 
+  const displayToolName = spec.canonicalName || spec.name;
+
   if (spec.requiresProject && !ctx.projectId) {
     const record = makeRecord(
       ctx,
-      toolName,
+      displayToolName,
       'studio',
       'blocked',
       'No active project selected in Production Studio.',
@@ -1289,10 +2095,10 @@ export async function executeStudioOrMcpToolCall(
 
   const rule = getToolPermissionForActor(ctx.actor, spec.permissionTool);
   if (rule.level === 'restricted') {
-    const msg = `Permission "${spec.permissionTool}" is Restricted in Developer Mode Tool Permissions.`;
+    const msg = `Permission "${spec.permissionTool}" (${rule.tier}) is Restricted in Developer Mode Tool Permissions.`;
     return {
       toolResultJson: JSON.stringify({ ok: false, blocked: true, message: msg }),
-      record: makeRecord(ctx, toolName, 'studio', 'blocked', msg, startedAt, {
+      record: makeRecord(ctx, displayToolName, 'studio', 'blocked', msg, startedAt, {
         argsPreview: args
       })
     };
@@ -1300,15 +2106,75 @@ export async function executeStudioOrMcpToolCall(
 
   if (
     rule.level === 'read-only' &&
-    (rule.category === 'write' || rule.category === 'destructive')
+    (rule.category === 'write' || rule.category === 'destructive' || rule.category === 'external')
   ) {
-    const msg = `Tool "${toolName}" is blocked because "${spec.permissionTool}" is set to Read-Only.`;
+    const msg = `Tool "${displayToolName}" is blocked because "${spec.permissionTool}" (${rule.tier}) is set to Read-Only.`;
     return {
       toolResultJson: JSON.stringify({ ok: false, blocked: true, message: msg }),
-      record: makeRecord(ctx, toolName, 'studio', 'blocked', msg, startedAt, {
+      record: makeRecord(ctx, displayToolName, 'studio', 'blocked', msg, startedAt, {
         argsPreview: args
       })
     };
+  }
+
+  // Server-side Level 2 & Level 3 Approval Gate for workspace/terminal/MCP/export tools
+  const requiresActionApprovalGate =
+    !ctx.bypassApprovalForApprovedAction &&
+    Boolean(spec.buildApprovalPreview) &&
+    (rule.tier === 'level3-sensitive' ||
+      spec.destructive ||
+      (rule.tier === 'level2-modify-execute' && rule.level === 'ask-before-changes'));
+
+  if (requiresActionApprovalGate && spec.buildApprovalPreview) {
+    try {
+      const previewInfo = await spec.buildApprovalPreview(args, ctx);
+      const pendingApproval = await createPendingToolApprovalForActor(ctx.actor, {
+        conversationId: ctx.conversationId,
+        projectId: ctx.projectId,
+        toolName: displayToolName,
+        permissionTool: spec.permissionTool,
+        tier: rule.tier,
+        summary: previewInfo.summary,
+        args,
+        diffPreview: previewInfo.diffPreview
+      });
+      const record = makeRecord(
+        ctx,
+        displayToolName,
+        'studio',
+        'requires-confirmation',
+        `Queued for ${rule.tier === 'level3-sensitive' ? 'Level 3 Sensitive' : 'Level 2 Modify & Execute'} user approval: ${previewInfo.summary}`,
+        startedAt,
+        {
+          argsPreview: args,
+          requiresDestructiveConfirmation: rule.tier === 'level3-sensitive' || Boolean(spec.destructive)
+        }
+      );
+      return {
+        toolResultJson: JSON.stringify({
+          ok: true,
+          requiresApproval: true,
+          approvalId: pendingApproval.approvalId,
+          permissionTier: rule.tier,
+          permissionLevel: rule.level,
+          summary: previewInfo.summary,
+          diffPreview: previewInfo.diffPreview,
+          note:
+            'Action validated and queued for user approval in the chat workspace. The user can click "Approve & Execute" to run it immediately, or set this Level 2 permission to "Allow Approved" in the Permissions tab for autonomous execution.'
+        }),
+        record,
+        pendingApproval
+      };
+    } catch (previewErr: any) {
+      const msg = previewErr?.message || `Validation failed for "${displayToolName}".`;
+      const record = makeRecord(ctx, displayToolName, 'studio', 'error', msg, startedAt, {
+        argsPreview: args
+      });
+      return {
+        toolResultJson: JSON.stringify({ ok: false, error: msg }),
+        record
+      };
+    }
   }
 
   try {
@@ -1317,16 +2183,24 @@ export async function executeStudioOrMcpToolCall(
     // If handler returned a project mutation patch, route cleanly through Diff Proposal + Snapshot workflow
     if (out.patch && ctx.projectId) {
       const revision = await createProjectRevisionProposalForActor(ctx.actor, ctx.projectId, {
-        sourceLabel: `${ctx.providerLabel}: ${out.sourceLabel || toolName}`,
+        sourceLabel: `${ctx.providerLabel}: ${out.sourceLabel || displayToolName}`,
         providerId: 'mcp-adapter',
         patch: out.patch
       });
 
       const devSettings = getDeveloperStateForActor(ctx.actor).settings;
-      const isDestructive = Boolean(spec.destructive || devSettings.confirmDestructiveActions && (out.patch.mode === 'scene-delete' || out.patch.mode === 'layer-delete'));
+      const isDestructive = Boolean(
+        spec.destructive ||
+          rule.tier === 'level3-sensitive' ||
+          (devSettings.confirmDestructiveActions &&
+            (out.patch.mode === 'scene-delete' || out.patch.mode === 'layer-delete'))
+      );
 
-      // Only auto-apply non-destructive mutations when user explicitly granted allow-approved!
-      if (rule.level === 'allow-approved' && !spec.destructive) {
+      // Only auto-apply non-destructive Level 2 mutations when user explicitly granted allow-approved
+      if (
+        (rule.level === 'allow-approved' || ctx.bypassApprovalForApprovedAction) &&
+        !isDestructive
+      ) {
         const applied = await acceptProjectRevisionForActor(
           ctx.actor,
           ctx.projectId,
@@ -1334,10 +2208,10 @@ export async function executeStudioOrMcpToolCall(
         );
         const record = makeRecord(
           ctx,
-          toolName,
+          displayToolName,
           'studio',
           'executed',
-          `Applied ${out.sourceLabel || toolName} (v${applied.project.currentVersionNumber}, auto-backup saved).`,
+          `Applied ${out.sourceLabel || displayToolName} (v${applied.project.currentVersionNumber}, auto-backup saved).`,
           startedAt,
           {
             argsPreview: args,
@@ -1361,7 +2235,7 @@ export async function executeStudioOrMcpToolCall(
 
       const record = makeRecord(
         ctx,
-        toolName,
+        displayToolName,
         'studio',
         isDestructive ? 'requires-confirmation' : 'proposed',
         `Prepared review proposal: ${revision.summary}`,
@@ -1383,8 +2257,8 @@ export async function executeStudioOrMcpToolCall(
           requiresDestructiveConfirmation: isDestructive,
           summary: revision.summary,
           note: isDestructive
-            ? 'Destructive change prepared as a pending proposal requiring explicit user confirmation before execution.'
-            : 'Change prepared as a pending Diff Proposal. The user can click Accept or Reject in the workspace.'
+            ? 'Level 3 Destructive change prepared as a pending proposal requiring explicit user confirmation before execution.'
+            : 'Level 2 change prepared as a pending Diff Proposal. The user can click Accept or Reject in the workspace.'
         }),
         record,
         proposedRevision: {
@@ -1401,10 +2275,10 @@ export async function executeStudioOrMcpToolCall(
     }
     const record = makeRecord(
       ctx,
-      toolName,
+      displayToolName,
       'studio',
       'executed',
-      `Executed ${toolName}`,
+      `Executed ${displayToolName}`,
       startedAt,
       {
         argsPreview: args,
@@ -1417,8 +2291,8 @@ export async function executeStudioOrMcpToolCall(
       record
     };
   } catch (err: any) {
-    const msg = err?.message || `Tool "${toolName}" failed.`;
-    const record = makeRecord(ctx, toolName, 'studio', 'error', msg, startedAt, {
+    const msg = err?.message || `Tool "${displayToolName}" failed.`;
+    const record = makeRecord(ctx, displayToolName, 'studio', 'error', msg, startedAt, {
       argsPreview: args
     });
     return {
@@ -1426,4 +2300,78 @@ export async function executeStudioOrMcpToolCall(
       record
     };
   }
+}
+
+export async function approveAndExecutePendingToolApprovalForActor(
+  actor: CallerActorContext,
+  approvalId: string
+): Promise<{
+  approval: DevPendingToolApproval;
+  executionRecord: DevToolExecutionRecord;
+}> {
+  const pending = getPendingToolApprovalForActor(actor, approvalId);
+  if (pending.status !== 'pending') {
+    throw new DevModeStoreError(
+      400,
+      'APPROVAL_ALREADY_DECIDED',
+      `Approval "${approvalId}" has already been ${pending.status}.`
+    );
+  }
+
+  const state = getDeveloperStateForActor(actor);
+  const ctx: StudioToolContext = {
+    actor,
+    conversationId: pending.conversationId,
+    projectId: pending.projectId,
+    providerLabel: 'User Approved Action',
+    mcpServers: state.mcpServers,
+    bypassApprovalForApprovedAction: true
+  };
+
+  const { mcpLookup } = buildAvailableToolsForActor(ctx);
+  const outcome = await executeStudioOrMcpToolCall(
+    pending.toolName,
+    pending.args,
+    ctx,
+    mcpLookup
+  );
+
+  await appendToolExecutionsForActor(actor, [outcome.record]);
+
+  let parsedPayload: Record<string, unknown> = {};
+  try {
+    parsedPayload = JSON.parse(outcome.toolResultJson);
+  } catch {
+    parsedPayload = { raw: outcome.toolResultJson };
+  }
+
+  const isError = outcome.record.status === 'error' || parsedPayload.ok === false;
+  const updated = await updatePendingToolApprovalForActor(actor, approvalId, {
+    status: isError ? 'execution-error' : 'approved-executed',
+    resultSummary: outcome.record.summary,
+    resultPayload: (parsedPayload.result as Record<string, unknown>) || parsedPayload
+  });
+
+  return {
+    approval: updated,
+    executionRecord: outcome.record
+  };
+}
+
+export async function rejectPendingToolApprovalForActor(
+  actor: CallerActorContext,
+  approvalId: string
+): Promise<DevPendingToolApproval> {
+  const pending = getPendingToolApprovalForActor(actor, approvalId);
+  if (pending.status !== 'pending') {
+    throw new DevModeStoreError(
+      400,
+      'APPROVAL_ALREADY_DECIDED',
+      `Approval "${approvalId}" has already been ${pending.status}.`
+    );
+  }
+  return updatePendingToolApprovalForActor(actor, approvalId, {
+    status: 'rejected',
+    resultSummary: 'Rejected by user.'
+  });
 }

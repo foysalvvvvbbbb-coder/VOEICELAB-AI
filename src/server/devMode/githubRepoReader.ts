@@ -417,31 +417,45 @@ function sliceLinesForResponse(
   };
 }
 
-export async function getApprovedGitHubRepoTree(params: {
-  repository?: string;
-  ref?: string;
-  pathPrefix?: string;
-  limit?: number;
-  signal?: AbortSignal;
-}): Promise<{
-  repository: string;
-  ref: string;
+const TREE_CACHE_TTL_MS = 5 * 60 * 1000; // 5-minute TTL cache to protect unauthenticated GitHub API rate limits
+const cachedRepoTrees = new Map<
+  string,
+  {
+    sha: string;
+    truncated: boolean;
+    entries: GitHubTreeEntry[];
+    cachedAtMs: number;
+  }
+>();
+
+async function fetchOrGetCachedRepoTree(
+  repo: { owner: string; repo: string; slug: string },
+  ref: string,
+  externalSignal?: AbortSignal
+): Promise<{
   sha: string;
-  truncatedByGitHub: boolean;
-  totalMatched: number;
+  truncated: boolean;
   entries: GitHubTreeEntry[];
+  fromCache?: boolean;
 }> {
-  const repo = assertApprovedGitHubRepository(params.repository);
-  const ref = validateGitRef(params.ref);
-  const prefix = sanitizeRepoRelativePath(params.pathPrefix || '', { allowEmpty: true });
-  const limit = Math.max(1, Math.min(500, Number(params.limit) || 250));
+  const cacheKey = `${repo.slug}@${ref}`;
+  const now = Date.now();
+  const cached = cachedRepoTrees.get(cacheKey);
+  if (cached && now - cached.cachedAtMs < TREE_CACHE_TTL_MS) {
+    return {
+      sha: cached.sha,
+      truncated: cached.truncated,
+      entries: cached.entries,
+      fromCache: true
+    };
+  }
 
   const apiUrl = assertApprovedGitHubOriginUrl(
     `${GITHUB_API_ORIGIN}/repos/${repo.owner}/${repo.repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
     'api.github.com'
   );
 
-  const { signal, cleanup } = createCombinedAbortSignal(params.signal);
+  const { signal, cleanup } = createCombinedAbortSignal(externalSignal);
   try {
     const resp = await fetch(apiUrl, {
       method: 'GET',
@@ -451,12 +465,20 @@ export async function getApprovedGitHubRepoTree(params: {
     });
 
     if (!resp.ok) {
+      if ((resp.status === 403 || resp.status === 429) && cached) {
+        return {
+          sha: cached.sha,
+          truncated: cached.truncated,
+          entries: cached.entries,
+          fromCache: true
+        };
+      }
       const rateRemaining = resp.headers.get('x-ratelimit-remaining');
-      if ((resp.status === 403 || resp.status === 429) && rateRemaining === '0') {
+      if ((resp.status === 403 || resp.status === 429) && (rateRemaining === '0' || !rateRemaining)) {
         throw new GitHubRepoReaderError(
           429,
           'GITHUB_RATE_LIMIT',
-          'GitHub REST API rate limit exceeded for tree listing. You can still read known files via github_read_file (uses raw.githubusercontent.com).'
+          'GitHub REST API rate limit exceeded for tree listing. You can still read files directly via github.read_file / github_read_file (uses raw.githubusercontent.com) or inspect local project files via filesystem.list / filesystem.read.'
         );
       }
       if (resp.status === 404) {
@@ -481,11 +503,10 @@ export async function getApprovedGitHubRepoTree(params: {
     };
 
     const rawTree = Array.isArray(data.tree) ? data.tree : [];
-    const filtered: GitHubTreeEntry[] = [];
+    const entries: GitHubTreeEntry[] = [];
     for (const item of rawTree) {
       if (!item.path || (item.type !== 'blob' && item.type !== 'tree')) continue;
-      if (prefix && item.path !== prefix && !item.path.startsWith(`${prefix}/`)) continue;
-      filtered.push({
+      entries.push({
         path: item.path,
         type: item.type,
         size: typeof item.size === 'number' ? item.size : undefined,
@@ -493,17 +514,52 @@ export async function getApprovedGitHubRepoTree(params: {
       });
     }
 
-    return {
-      repository: repo.slug,
-      ref,
+    const record = {
       sha: String(data.sha || ''),
-      truncatedByGitHub: Boolean(data.truncated),
-      totalMatched: filtered.length,
-      entries: filtered.slice(0, limit)
+      truncated: Boolean(data.truncated),
+      entries,
+      cachedAtMs: Date.now()
     };
+    cachedRepoTrees.set(cacheKey, record);
+    return record;
   } finally {
     cleanup();
   }
+}
+
+export async function getApprovedGitHubRepoTree(params: {
+  repository?: string;
+  ref?: string;
+  pathPrefix?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  repository: string;
+  ref: string;
+  sha: string;
+  truncatedByGitHub: boolean;
+  totalMatched: number;
+  entries: GitHubTreeEntry[];
+}> {
+  const repo = assertApprovedGitHubRepository(params.repository);
+  const ref = validateGitRef(params.ref);
+  const prefix = sanitizeRepoRelativePath(params.pathPrefix || '', { allowEmpty: true });
+  const limit = Math.max(1, Math.min(500, Number(params.limit) || 250));
+
+  const treeData = await fetchOrGetCachedRepoTree(repo, ref, params.signal);
+  const filtered = treeData.entries.filter((item) => {
+    if (!prefix) return true;
+    return item.path === prefix || item.path.startsWith(`${prefix}/`);
+  });
+
+  return {
+    repository: repo.slug,
+    ref,
+    sha: treeData.sha,
+    truncatedByGitHub: treeData.truncated,
+    totalMatched: filtered.length,
+    entries: filtered.slice(0, limit)
+  };
 }
 
 export async function listApprovedGitHubDirectory(params: {
@@ -520,6 +576,43 @@ export async function listApprovedGitHubDirectory(params: {
   const repo = assertApprovedGitHubRepository(params.repository);
   const ref = validateGitRef(params.ref);
   const cleanPath = sanitizeRepoRelativePath(params.path || '', { allowEmpty: true });
+
+  // Synthesize from cached recursive tree first if available to avoid extra GitHub API calls
+  try {
+    const treeData = await fetchOrGetCachedRepoTree(repo, ref, params.signal);
+    const prefix = cleanPath ? `${cleanPath}/` : '';
+    const seen = new Map<string, GitHubDirectoryEntry>();
+
+    for (const item of treeData.entries) {
+      if (prefix && !item.path.startsWith(prefix)) continue;
+      const relative = prefix ? item.path.slice(prefix.length) : item.path;
+      if (!relative || relative.includes('/')) continue;
+      seen.set(relative, {
+        name: relative,
+        path: item.path,
+        type: item.type === 'tree' ? 'dir' : 'file',
+        size: item.size || 0,
+        sha: item.sha
+      });
+    }
+
+    if (seen.size > 0 || !cleanPath) {
+      const entries = Array.from(seen.values()).sort((a, b) => {
+        if (a.type === 'dir' && b.type !== 'dir') return -1;
+        if (a.type !== 'dir' && b.type === 'dir') return 1;
+        return a.name.localeCompare(b.name);
+      });
+      return {
+        repository: repo.slug,
+        ref,
+        path: cleanPath || '/',
+        entries
+      };
+    }
+  } catch {
+    // Fall back to direct /contents endpoint if tree fetch failed
+  }
+
   const encodedPath = encodeRepoPathSegments(cleanPath);
   const suffix = encodedPath ? `/${encodedPath}` : '';
 
@@ -549,7 +642,7 @@ export async function listApprovedGitHubDirectory(params: {
         throw new GitHubRepoReaderError(
           resp.status,
           'GITHUB_RATE_LIMIT',
-          `GitHub directory API returned HTTP ${resp.status} (possible rate limit).`
+          `GitHub directory API returned HTTP ${resp.status} (rate limit). You can still read files directly via github.read_file (raw.githubusercontent.com) or inspect local project files via filesystem.list.`
         );
       }
       throw new GitHubRepoReaderError(

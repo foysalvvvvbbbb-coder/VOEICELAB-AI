@@ -127,6 +127,11 @@ export type DevToolName =
   | 'read_source_code'
   | 'read_github_repo'
   | 'analyze_uploaded_files'
+  | 'read_workspace_filesystem'
+  | 'inspect_hybrid_workers'
+  | 'write_workspace_filesystem'
+  | 'execute_terminal_sandbox'
+  | 'sensitive_system_operations'
   | 'create_scene'
   | 'edit_scene'
   | 'delete_scene'
@@ -147,13 +152,36 @@ export type DevPermissionLevel =
   | 'allow-approved'
   | 'restricted';
 
+export type DevPermissionTier =
+  | 'level1-read-inspect'
+  | 'level2-modify-execute'
+  | 'level3-sensitive';
+
 export interface DevToolPermissionRule {
   tool: DevToolName;
   label: string;
   description: string;
   category: 'read' | 'write' | 'destructive' | 'external';
+  tier: DevPermissionTier;
   level: DevPermissionLevel;
   requiresConfirmationWhenDestructive: boolean;
+}
+
+export interface DevPendingToolApproval {
+  approvalId: string;
+  conversationId: string;
+  projectId: string | null;
+  toolName: string;
+  permissionTool: DevToolName;
+  tier: DevPermissionTier;
+  summary: string;
+  args: Record<string, unknown>;
+  diffPreview?: string;
+  status: 'pending' | 'approved-executed' | 'rejected' | 'execution-error';
+  resultSummary?: string;
+  resultPayload?: Record<string, unknown>;
+  createdAt: string;
+  decidedAt?: string | null;
 }
 
 export type DevMcpTransport = 'streamable-http' | 'http-sse';
@@ -297,6 +325,7 @@ export interface DevAgentMessage {
     estimatedCostUsd?: number | null;
   };
   toolExecutions?: DevToolExecutionRecord[];
+  pendingToolApprovals?: DevPendingToolApproval[];
   proposedRevisions?: Array<{
     projectId: string;
     revision: ProductionAiRevision;
@@ -407,6 +436,7 @@ export interface DevDeveloperState {
   mcpServers: DevMcpServerSummary[];
   usage: DevUsageStats;
   toolHistory: DevToolExecutionRecord[];
+  toolApprovals?: DevPendingToolApproval[];
   diagnostics: DevDiagnosticLogEntry[];
   conversations: DevAgentConversation[];
 }
