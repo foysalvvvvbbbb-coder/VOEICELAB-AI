@@ -3,6 +3,8 @@ import dns from 'dns';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
+import zlib from 'zlib';
+import { resolveRuntimeGeminiApiKey } from '../aiPipelines.ts';
 import { resolveVoiceLabStoragePaths } from '../storagePaths.ts';
 
 export interface EncryptedEnvelope {
@@ -13,6 +15,7 @@ export interface EncryptedEnvelope {
 
 const KEY_FILE_NAME = '.dev_master.key';
 let cachedMasterKey: Buffer | null = null;
+let cachedLegacyDiskKey: Buffer | null = null;
 
 export function getDevModeRootDir(): string {
   const baseRoot = resolveVoiceLabStoragePaths().rootDir;
@@ -21,11 +24,51 @@ export function getDevModeRootDir(): string {
   return dir;
 }
 
+function resolveAppletSaltIdentity(): string {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const pid = String(parsed?.projectId || '').trim();
+      const dbId = String(parsed?.firestoreDatabaseId || '').trim();
+      if (pid || dbId) {
+        return `voicelab-applet::${pid}::${dbId}`;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return (
+    process.env.APPLET_ID ||
+    process.env.K_CONFIGURATION ||
+    process.env.K_SERVICE ||
+    'voicelab-ai-deterministic-vault-salt-v2'
+  );
+}
+
+function resolveLegacyDiskMasterKey(): Buffer | null {
+  if (cachedLegacyDiskKey) return cachedLegacyDiskKey;
+  try {
+    const rootDir = getDevModeRootDir();
+    const keyPath = path.join(rootDir, KEY_FILE_NAME);
+    if (fs.existsSync(keyPath)) {
+      const rawHex = fs.readFileSync(keyPath, 'utf8').trim();
+      if (/^[a-fA-F0-9]{64}$/.test(rawHex)) {
+        cachedLegacyDiskKey = Buffer.from(rawHex, 'hex');
+        return cachedLegacyDiskKey;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
 export function resolveDevEncryptionMasterKey(): Buffer {
   if (cachedMasterKey) return cachedMasterKey;
 
   const envKey = String(process.env.EXTERNAL_STUDIO_MASTER_KEY || '').trim();
-  if (envKey) {
+  if (envKey && !/^(REPLACE_|MY_|YOUR_)/i.test(envKey) && envKey.length >= 16) {
     cachedMasterKey = crypto
       .createHash('sha256')
       .update(`voicelab-dev-mode-v1::${envKey}`)
@@ -33,17 +76,29 @@ export function resolveDevEncryptionMasterKey(): Buffer {
     return cachedMasterKey;
   }
 
-  const rootDir = getDevModeRootDir();
-  const keyPath = path.join(rootDir, KEY_FILE_NAME);
-
-  if (fs.existsSync(keyPath)) {
-    const rawHex = fs.readFileSync(keyPath, 'utf8').trim();
-    if (/^[a-fA-F0-9]{64}$/.test(rawHex)) {
-      cachedMasterKey = Buffer.from(rawHex, 'hex');
-      return cachedMasterKey;
-    }
+  // Deterministic HKDF-SHA256 derivation across code updates, restarts, and Cloud Run revisions
+  const runtimeKey = resolveRuntimeGeminiApiKey();
+  const salt = resolveAppletSaltIdentity();
+  if (runtimeKey && runtimeKey !== 'MY_GEMINI_API_KEY' && runtimeKey.length > 16) {
+    const derived = crypto.hkdfSync(
+      'sha256',
+      Buffer.from(runtimeKey, 'utf8'),
+      Buffer.from(salt, 'utf8'),
+      Buffer.from('voicelab-ai-devmode-aes256gcm-master-key-v2', 'utf8'),
+      32
+    );
+    cachedMasterKey = Buffer.from(derived);
+    return cachedMasterKey;
   }
 
+  const existingDisk = resolveLegacyDiskMasterKey();
+  if (existingDisk) {
+    cachedMasterKey = existingDisk;
+    return cachedMasterKey;
+  }
+
+  const rootDir = getDevModeRootDir();
+  const keyPath = path.join(rootDir, KEY_FILE_NAME);
   const fresh = crypto.randomBytes(32);
   fs.writeFileSync(keyPath, fresh.toString('hex'), { encoding: 'utf8', mode: 0o600 });
   try {
@@ -73,11 +128,11 @@ export function encryptDevSecretPayload<T extends object>(
   };
 }
 
-export function decryptDevSecretPayload<T extends object>(
+function attemptDecryptWithKey<T extends object>(
+  key: Buffer,
   envelope: EncryptedEnvelope,
   aadContext: string
 ): T {
-  const key = resolveDevEncryptionMasterKey();
   const iv = Buffer.from(envelope.ivHex, 'hex');
   const tag = Buffer.from(envelope.tagHex, 'hex');
   const ciphertext = Buffer.from(envelope.ciphertextHex, 'hex');
@@ -86,6 +141,75 @@ export function decryptDevSecretPayload<T extends object>(
   decipher.setAuthTag(tag);
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   return JSON.parse(plaintext.toString('utf8')) as T;
+}
+
+export function decryptDevSecretPayload<T extends object>(
+  envelope: EncryptedEnvelope,
+  aadContext: string
+): T {
+  const primaryKey = resolveDevEncryptionMasterKey();
+  try {
+    return attemptDecryptWithKey<T>(primaryKey, envelope, aadContext);
+  } catch (primaryErr) {
+    const legacyKey = resolveLegacyDiskMasterKey();
+    if (legacyKey && !legacyKey.equals(primaryKey)) {
+      return attemptDecryptWithKey<T>(legacyKey, envelope, aadContext);
+    }
+    throw primaryErr;
+  }
+}
+
+export function encryptCompressedVaultBuffer(
+  payload: unknown,
+  aadContext = 'voicelab-vault-blob-v1'
+): { buffer: Buffer; sha256: string } {
+  const key = resolveDevEncryptionMasterKey();
+  const rawJson = Buffer.from(JSON.stringify(payload), 'utf8');
+  const compressed = zlib.gzipSync(rawJson, { level: 6 });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(aadContext, 'utf8'));
+  const ciphertext = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  // Binary layout: [4-byte magic 'VLV1'][12-byte IV][16-byte AuthTag][Ciphertext]
+  const magic = Buffer.from('VLV1', 'ascii');
+  const combined = Buffer.concat([magic, iv, tag, ciphertext]);
+  const sha256 = crypto.createHash('sha256').update(combined).digest('hex');
+  return { buffer: combined, sha256 };
+}
+
+export function decryptCompressedVaultBuffer<T = any>(
+  encryptedBuf: Buffer,
+  aadContext = 'voicelab-vault-blob-v1'
+): T | null {
+  if (!Buffer.isBuffer(encryptedBuf) || encryptedBuf.length < 33) return null;
+  if (encryptedBuf.toString('ascii', 0, 4) !== 'VLV1') return null;
+  const iv = encryptedBuf.subarray(4, 16);
+  const tag = encryptedBuf.subarray(16, 32);
+  const ciphertext = encryptedBuf.subarray(32);
+
+  const tryKey = (key: Buffer): T | null => {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAAD(Buffer.from(aadContext, 'utf8'));
+      decipher.setAuthTag(tag);
+      const compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      const decompressed = zlib.gunzipSync(compressed);
+      return JSON.parse(decompressed.toString('utf8')) as T;
+    } catch {
+      return null;
+    }
+  };
+
+  const primaryKey = resolveDevEncryptionMasterKey();
+  const res = tryKey(primaryKey);
+  if (res !== null) return res;
+
+  const legacyKey = resolveLegacyDiskMasterKey();
+  if (legacyKey && !legacyKey.equals(primaryKey)) {
+    return tryKey(legacyKey);
+  }
+  return null;
 }
 
 export function maskSecretValue(raw: string | undefined | null): string {

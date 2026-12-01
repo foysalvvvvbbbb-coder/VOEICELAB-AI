@@ -665,5 +665,59 @@ service cloud.firestore {
           existing().ownerUid == request.auth.uid;
       }
     }
+
+    function isValidUserWorkspaceVaultBlob(data, targetUid, targetBlobId) {
+      return data.keys().hasAll([
+          'blobId', 'ownerUid', 'vaultCategory', 'schemaVersion',
+          'payloadSha256', 'encryptedPayload', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'blobId', 'ownerUid', 'vaultCategory', 'schemaVersion',
+          'payloadSha256', 'encryptedPayload', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.blobId) &&
+        data.blobId == targetBlobId &&
+        isValidId(data.ownerUid) &&
+        data.ownerUid == targetUid &&
+        data.ownerUid == request.auth.uid &&
+        data.vaultCategory in ['dev_mode', 'external_studio', 'production_projects', 'core_voicelab'] &&
+        data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10 &&
+        data.payloadSha256 is string && data.payloadSha256.size() == 64 && data.payloadSha256.matches('^[a-f0-9]{64}$') &&
+        data.encryptedPayload is bytes && data.encryptedPayload.size() >= 1 && data.encryptedPayload.size() <= 786432 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Persistent User-Isolated Encrypted Workspace Vault Blobs (Developer Mode APIs, External Studio Keys, Production Studio Projects)
+    match /userVaults/{uid}/blobs/{blobId} {
+      allow get: if isValidId(uid) &&
+        isValidId(blobId) &&
+        isDocOwner(uid) &&
+        (resource == null || existing().ownerUid == request.auth.uid);
+      allow list: if isDocOwner(uid) && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(uid) &&
+        isValidId(blobId) &&
+        isDocOwner(uid) &&
+        isValidUserWorkspaceVaultBlob(incoming(), uid, blobId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(uid) &&
+        isValidId(blobId) &&
+        isDocOwner(uid) &&
+        existing().ownerUid == request.auth.uid &&
+        isValidUserWorkspaceVaultBlob(incoming(), uid, blobId) &&
+        incoming().blobId == existing().blobId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().vaultCategory == existing().vaultCategory &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'schemaVersion', 'payloadSha256', 'encryptedPayload', 'updatedAt'
+        ]);
+      allow delete: if isValidId(uid) &&
+        isValidId(blobId) &&
+        isDocOwner(uid) &&
+        existing().ownerUid == request.auth.uid;
+    }
   }
 }

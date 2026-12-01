@@ -27,6 +27,7 @@ import type {
 import { fetchApiJson } from '../../utils/apiClient';
 
 interface DevProvidersPanelProps {
+  isOwner?: boolean;
   providers: DevProviderPublicSummary[];
   taskRouting: DevTaskRoutingConfig;
   onRefreshState: () => Promise<void>;
@@ -98,6 +99,7 @@ const TASK_LABELS: Array<{ id: DevTaskType; label: string; hint: string }> = [
 ];
 
 export const DevProvidersPanel: React.FC<DevProvidersPanelProps> = ({
+  isOwner = false,
   providers,
   taskRouting,
   onRefreshState,
@@ -124,7 +126,7 @@ export const DevProvidersPanel: React.FC<DevProvidersPanelProps> = ({
   const [customAuthHeaderName, setCustomAuthHeaderName] = useState('');
   const [organizationId, setOrganizationId] = useState('');
   const [projectId, setProjectId] = useState('');
-  const [dailyLimitDraft, setDailyLimitDraft] = useState('150');
+  const [dailyLimitDraft, setDailyLimitDraft] = useState(isOwner ? '' : '150');
   const [customHeaderPairs, setCustomHeaderPairs] = useState<Array<{ key: string; value: string }>>([]);
 
   const inspectedProvider = useMemo(() => {
@@ -158,7 +160,7 @@ export const DevProvidersPanel: React.FC<DevProvidersPanelProps> = ({
     setCustomAuthHeaderName('');
     setOrganizationId('');
     setProjectId('');
-    setDailyLimitDraft('150');
+    setDailyLimitDraft(isOwner ? '' : '150');
     setCustomHeaderPairs([]);
     setShowForm(true);
   };
@@ -174,7 +176,7 @@ export const DevProvidersPanel: React.FC<DevProvidersPanelProps> = ({
     setCustomAuthHeaderName(prov.customAuthHeaderName || '');
     setOrganizationId(prov.organizationId || '');
     setProjectId(prov.projectId || '');
-    setDailyLimitDraft(prov.dailyRequestLimit ? String(prov.dailyRequestLimit) : '');
+    setDailyLimitDraft(isOwner ? '' : prov.dailyRequestLimit ? String(prov.dailyRequestLimit) : '150');
     setCustomHeaderPairs(
       prov.customHeadersKeys.map((k) => ({ key: k, value: '' }))
     );
@@ -588,17 +590,26 @@ export const DevProvidersPanel: React.FC<DevProvidersPanelProps> = ({
 
             <div>
               <label className="block text-[11px] text-[#A2B5AA] mb-1">
-                Daily Request Cap (Safety Limit)
+                {isOwner
+                  ? 'Daily Request Cap (Admin: Unlimited — কোনো ডেইলি লিমিট নেই)'
+                  : 'Daily Request Cap (User Daily Limit)'}
               </label>
-              <input
-                type="number"
-                min={1}
-                max={10000}
-                value={dailyLimitDraft}
-                onChange={(e) => setDailyLimitDraft(e.target.value)}
-                placeholder="150"
-                className="w-full px-3 py-2 rounded-xl bg-[#0B1512] border border-[#19352A] font-mono text-[#F4F8F5]"
-              />
+              {isOwner ? (
+                <div className="w-full px-3 py-2 rounded-xl bg-[#0B1512] border border-[#42D9A0]/40 font-mono text-xs text-[#42D9A0] flex items-center justify-between">
+                  <span>Unlimited (Admin)</span>
+                  <span className="text-[10px] text-[#A2B5AA]">No Daily Limit</span>
+                </div>
+              ) : (
+                <input
+                  type="number"
+                  min={1}
+                  max={250}
+                  value={dailyLimitDraft}
+                  onChange={(e) => setDailyLimitDraft(e.target.value)}
+                  placeholder="150"
+                  className="w-full px-3 py-2 rounded-xl bg-[#0B1512] border border-[#19352A] font-mono text-[#F4F8F5]"
+                />
+              )}
             </div>
           </div>
 
@@ -721,7 +732,12 @@ export const DevProvidersPanel: React.FC<DevProvidersPanelProps> = ({
                         {prov.baseUrl}
                       </div>
                       <div className="text-[10px] font-mono text-[#A2B5AA] mt-0.5">
-                        Key: {prov.maskedKeyHint} · {prov.protocol}
+                        Key: {prov.maskedKeyHint} · {prov.protocol} ·{' '}
+                        <span className={isOwner ? 'text-[#42D9A0] font-semibold' : 'text-[#A2B5AA]'}>
+                          {isOwner
+                            ? 'Daily Limit: Unlimited (Admin)'
+                            : `Daily Limit: ${prov.dailyRequestLimit || 150} req/day`}
+                        </span>
                       </div>
                     </div>
 

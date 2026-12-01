@@ -31,11 +31,13 @@ import {
   deleteMcpServerForActor,
   deleteProviderForActor,
   DevModeStoreError,
+  getDeveloperEncryptedMirrorTokenForActor,
   getDeveloperStateForActor,
   removeManualModelForActor,
   resolveProviderAndCredentialsForActor,
   saveProviderTestResultForActor,
   setMcpToolPermissionForActor,
+  syncAndHydrateDeveloperStateForActor,
   updateDevModeSettingsForActor,
   updateMcpServerForActor,
   updateProviderForActor,
@@ -81,12 +83,40 @@ export function createProductionDevModeRouter(
     });
   }
 
-  // 1. Developer Mode Full State & Settings
+  // 1. Developer Mode Full State, Encrypted Vault Sync & Settings
   router.get('/state', deps.requireAuthenticatedSession, async (req, res) => {
     try {
       const actor = await deps.resolveCallerActor(req);
-      const state = getDeveloperStateForActor(actor);
-      res.status(200).type('application/json').json({ state });
+      const headerMirrorToken =
+        typeof req.headers['x-voicelab-dev-vault-mirror'] === 'string'
+          ? req.headers['x-voicelab-dev-vault-mirror']
+          : null;
+      const synced = await syncAndHydrateDeveloperStateForActor(actor, headerMirrorToken);
+      res.status(200).type('application/json').json({
+        state: synced.state,
+        encryptedVaultToken: synced.encryptedVaultToken,
+        restoredProvidersCount: synced.restoredProvidersCount
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/vault-sync', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const bodyMirrorToken =
+        typeof req.body?.encryptedVaultToken === 'string'
+          ? req.body.encryptedVaultToken
+          : typeof req.headers['x-voicelab-dev-vault-mirror'] === 'string'
+            ? req.headers['x-voicelab-dev-vault-mirror']
+            : null;
+      const synced = await syncAndHydrateDeveloperStateForActor(actor, bodyMirrorToken);
+      res.status(200).type('application/json').json({
+        state: synced.state,
+        encryptedVaultToken: synced.encryptedVaultToken,
+        restoredProvidersCount: synced.restoredProvidersCount
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -96,7 +126,10 @@ export function createProductionDevModeRouter(
     try {
       const actor = await deps.resolveCallerActor(req);
       const settings = await updateDevModeSettingsForActor(actor, req.body || {});
-      res.status(200).type('application/json').json({ settings });
+      res.status(200).type('application/json').json({
+        settings,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -107,7 +140,10 @@ export function createProductionDevModeRouter(
     try {
       const actor = await deps.resolveCallerActor(req);
       const state = getDeveloperStateForActor(actor);
-      res.status(200).type('application/json').json({ providers: state.providers });
+      res.status(200).type('application/json').json({
+        providers: state.providers,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -123,7 +159,10 @@ export function createProductionDevModeRouter(
         providerId: provider.providerId,
         message: `Added AI provider "${provider.name}" (${provider.kind}, ${provider.baseUrl}).`
       });
-      res.status(201).type('application/json').json({ provider });
+      res.status(201).type('application/json').json({
+        provider,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -137,7 +176,10 @@ export function createProductionDevModeRouter(
         String(req.params.providerId || '').trim(),
         req.body || {}
       );
-      res.status(200).type('application/json').json({ provider });
+      res.status(200).type('application/json').json({
+        provider,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -148,7 +190,11 @@ export function createProductionDevModeRouter(
       const actor = await deps.resolveCallerActor(req);
       const providerId = String(req.params.providerId || '').trim();
       await deleteProviderForActor(actor, providerId);
-      res.status(200).type('application/json').json({ deleted: true, providerId });
+      res.status(200).type('application/json').json({
+        deleted: true,
+        providerId,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -188,7 +234,8 @@ export function createProductionDevModeRouter(
 
       res.status(200).type('application/json').json({
         provider: updated,
-        testResult: testRes
+        testResult: testRes,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
       });
     } catch (err) {
       handleRouteError(res, err);
@@ -213,7 +260,10 @@ export function createProductionDevModeRouter(
           String(req.params.providerId || '').trim(),
           req.body || {}
         );
-        res.status(200).type('application/json').json({ provider });
+        res.status(200).type('application/json').json({
+          provider,
+          encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+        });
       } catch (err) {
         handleRouteError(res, err);
       }
@@ -231,7 +281,10 @@ export function createProductionDevModeRouter(
           String(req.params.providerId || '').trim(),
           decodeURIComponent(String(req.params.modelId || '').trim())
         );
-        res.status(200).type('application/json').json({ provider });
+        res.status(200).type('application/json').json({
+          provider,
+          encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+        });
       } catch (err) {
         handleRouteError(res, err);
       }
@@ -243,7 +296,10 @@ export function createProductionDevModeRouter(
     try {
       const actor = await deps.resolveCallerActor(req);
       const taskRouting = await updateTaskRoutingForActor(actor, req.body || {});
-      res.status(200).type('application/json').json({ taskRouting });
+      res.status(200).type('application/json').json({
+        taskRouting,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -258,7 +314,10 @@ export function createProductionDevModeRouter(
           ? [req.body]
           : [];
       const permissions = await updateToolPermissionsForActor(actor, updates);
-      res.status(200).type('application/json').json({ permissions });
+      res.status(200).type('application/json').json({
+        permissions,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -269,7 +328,10 @@ export function createProductionDevModeRouter(
     try {
       const actor = await deps.resolveCallerActor(req);
       const state = getDeveloperStateForActor(actor);
-      res.status(200).type('application/json').json({ mcpServers: state.mcpServers });
+      res.status(200).type('application/json').json({
+        mcpServers: state.mcpServers,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -279,7 +341,10 @@ export function createProductionDevModeRouter(
     try {
       const actor = await deps.resolveCallerActor(req);
       const server = await createMcpServerForActor(actor, req.body || {});
-      res.status(201).type('application/json').json({ server });
+      res.status(201).type('application/json').json({
+        server,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -293,7 +358,10 @@ export function createProductionDevModeRouter(
         String(req.params.serverId || '').trim(),
         req.body || {}
       );
-      res.status(200).type('application/json').json({ server });
+      res.status(200).type('application/json').json({
+        server,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -304,7 +372,11 @@ export function createProductionDevModeRouter(
       const actor = await deps.resolveCallerActor(req);
       const serverId = String(req.params.serverId || '').trim();
       await deleteMcpServerForActor(actor, serverId);
-      res.status(200).type('application/json').json({ deleted: true, serverId });
+      res.status(200).type('application/json').json({
+        deleted: true,
+        serverId,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -317,7 +389,10 @@ export function createProductionDevModeRouter(
         actor,
         String(req.params.serverId || '').trim()
       );
-      res.status(200).type('application/json').json({ server });
+      res.status(200).type('application/json').json({
+        server,
+        encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -335,7 +410,10 @@ export function createProductionDevModeRouter(
           decodeURIComponent(String(req.params.toolName || '').trim()),
           req.body?.level
         );
-        res.status(200).type('application/json').json({ server });
+        res.status(200).type('application/json').json({
+          server,
+          encryptedVaultToken: getDeveloperEncryptedMirrorTokenForActor(actor)
+        });
       } catch (err) {
         handleRouteError(res, err);
       }

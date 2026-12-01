@@ -211,6 +211,7 @@ export const DeveloperModeWorkspace: React.FC<DeveloperModeWorkspaceProps> = ({
 
       {activeTab === 'providers' && (
         <DevProvidersPanel
+          isOwner={Boolean(devState.isOwner || devState.settings.isAdminUnlimited)}
           providers={devState.providers}
           taskRouting={devState.taskRouting}
           onRefreshState={refreshState}

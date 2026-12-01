@@ -132,7 +132,9 @@ export const UsageReliabilityPanel: React.FC<UsageReliabilityPanelProps> = ({
                   {usageSummary.aiTokensToday.toLocaleString()}
                 </div>
                 <div className="text-[10px] text-[#42D9A0] font-mono">
-                  Limit: {usageSummary.quotas.dailyAiTokenHardLimit.toLocaleString()}
+                  {usageSummary.isOwner || usageSummary.quotas.dailyAiTokenHardLimit === 0
+                    ? 'Limit: Unlimited (Admin)'
+                    : `Limit: ${usageSummary.quotas.dailyAiTokenHardLimit.toLocaleString()}`}
                 </div>
               </div>
 
@@ -152,7 +154,9 @@ export const UsageReliabilityPanel: React.FC<UsageReliabilityPanelProps> = ({
               <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3">
                 <div className="text-[#A2B5AA] text-[11px]">Render &amp; Worker Usage</div>
                 <div className="font-mono font-bold text-[#F4F8F5] mt-1">
-                  {usageSummary.renderSecondsToday}s / {usageSummary.quotas.dailyRenderSecondsLimit}s
+                  {usageSummary.isOwner || usageSummary.quotas.dailyRenderSecondsLimit === 0
+                    ? `${usageSummary.renderSecondsToday}s / Unlimited`
+                    : `${usageSummary.renderSecondsToday}s / ${usageSummary.quotas.dailyRenderSecondsLimit}s`}
                 </div>
                 <div className="text-[10px] text-[#A2B5AA] font-mono">
                   Workers Online: {usageSummary.activeWorkersCount} · Jobs: {usageSummary.renderJobsTotal}
@@ -194,42 +198,58 @@ export const UsageReliabilityPanel: React.FC<UsageReliabilityPanelProps> = ({
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
-                <div>
-                  <label className="block text-[11px] text-[#A2B5AA] mb-1">
-                    Daily Token Pre-Warning (80% alert)
-                  </label>
-                  <input
-                    type="number"
-                    min={10000}
-                    step={10000}
-                    value={tokenWarnLimit}
-                    onChange={(e) => setTokenWarnLimit(Number(e.target.value))}
-                    className="w-full px-3 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] font-mono text-[#F4F8F5]"
-                  />
+              {usageSummary.isOwner ? (
+                <div className="rounded-xl border border-[#42D9A0]/40 bg-[#12231D] px-3.5 py-2.5 text-xs text-[#42D9A0] flex items-center justify-between gap-2">
+                  <span>
+                    <strong>Admin Unlimited Mode:</strong> অ্যাডমিনের জন্য এজেন্ট ব্যবহারে কোনো ডেইলি রিকোয়েস্ট বা টোকেন লিমিট নেই (Unlimited)। সাধারণ ইউজারদের জন্য ডেইলি লিমিট সক্রিয় রয়েছে।
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingLimits}
+                    onClick={() => void handleSaveUsageControls()}
+                    className="px-3 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    {savingLimits ? 'Saving...' : 'Save Preference'}
+                  </button>
                 </div>
-                <div>
-                  <label className="block text-[11px] text-[#A2B5AA] mb-1">
-                    Daily Token Hard Limit
-                  </label>
-                  <input
-                    type="number"
-                    min={20000}
-                    step={25000}
-                    value={tokenHardLimit}
-                    onChange={(e) => setTokenHardLimit(Number(e.target.value))}
-                    className="w-full px-3 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] font-mono text-[#F4F8F5]"
-                  />
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                  <div>
+                    <label className="block text-[11px] text-[#A2B5AA] mb-1">
+                      Daily Token Pre-Warning (80% alert)
+                    </label>
+                    <input
+                      type="number"
+                      min={10000}
+                      step={10000}
+                      value={tokenWarnLimit}
+                      onChange={(e) => setTokenWarnLimit(Number(e.target.value))}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] font-mono text-[#F4F8F5]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#A2B5AA] mb-1">
+                      Daily Token Hard Limit
+                    </label>
+                    <input
+                      type="number"
+                      min={20000}
+                      step={25000}
+                      value={tokenHardLimit}
+                      onChange={(e) => setTokenHardLimit(Number(e.target.value))}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] font-mono text-[#F4F8F5]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingLimits}
+                    onClick={() => void handleSaveUsageControls()}
+                    className="px-4 py-2 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
+                  >
+                    {savingLimits ? 'Saving...' : 'Save Quota Controls'}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={savingLimits}
-                  onClick={() => void handleSaveUsageControls()}
-                  className="px-4 py-2 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
-                >
-                  {savingLimits ? 'Saving...' : 'Save Quota Controls'}
-                </button>
-              </div>
+              )}
 
               <p className="text-[11px] text-[#A2B5AA]">
                 {usageSummary.quotas.honestResourceDisclosure}

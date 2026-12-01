@@ -31,6 +31,11 @@ import {
   getExternalProviderDescriptor
 } from './externalProviders/providerCatalog.ts';
 import type { DecryptedProviderCredentials } from './externalProviders/types.ts';
+import { resolveRuntimeGeminiApiKey } from './aiPipelines.ts';
+import {
+  loadEncryptedBlobFromWorkspaceSeedSync,
+  saveEncryptedBlobToWorkspaceSeedSync
+} from './persistentWorkspaceVault.ts';
 import { resolveVoiceLabStoragePaths } from './storagePaths.ts';
 
 const execFileAsync = promisify(execFile);
@@ -43,6 +48,7 @@ export interface CallerActorContext {
   email: string | null;
   isOwner: boolean;
   sessionId: string | null;
+  firebaseIdToken?: string | null;
 }
 
 interface EncryptedCredentialEnvelope {
@@ -165,6 +171,24 @@ function getExternalStudioPaths(): ExternalStudioPaths {
 }
 
 let cachedMasterKey: Buffer | null = null;
+let cachedLegacyMasterKey: Buffer | null = null;
+
+function resolveLegacyExternalDiskKey(): Buffer | null {
+  if (cachedLegacyMasterKey) return cachedLegacyMasterKey;
+  const paths = getExternalStudioPaths();
+  try {
+    if (fs.existsSync(paths.masterKeyFile)) {
+      const hex = fs.readFileSync(paths.masterKeyFile, 'utf8').trim();
+      if (/^[a-f0-9]{64}$/i.test(hex)) {
+        cachedLegacyMasterKey = Buffer.from(hex, 'hex');
+        return cachedLegacyMasterKey;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
 
 function resolveEncryptionMasterKey(): Buffer {
   if (cachedMasterKey) return cachedMasterKey;
@@ -175,19 +199,27 @@ function resolveEncryptionMasterKey(): Buffer {
     return cachedMasterKey;
   }
 
-  const paths = getExternalStudioPaths();
-  try {
-    if (fs.existsSync(paths.masterKeyFile)) {
-      const hex = fs.readFileSync(paths.masterKeyFile, 'utf8').trim();
-      if (/^[a-f0-9]{64}$/i.test(hex)) {
-        cachedMasterKey = Buffer.from(hex, 'hex');
-        return cachedMasterKey;
-      }
-    }
-  } catch {
-    // Fall through to generate durable local key
+  // Deterministic HKDF-SHA256 derivation across code updates and Cloud Run restarts
+  const runtimeKey = resolveRuntimeGeminiApiKey();
+  if (runtimeKey && runtimeKey !== 'MY_GEMINI_API_KEY' && runtimeKey.length > 16) {
+    const derived = crypto.hkdfSync(
+      'sha256',
+      Buffer.from(runtimeKey, 'utf8'),
+      Buffer.from('voicelab-ai-external-studio-salt-v2', 'utf8'),
+      Buffer.from('voicelab-ai-external-studio-aes256gcm-master-key-v2', 'utf8'),
+      32
+    );
+    cachedMasterKey = Buffer.from(derived);
+    return cachedMasterKey;
   }
 
+  const legacyDisk = resolveLegacyExternalDiskKey();
+  if (legacyDisk) {
+    cachedMasterKey = legacyDisk;
+    return cachedMasterKey;
+  }
+
+  const paths = getExternalStudioPaths();
   const fresh = crypto.randomBytes(32);
   fs.writeFileSync(paths.masterKeyFile, fresh.toString('hex'), { encoding: 'utf8', mode: 0o600 });
   cachedMasterKey = fresh;
@@ -212,14 +244,14 @@ function encryptCredentials(
   };
 }
 
-function decryptCredentials(
+function decryptWithSpecificKey(
+  key: Buffer,
   envelope: EncryptedCredentialEnvelope,
   aadContext: string
 ): DecryptedProviderCredentials {
-  const masterKey = resolveEncryptionMasterKey();
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm',
-    masterKey,
+    key,
     Buffer.from(envelope.ivHex, 'hex')
   );
   decipher.setAAD(Buffer.from(aadContext, 'utf8'));
@@ -229,6 +261,22 @@ function decryptCredentials(
     decipher.final()
   ]);
   return JSON.parse(decrypted.toString('utf8')) as DecryptedProviderCredentials;
+}
+
+function decryptCredentials(
+  envelope: EncryptedCredentialEnvelope,
+  aadContext: string
+): DecryptedProviderCredentials {
+  const primaryKey = resolveEncryptionMasterKey();
+  try {
+    return decryptWithSpecificKey(primaryKey, envelope, aadContext);
+  } catch (err) {
+    const legacyKey = resolveLegacyExternalDiskKey();
+    if (legacyKey && !legacyKey.equals(primaryKey)) {
+      return decryptWithSpecificKey(legacyKey, envelope, aadContext);
+    }
+    throw err;
+  }
 }
 
 export function maskSecretValue(raw: string | undefined): string {
@@ -253,22 +301,75 @@ export function resolveSafeExternalChild(baseDir: string, filename: string): str
 }
 
 function readJsonArraySync<T>(filePath: string): T[] {
+  const paths = getExternalStudioPaths();
   try {
-    if (!fs.existsSync(filePath)) return [];
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as T[];
+      }
+    }
   } catch {
-    return [];
+    // Fall through to seed backup check
   }
+
+  // If local disk was reset after a code update or container restart, restore from encrypted workspace seed
+  if (filePath === paths.keysFile) {
+    const restored = loadEncryptedBlobFromWorkspaceSeedSync<T[]>({
+      slotKey: 'external_studio::keys',
+      vaultCategory: 'external_studio',
+      ownerKey: 'global_encrypted_keys'
+    });
+    if (Array.isArray(restored) && restored.length > 0) {
+      try {
+        fs.writeFileSync(filePath, JSON.stringify(restored, null, 2), 'utf8');
+      } catch {
+        // Ignore
+      }
+      return restored;
+    }
+  } else if (filePath === paths.poolConfigFile) {
+    const restored = loadEncryptedBlobFromWorkspaceSeedSync<T[]>({
+      slotKey: 'external_studio::pool_policies',
+      vaultCategory: 'external_studio',
+      ownerKey: 'global_pool_policies'
+    });
+    if (Array.isArray(restored) && restored.length > 0) {
+      try {
+        fs.writeFileSync(filePath, JSON.stringify(restored, null, 2), 'utf8');
+      } catch {
+        // Ignore
+      }
+      return restored;
+    }
+  }
+  return [];
 }
 
 let writeQueue: Promise<void> = Promise.resolve();
 
 function enqueueAtomicWrite(filePath: string, data: unknown): Promise<void> {
+  const paths = getExternalStudioPaths();
   writeQueue = writeQueue.then(async () => {
     const tmp = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     await fs.promises.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
     await fs.promises.rename(tmp, filePath);
+
+    if (filePath === paths.keysFile) {
+      saveEncryptedBlobToWorkspaceSeedSync({
+        slotKey: 'external_studio::keys',
+        vaultCategory: 'external_studio',
+        ownerKey: 'global_encrypted_keys',
+        payload: data
+      });
+    } else if (filePath === paths.poolConfigFile) {
+      saveEncryptedBlobToWorkspaceSeedSync({
+        slotKey: 'external_studio::pool_policies',
+        vaultCategory: 'external_studio',
+        ownerKey: 'global_pool_policies',
+        payload: data
+      });
+    }
   });
   return writeQueue;
 }

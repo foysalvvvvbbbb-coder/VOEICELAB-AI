@@ -394,6 +394,34 @@
         "payload",
         "createdAt"
       ]
+    },
+    "UserWorkspaceVaultBlob": {
+      "title": "UserWorkspaceVaultBlob",
+      "description": "User-isolated AES-256-GCM encrypted binary snapshot storing Developer Mode AI providers, MCP servers, conversations, External Studio keys, and Production Studio projects across code updates and container restarts.",
+      "type": "object",
+      "properties": {
+        "blobId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "ownerUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "vaultCategory": {
+          "type": "string",
+          "enum": ["dev_mode", "external_studio", "production_projects", "core_voicelab"]
+        },
+        "schemaVersion": { "type": "integer" },
+        "payloadSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 },
+        "encryptedPayload": { "type": "string", "format": "byte" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "blobId",
+        "ownerUid",
+        "vaultCategory",
+        "schemaVersion",
+        "payloadSha256",
+        "encryptedPayload",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -440,6 +468,10 @@
     "/savedVoices/{voiceId}/conditioningChunks/{chunkId}": {
       "schema": { "$ref": "#/entities/SavedVoiceConditioningChunk" },
       "description": "User-isolated immutable lossless FLAC conditioning audio chunks strictly accessible to ownerUid only."
+    },
+    "/userVaults/{uid}/blobs/{blobId}": {
+      "schema": { "$ref": "#/entities/UserWorkspaceVaultBlob" },
+      "description": "User-isolated AES-256-GCM encrypted workspace vault blobs preserving Developer Mode APIs, External Studio keys, and Production Studio projects across deployments."
     }
   }
 }

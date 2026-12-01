@@ -8362,7 +8362,10 @@ async function startServer() {
           uid: fbIdentity?.uid || null,
           email: fbIdentity?.email || null,
           isOwner: fbIdentity?.role === 'owner',
-          sessionId: sess?.valid && sess.sessionId ? sess.sessionId : null
+          sessionId: sess?.valid && sess.sessionId ? sess.sessionId : null,
+          firebaseIdToken: fbIdentity
+            ? extractBearerTokenFromAuthHeader(req.headers.authorization)
+            : null
         };
       }
     })
@@ -8380,7 +8383,10 @@ async function startServer() {
           uid: fbIdentity?.uid || null,
           email: fbIdentity?.email || null,
           isOwner: fbIdentity?.role === 'owner',
-          sessionId: sess?.valid && sess.sessionId ? sess.sessionId : null
+          sessionId: sess?.valid && sess.sessionId ? sess.sessionId : null,
+          firebaseIdToken: fbIdentity
+            ? extractBearerTokenFromAuthHeader(req.headers.authorization)
+            : null
         };
       }
     })

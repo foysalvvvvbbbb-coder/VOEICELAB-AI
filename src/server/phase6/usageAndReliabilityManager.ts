@@ -8,7 +8,11 @@ import type {
   UsageQuotaConfig,
   UserUsageControlSummary
 } from '../../types/productionPhase6.ts';
-import { getDeveloperStateForActor, updateDevModeSettingsForActor } from '../devMode/devModeStore.ts';
+import {
+  getDeveloperStateForActor,
+  isAdminActor,
+  updateDevModeSettingsForActor
+} from '../devMode/devModeStore.ts';
 import type { CallerActorContext } from '../externalStudioStore.ts';
 import {
   listProductionProjectsForActor,
@@ -47,20 +51,32 @@ function getQuotaFilePath(actorKey: string): string {
 function readQuotaConfig(actorKey: string, isOwner: boolean): UsageQuotaConfig {
   const file = getQuotaFilePath(actorKey);
   const base: UsageQuotaConfig = {
-    tierLabel: isOwner ? 'Custom Owner Quota' : 'Free Studio Tier',
+    tierLabel: isOwner ? 'Admin Unlimited Tier (No Daily Limit)' : 'Free Studio Tier',
     paidApiBillingEnabled: false,
-    dailyAiRequestLimit: DEFAULT_FREE_LIMITS.dailyAiRequestLimit,
-    dailyAiTokenWarningLimit: DEFAULT_FREE_LIMITS.dailyAiTokenWarningLimit,
-    dailyAiTokenHardLimit: DEFAULT_FREE_LIMITS.dailyAiTokenHardLimit,
-    dailyRenderSecondsLimit: DEFAULT_FREE_LIMITS.dailyRenderSecondsLimit,
-    maxRegisteredWorkers: DEFAULT_FREE_LIMITS.maxRegisteredWorkers,
-    maxStorageBytes: DEFAULT_FREE_LIMITS.maxStorageBytes,
-    honestResourceDisclosure:
-      'VoiceLab AI Free Studio operates within real host CPU/RAM/disk boundaries (shared 2-thread Cloud FFmpeg, 512 MB free storage quota, BYOK AI keys). No unlimited free GPU/cloud claims are made.'
+    dailyAiRequestLimit: isOwner ? 0 : DEFAULT_FREE_LIMITS.dailyAiRequestLimit,
+    dailyAiTokenWarningLimit: isOwner ? 0 : DEFAULT_FREE_LIMITS.dailyAiTokenWarningLimit,
+    dailyAiTokenHardLimit: isOwner ? 0 : DEFAULT_FREE_LIMITS.dailyAiTokenHardLimit,
+    dailyRenderSecondsLimit: isOwner ? 0 : DEFAULT_FREE_LIMITS.dailyRenderSecondsLimit,
+    maxRegisteredWorkers: isOwner ? 50 : DEFAULT_FREE_LIMITS.maxRegisteredWorkers,
+    maxStorageBytes: isOwner ? 50 * 1024 * 1024 * 1024 : DEFAULT_FREE_LIMITS.maxStorageBytes,
+    honestResourceDisclosure: isOwner
+      ? 'Admin Unlimited Mode: No daily AI Agent request or token limits are enforced for the Workspace Owner/Admin. Non-admin users remain governed by daily limits.'
+      : 'VoiceLab AI Free Studio operates within real host CPU/RAM/disk boundaries (shared 2-thread Cloud FFmpeg, 512 MB free storage quota, BYOK AI keys, and daily Agent usage limits).'
   };
   if (!fs.existsSync(file)) return base;
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<UsageQuotaConfig>;
+    if (isOwner) {
+      return {
+        ...base,
+        ...parsed,
+        tierLabel: 'Admin Unlimited Tier (No Daily Limit)',
+        dailyAiRequestLimit: 0,
+        dailyAiTokenWarningLimit: 0,
+        dailyAiTokenHardLimit: 0,
+        paidApiBillingEnabled: Boolean(parsed.paidApiBillingEnabled)
+      };
+    }
     return {
       ...base,
       ...parsed,
@@ -80,8 +96,9 @@ async function writeQuotaConfig(actorKey: string, cfg: UsageQuotaConfig): Promis
 
 export function getUsageControlSummaryForActor(actor: CallerActorContext): UserUsageControlSummary {
   const actorKey = resolvePhase6ActorKey(actor);
+  const isAdmin = isAdminActor(actor);
   const dateKey = new Date().toISOString().slice(0, 10);
-  const quotas = readQuotaConfig(actorKey, actor.isOwner);
+  const quotas = readQuotaConfig(actorKey, isAdmin);
   const devState = getDeveloperStateForActor(actor);
 
   const aiTodayReq = Object.values(devState.usage.byProvider || {}).reduce(
@@ -114,14 +131,14 @@ export function getUsageControlSummaryForActor(actor: CallerActorContext): UserU
   const telemetry = getRenderSystemTelemetryForActor(actor);
 
   const warnLimit = quotas.dailyAiTokenWarningLimit || DEFAULT_FREE_LIMITS.dailyAiTokenWarningLimit;
-  const aiWarningActive = aiTokensToday >= Math.floor(warnLimit * 0.8);
+  const aiWarningActive = !isAdmin && aiTokensToday >= Math.floor(warnLimit * 0.8);
   const aiWarningMessage = aiWarningActive
     ? `AI token usage today (${aiTokensToday.toLocaleString()}) has reached >=80% of warning limit (${warnLimit.toLocaleString()}).`
     : null;
 
   return {
     actorKey,
-    isOwner: actor.isOwner,
+    isOwner: isAdmin,
     dateKey,
     aiRequestsToday: aiTodayReq,
     aiRequestsTotal: devState.usage.totalRequests,
@@ -152,9 +169,12 @@ export function getUsageControlSummaryForActor(actor: CallerActorContext): UserU
 }
 
 export function enforceRenderQuotaForActor(actor: CallerActorContext): void {
+  if (isAdminActor(actor)) {
+    return;
+  }
   const summary = getUsageControlSummaryForActor(actor);
   if (
-    !actor.isOwner &&
+    !summary.isOwner &&
     summary.renderSecondsToday >= summary.quotas.dailyRenderSecondsLimit
   ) {
     throw new ProductionStudioError(
@@ -163,7 +183,7 @@ export function enforceRenderQuotaForActor(actor: CallerActorContext): void {
       `Daily free render time quota reached (${summary.renderSecondsToday}s / ${summary.quotas.dailyRenderSecondsLimit}s).`
     );
   }
-  if (!actor.isOwner && summary.storageUsedBytes >= summary.quotas.maxStorageBytes) {
+  if (!summary.isOwner && summary.storageUsedBytes >= summary.quotas.maxStorageBytes) {
     throw new ProductionStudioError(
       429,
       'STORAGE_QUOTA_REACHED',

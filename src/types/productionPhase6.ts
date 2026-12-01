@@ -118,7 +118,7 @@ export interface WorkerJobLeasePayload {
 }
 
 export interface UsageQuotaConfig {
-  tierLabel: 'Free Studio Tier' | 'Custom Owner Quota';
+  tierLabel: 'Free Studio Tier' | 'Custom Owner Quota' | 'Admin Unlimited Tier (No Daily Limit)';
   paidApiBillingEnabled: boolean;
   dailyAiRequestLimit: number;
   dailyAiTokenWarningLimit: number;

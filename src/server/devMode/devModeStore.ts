@@ -563,10 +563,37 @@ function sanitizeCustomHeadersInput(
   return out;
 }
 
+const ADMIN_OWNER_EMAILS = new Set(['foysalvvvvbbbb@gmail.com']);
+const ADMIN_OWNER_UIDS = new Set(['iFnfV0iepKR1OWAzE60nTOAsERl2']);
+const NON_ADMIN_DEFAULT_DAILY_REQ_LIMIT = 150;
+const NON_ADMIN_MAX_DAILY_REQ_LIMIT = 250;
+const NON_ADMIN_MAX_DAILY_TOKEN_HARD_LIMIT = 500_000;
+
+export function isAdminActor(actor: CallerActorContext): boolean {
+  if (!actor) return false;
+  if (actor.isOwner === true) return true;
+  const role = String((actor as any).role || '').toUpperCase();
+  if (role === 'OWNER' || role === 'ADMIN' || role === 'SUPER_ADMIN') {
+    return true;
+  }
+  if (actor.email && ADMIN_OWNER_EMAILS.has(actor.email.trim().toLowerCase())) {
+    return true;
+  }
+  if (actor.uid && ADMIN_OWNER_UIDS.has(actor.uid.trim())) {
+    return true;
+  }
+  return false;
+}
+
 export function getDeveloperStateForActor(actor: CallerActorContext): DevDeveloperState {
   const ws = readActorWorkspace(actor);
+  const isAdmin = isAdminActor(actor);
   return {
-    settings: ws.settings,
+    isOwner: isAdmin,
+    settings: {
+      ...ws.settings,
+      isAdminUnlimited: isAdmin
+    },
     providers: ws.providers.map(toProviderPublicSummary),
     taskRouting: ws.taskRouting,
     permissions: ws.permissions,
@@ -585,6 +612,9 @@ export async function updateDevModeSettingsForActor(
 ): Promise<DevModeSettings> {
   return enqueueDevStore(async () => {
     const ws = readActorWorkspace(actor);
+    const isAdmin = isAdminActor(actor);
+    const maxHardTokens = isAdmin ? 100_000_000 : NON_ADMIN_MAX_DAILY_TOKEN_HARD_LIMIT;
+    const maxWarnTokens = isAdmin ? 50_000_000 : NON_ADMIN_MAX_DAILY_TOKEN_HARD_LIMIT;
     ws.settings = {
       enabled:
         typeof patch.enabled === 'boolean' ? patch.enabled : ws.settings.enabled,
@@ -614,16 +644,17 @@ export async function updateDevModeSettingsForActor(
         typeof patch.dailyTokenWarningLimit === 'number' &&
         Number.isFinite(patch.dailyTokenWarningLimit) &&
         patch.dailyTokenWarningLimit >= 10_000 &&
-        patch.dailyTokenWarningLimit <= 50_000_000
+        patch.dailyTokenWarningLimit <= maxWarnTokens
           ? Math.round(patch.dailyTokenWarningLimit)
-          : ws.settings.dailyTokenWarningLimit || 200_000,
+          : Math.min(ws.settings.dailyTokenWarningLimit || 200_000, maxWarnTokens),
       dailyTokenHardLimit:
         typeof patch.dailyTokenHardLimit === 'number' &&
         Number.isFinite(patch.dailyTokenHardLimit) &&
         patch.dailyTokenHardLimit >= 20_000 &&
-        patch.dailyTokenHardLimit <= 100_000_000
+        patch.dailyTokenHardLimit <= maxHardTokens
           ? Math.round(patch.dailyTokenHardLimit)
-          : ws.settings.dailyTokenHardLimit || 500_000
+          : Math.min(ws.settings.dailyTokenHardLimit || 500_000, maxHardTokens),
+      isAdminUnlimited: isAdmin
     };
     await writeActorWorkspace(ws);
     return ws.settings;
@@ -1411,34 +1442,51 @@ function estimateModelTokenCostUsd(
 }
 
 // Usage tracking & daily rate limits
+// Admin / Owner has NO daily request or token limit (Unlimited).
+// All other users remain subject to daily request and token limits.
 export function checkProviderDailyLimitForActor(
   actor: CallerActorContext,
   providerId: string
 ): { warningMessage: string | null } {
+  if (isAdminActor(actor)) {
+    return { warningMessage: null };
+  }
+
   const ws = readActorWorkspace(actor);
   const prov = ws.providers.find((p) => p.providerId === providerId);
   const todayKey = new Date().toISOString().slice(0, 10);
 
-  if (prov && prov.dailyRequestLimit) {
+  const effectiveDailyReqLimit =
+    prov && typeof prov.dailyRequestLimit === 'number' && prov.dailyRequestLimit > 0
+      ? Math.min(prov.dailyRequestLimit, NON_ADMIN_MAX_DAILY_REQ_LIMIT)
+      : NON_ADMIN_DEFAULT_DAILY_REQ_LIMIT;
+
+  if (prov) {
     const entry = ws.usage.byProvider[providerId];
-    if (entry && entry.todayDateKey === todayKey && entry.todayRequests >= prov.dailyRequestLimit) {
+    if (entry && entry.todayDateKey === todayKey && entry.todayRequests >= effectiveDailyReqLimit) {
       throw new DevModeStoreError(
         429,
         'PROVIDER_DAILY_LIMIT_REACHED',
-        `Daily Developer Mode safety limit reached for "${prov.name}" (${prov.dailyRequestLimit} requests today). Increase the limit in Provider Settings if intentional.`
+        `Daily Agent usage limit reached for "${prov.name}" (${effectiveDailyReqLimit} requests today). Daily limit resets tomorrow.`
       );
     }
   }
 
   const todayTokens = ws.usage.todayDateKey === todayKey ? ws.usage.todayTokens || 0 : 0;
-  const hardLimit = ws.settings.dailyTokenHardLimit || 500_000;
-  const warnLimit = ws.settings.dailyTokenWarningLimit || 200_000;
+  const hardLimit = Math.min(
+    ws.settings.dailyTokenHardLimit || NON_ADMIN_MAX_DAILY_TOKEN_HARD_LIMIT,
+    NON_ADMIN_MAX_DAILY_TOKEN_HARD_LIMIT
+  );
+  const warnLimit = Math.min(
+    ws.settings.dailyTokenWarningLimit || 200_000,
+    hardLimit
+  );
 
   if (todayTokens >= hardLimit) {
     throw new DevModeStoreError(
       429,
       'DAILY_TOKEN_LIMIT_REACHED',
-      `Daily AI token limit reached (${todayTokens.toLocaleString()} / ${hardLimit.toLocaleString()} tokens). Adjust your Usage Quota in Settings if needed.`
+      `Daily AI Agent token limit reached (${todayTokens.toLocaleString()} / ${hardLimit.toLocaleString()} tokens). Daily limit resets tomorrow.`
     );
   }
 

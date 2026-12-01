@@ -426,9 +426,11 @@ export interface DevModeSettings {
   enablePaidCostEstimation?: boolean;
   dailyTokenWarningLimit?: number;
   dailyTokenHardLimit?: number;
+  isAdminUnlimited?: boolean;
 }
 
 export interface DevDeveloperState {
+  isOwner?: boolean;
   settings: DevModeSettings;
   providers: DevProviderPublicSummary[];
   taskRouting: DevTaskRoutingConfig;
