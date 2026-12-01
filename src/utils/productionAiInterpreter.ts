@@ -20,8 +20,8 @@ import type {
   ProductionSourceCode,
   ProductionSvgGraphic,
   ProductionTimeline
-} from '../types/productionStudio';
-import { createSubtitleTextLayersFromCues, parseSrtContent } from './productionSrtUtils';
+} from '../types/productionStudio.ts';
+import { createSubtitleTextLayersFromCues, parseSrtContent } from './productionSrtUtils.ts';
 
 const ALLOWED_REACT_IMPORTS = new Set([
   'react',

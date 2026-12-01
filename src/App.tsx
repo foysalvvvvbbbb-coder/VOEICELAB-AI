@@ -672,18 +672,18 @@ function AppContent() {
               <button
                 type="button"
                 onClick={() => setActiveScreen('dashboard')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   activeScreen === 'dashboard'
                     ? 'bg-[#19352A] text-[#42D9A0]'
                     : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
                 }`}
               >
-                Dashboard
+                Home
               </button>
               <button
                 type="button"
                 onClick={() => setActiveScreen('text-to-speech')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   activeScreen === 'text-to-speech'
                     ? 'bg-[#19352A] text-[#42D9A0]'
                     : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
@@ -694,18 +694,18 @@ function AppContent() {
               <button
                 type="button"
                 onClick={() => setActiveScreen('voice-cloning')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   activeScreen === 'voice-cloning'
                     ? 'bg-[#19352A] text-[#42D9A0]'
                     : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
                 }`}
               >
-                Cloning
+                Clone
               </button>
               <button
                 type="button"
                 onClick={() => setActiveScreen('srt-generator')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   activeScreen === 'srt-generator'
                     ? 'bg-[#19352A] text-[#42D9A0]'
                     : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
@@ -715,25 +715,25 @@ function AppContent() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveScreen('external-voice-studio')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  activeScreen === 'external-voice-studio'
-                    ? 'bg-[#19352A] text-[#42D9A0]'
-                    : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
-                }`}
-              >
-                External Studio
-              </button>
-              <button
-                type="button"
                 onClick={() => setActiveScreen('production-studio')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   activeScreen === 'production-studio'
                     ? 'bg-[#19352A] text-[#42D9A0]'
                     : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
                 }`}
               >
                 Video Studio
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveScreen('external-voice-studio')}
+                className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeScreen === 'external-voice-studio'
+                    ? 'bg-[#19352A] text-[#42D9A0]'
+                    : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
+                }`}
+              >
+                External
               </button>
               <button
                 type="button"
@@ -1032,8 +1032,8 @@ function AppContent() {
                 </section>
               )}
 
-              {/* Three Primary Feature Cards Side-by-Side on Desktop, Stacked on Mobile */}
-              <section className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5 items-stretch">
+              {/* Four Primary Feature Cards Side-by-Side on Desktop, 2-Col on Tablet, Stacked on Mobile */}
+              <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5 items-stretch">
                 {/* Primary Card 1: Text to Speech (Admin Cloned Character Voice) */}
                 <div className="bg-[#12231D] border border-[#16A36A]/60 hover:border-[#42D9A0] rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-5 transition-colors shadow-sm">
                   <div className="flex items-start justify-between gap-3">
@@ -1162,6 +1162,47 @@ function AppContent() {
                   >
                     <Play className="w-4 h-4 fill-current" />
                     <span>Start Transcription</span>
+                  </button>
+                </div>
+
+                {/* Primary Card 4: Video Studio (Code-to-Video Production Studio) */}
+                <div className="bg-[#12231D] border border-[#16A36A]/60 hover:border-[#42D9A0] rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-5 transition-colors shadow-sm">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <div className="w-12 h-12 rounded-2xl bg-[#19352A] border border-[#16A36A]/50 flex items-center justify-center shrink-0">
+                        <Clapperboard className="w-6 h-6 text-[#42D9A0]" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h2 className="text-lg sm:text-xl font-bold text-[#F4F8F5] tracking-tight">
+                            Video Studio
+                          </h2>
+                          <span className="px-2 py-0.5 rounded-md bg-[#19352A] border border-[#16A36A]/50 text-[10px] font-semibold text-[#42D9A0]">
+                            Free
+                          </span>
+                        </div>
+                        <p className="text-xs sm:text-sm text-[#A2B5AA] mt-1 line-clamp-2 leading-relaxed">
+                          Build &amp; edit code-driven videos, timelines, layers, and AI scenes.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveScreen('production-studio')}
+                      aria-label="Open Video Studio"
+                      className="w-8 h-8 rounded-full bg-[#19352A]/70 hover:bg-[#16A36A] text-[#A2B5AA] hover:text-[#F4F8F5] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                    >
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveScreen('production-studio')}
+                    className="w-full py-2.5 px-5 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-[#F4F8F5] font-semibold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-sm whitespace-nowrap"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>Open Video Studio</span>
                   </button>
                 </div>
               </section>
@@ -1426,6 +1467,14 @@ function AppContent() {
                 className="hover:text-[#F4F8F5] transition-colors cursor-pointer"
               >
                 Audio to SRT
+              </button>
+              <span>·</span>
+              <button
+                type="button"
+                onClick={() => setActiveScreen('production-studio')}
+                className="hover:text-[#F4F8F5] transition-colors cursor-pointer"
+              >
+                Video Studio
               </button>
               <span>·</span>
               <button

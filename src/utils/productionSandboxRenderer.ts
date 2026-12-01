@@ -1,10 +1,10 @@
 import { transform } from 'sucrase';
-import type { ProductionProject } from '../types/productionStudio';
+import type { ProductionProject } from '../types/productionStudio.ts';
 import type {
   EvaluatedLayerFrame,
   PreviewResolutionPreset,
   ResolvedPlaybackFrame
-} from './productionTimelineEngine';
+} from './productionTimelineEngine.ts';
 
 export interface TranspiledBundleResult {
   compiledJs: string;

@@ -69,7 +69,7 @@ jobs:
 
       - name: Smoke-test production Express server & /api/health
         run: |
-          NODE_ENV=production PORT=3099 npx tsx server.ts >/tmp/voicelab_ci_server.log 2>&1 &
+          NODE_ENV=production PORT=3099 node server.ts >/tmp/voicelab_ci_server.log 2>&1 &
           SERVER_PID=$!
           for i in 1 2 3 4 5 6 7 8 9 10; do
             if curl -fsS http://127.0.0.1:3099/api/health >/dev/null 2>&1; then
@@ -91,6 +91,7 @@ jobs:
           mkdir -p /tmp/voicelab-release-stage/src/server
           mkdir -p /tmp/voicelab-release-stage/src/types
           mkdir -p /tmp/voicelab-release-stage/src/data
+          mkdir -p /tmp/voicelab-release-stage/src/utils
 
           # Copy compiled Vite frontend bundle (dist/) and remove source maps & private chat attachments
           cp -R dist/. /tmp/voicelab-release-stage/dist/
@@ -105,6 +106,7 @@ jobs:
           cp -R src/server/. /tmp/voicelab-release-stage/src/server/
           cp -R src/types/. /tmp/voicelab-release-stage/src/types/
           cp -R src/data/. /tmp/voicelab-release-stage/src/data/
+          cp -R src/utils/. /tmp/voicelab-release-stage/src/utils/
 
           # Package into VoiceLab-AI-v3.3.0-Web-App.zip
           python3 - <<'EOF'
