@@ -125,6 +125,21 @@ function mapVoiceObject(v: any, keyId: string): ExternalVoiceItem {
   };
 }
 
+function getElevenLabsVoicePriorityScore(v: ExternalVoiceItem): number {
+  const name = `${v.name}`.toLowerCase();
+  const meta = `${v.description || ''} ${Object.values(v.labels || {}).join(' ')}`.toLowerCase();
+  const lang = `${v.languageCode || ''} ${v.languageLabel || ''}`.toLowerCase();
+
+  if (/bunty.*punch|punch.*bunty|বান্টি.*পাঞ্চ/i.test(name)) return 0;
+  if (/\bbunty\b|bunty|বান্টি/i.test(name)) return 1;
+  if (/\bpunch\b|punch|পাঞ্চ/i.test(name)) return 2;
+  if (/subhajit|subhojit|shubhajit|shubhojit|shuvojeet|subhajeet|শুভজিৎ|শুভজিত/i.test(name)) return 3;
+  if (/bunty|punch|subhajit|subhojit|shubhajit|shubhojit|বান্টি|পাঞ্চ|শুভজিৎ/i.test(meta)) return 4;
+  if (/\bbn\b|bengali|bangla|বাংলা/i.test(lang) || /\bbn\b|bengali|bangla|বাংলা/i.test(meta)) return 5;
+  if (v.isCustomClone) return 6;
+  return 7;
+}
+
 export const elevenLabsAdapter: ExternalProviderAdapter = {
   providerId: 'elevenlabs',
 
@@ -195,11 +210,15 @@ export const elevenLabsAdapter: ExternalProviderAdapter = {
     }
 
     const voicesJson = (await voicesRes.json()) as { voices?: any[] };
-    const voices = Array.isArray(voicesJson?.voices)
+    const rawVoices = Array.isArray(voicesJson?.voices)
       ? voicesJson.voices
           .map((v) => mapVoiceObject(v, keyId))
           .filter((v) => Boolean(v.voiceId))
       : [];
+    const voices = rawVoices
+      .map((voice, idx) => ({ voice, idx, score: getElevenLabsVoicePriorityScore(voice) }))
+      .sort((a, b) => (a.score !== b.score ? a.score - b.score : a.idx - b.idx))
+      .map((entry) => entry.voice);
 
     let models: ExternalProviderModelDescriptor[] | undefined;
     if (modelsRes && modelsRes.ok) {

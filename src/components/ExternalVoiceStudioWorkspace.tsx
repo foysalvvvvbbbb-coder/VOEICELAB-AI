@@ -140,6 +140,38 @@ function getKeyHealthBadgeInfo(k: ExternalApiKeySummary): {
   }
 }
 
+function pickDefaultVoiceForProvider(
+  providerId: ExternalProviderId,
+  voiceList: ExternalVoiceItem[]
+): string {
+  if (voiceList.length === 0) return '';
+  if (providerId === 'elevenlabs') {
+    const matchers: RegExp[] = [
+      /bunty.*punch|punch.*bunty|বান্টি.*পাঞ্চ/i,
+      /\bbunty\b|bunty|বান্টি/i,
+      /\bpunch\b|punch|পাঞ্চ/i,
+      /subhajit|subhojit|shubhajit|shubhojit|shuvojeet|subhajeet|শুভজিৎ|শুভজিত/i
+    ];
+    for (const rx of matchers) {
+      const byName = voiceList.find((v) => rx.test(v.name));
+      if (byName) return byName.voiceId;
+    }
+    for (const rx of matchers) {
+      const byMeta = voiceList.find((v) =>
+        rx.test(`${v.description || ''} ${Object.values(v.labels || {}).join(' ')}`)
+      );
+      if (byMeta) return byMeta.voiceId;
+    }
+    const bengaliVoice = voiceList.find((v) =>
+      /\bbn\b|bengali|bangla|বাংলা/i.test(
+        `${v.languageCode} ${v.languageLabel} ${v.description || ''}`
+      )
+    );
+    if (bengaliVoice) return bengaliVoice.voiceId;
+  }
+  return voiceList[0]?.voiceId || '';
+}
+
 export const ExternalVoiceStudioWorkspace: React.FC = () => {
   const { user, isOwner } = useFirebaseAuth();
 
@@ -167,6 +199,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
 
   // TTS Form & Parameters
   const [selectedVoiceId, setSelectedVoiceId] = useState<string>('');
+  const userManuallyPickedVoiceRef = useRef<boolean>(false);
   const [selectedModelId, setSelectedModelId] = useState<string>('');
   const [languageCode, setLanguageCode] = useState<string>('bn');
   const [ttsText, setTtsText] = useState<string>(
@@ -338,7 +371,11 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
   // Sync defaults when provider changes
   useEffect(() => {
     if (!activeProvider) return;
+    userManuallyPickedVoiceRef.current = false;
     setSelectedModelId(activeProvider.defaultModels[0]?.modelId || '');
+    if (activeProvider.id === 'elevenlabs') {
+      setLanguageCode('bn');
+    }
     setSelectedKeyId('auto');
     setVoices([]);
     setLiveModels([]);
@@ -375,13 +412,27 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
         setVoices(fetchedVoices);
         if (Array.isArray(res.models) && res.models.length > 0) {
           setLiveModels(res.models);
-          setSelectedModelId((prev) =>
-            res.models!.some((m) => m.modelId === prev) ? prev : res.models![0].modelId
-          );
+          setSelectedModelId((prev) => {
+            if (prev && res.models!.some((m) => m.modelId === prev)) return prev;
+            if (activeProvider.id === 'elevenlabs') {
+              const preferredModel =
+                res.models!.find((m) => m.modelId === 'eleven_multilingual_v2') ||
+                res.models!.find((m) => m.supportsBengali);
+              if (preferredModel) return preferredModel.modelId;
+            }
+            return res.models![0].modelId;
+          });
         }
-        setSelectedVoiceId((prev) =>
-          fetchedVoices.some((v) => v.voiceId === prev) ? prev : fetchedVoices[0]?.voiceId || ''
-        );
+        setSelectedVoiceId((prev) => {
+          if (
+            userManuallyPickedVoiceRef.current &&
+            prev &&
+            fetchedVoices.some((v) => v.voiceId === prev)
+          ) {
+            return prev;
+          }
+          return pickDefaultVoiceForProvider(activeProvider.id, fetchedVoices);
+        });
       } catch (err: any) {
         setVoicesError(err?.message || `Failed to load voices from ${activeProvider.name}.`);
       } finally {
@@ -392,6 +443,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
   );
 
   useEffect(() => {
+    userManuallyPickedVoiceRef.current = false;
     if (activeKey) {
       void fetchVoicesForActiveProvider(false);
     } else {
@@ -1251,7 +1303,10 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
                 </div>
                 <select
                   value={selectedVoiceId}
-                  onChange={(e) => setSelectedVoiceId(e.target.value)}
+                  onChange={(e) => {
+                    userManuallyPickedVoiceRef.current = true;
+                    setSelectedVoiceId(e.target.value);
+                  }}
                   disabled={!activeKey || voicesLoading}
                   className="w-full bg-[#0B1512] border border-[#19352A] rounded-xl px-3 py-2.5 text-xs text-[#F4F8F5]"
                 >
@@ -1777,6 +1832,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
+                          userManuallyPickedVoiceRef.current = true;
                           setSelectedVoiceId(voice.voiceId);
                           setActiveTab('tts');
                         }}
@@ -1959,6 +2015,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => {
+                            userManuallyPickedVoiceRef.current = true;
                             setSelectedVoiceId(v.voiceId);
                             setActiveTab('tts');
                           }}

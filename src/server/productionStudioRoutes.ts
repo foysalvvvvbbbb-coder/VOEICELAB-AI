@@ -1,0 +1,885 @@
+import express from 'express';
+import multer from 'multer';
+import type {
+  ProductionAspectRatio,
+  ProductionEntryMode,
+  ProductionProjectTemplate,
+  ProductionStorageProviderId
+} from '../types/productionStudio.ts';
+import type { CallerActorContext } from './externalStudioStore.ts';
+import {
+  getMcpToolContractSpecs,
+  listAiBridgeProviders
+} from './productionAiAdapter.ts';
+import { listProductionStorageProviders } from './productionStorageAdapter.ts';
+import { listImportableVoiceLabAudioForActor } from './productionVoiceLabAdapter.ts';
+import {
+  acceptProjectRevisionForActor,
+  buildProductionManifest,
+  createProductionProject,
+  createProjectRevisionProposalForActor,
+  deleteProductionProject,
+  deleteProjectAssetForActor,
+  duplicateProductionProject,
+  exportProductionProjectAsZip,
+  getProductionProjectForActor,
+  getProductionStudioSettings,
+  importAiProjectForActor,
+  importOrUpdateSceneForActor,
+  importProductionProjectFromManifest,
+  importProductionProjectFromZip,
+  importSrtIntoProjectForActor,
+  importVoiceLabTtsAudioIntoProject,
+  interpretAiBundleForActor,
+  listProductionProjectsForActor,
+  listProjectAssetsForActor,
+  listProjectRevisionsForActor,
+  patchProjectLayerForActor,
+  PRODUCTION_PROJECT_TEMPLATES,
+  ProductionStudioError,
+  readProjectAssetForActor,
+  rejectProjectRevisionForActor,
+  renameProjectAssetForActor,
+  restoreProductionProjectVersion,
+  saveProjectAssetForActor,
+  saveProjectImageAsset,
+  setProjectStorageProviderForActor,
+  updateProductionProject,
+  updateProductionStudioSettings,
+  validateProjectCodeForActor
+} from './productionStudioStore.ts';
+import { validateProductionCodeBundle } from '../utils/productionAiInterpreter.ts';
+
+export interface ProductionStudioMiddlewareDeps {
+  requireAuthenticatedSession: express.RequestHandler;
+  resolveCallerActor: (req: express.Request) => Promise<CallerActorContext>;
+}
+
+export function createProductionStudioRouter(
+  deps: ProductionStudioMiddlewareDeps
+): express.Router {
+  const router = express.Router();
+
+  const uploadZipMemory = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: 15 * 1024 * 1024,
+      files: 1
+    }
+  });
+
+  function handleZipUploadMiddleware(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) {
+    uploadZipMemory.single('archive')(req, res, (err: any) => {
+      if (err) {
+        const message =
+          err?.code === 'LIMIT_FILE_SIZE'
+            ? 'ZIP archive exceeds the 15 MB maximum upload limit.'
+            : err?.message || 'ZIP archive upload failed.';
+        res.status(400).type('application/json').json({
+          error: message,
+          code: 'ZIP_UPLOAD_ERROR'
+        });
+        return;
+      }
+      next();
+    });
+  }
+
+  const uploadImageMemory = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: 5 * 1024 * 1024,
+      files: 1
+    }
+  });
+
+  function handleImageUploadMiddleware(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) {
+    uploadImageMemory.single('image')(req, res, (err: any) => {
+      if (err) {
+        const message =
+          err?.code === 'LIMIT_FILE_SIZE'
+            ? 'Image file exceeds the 5 MB upload limit.'
+            : err?.message || 'Image upload failed.';
+        res.status(400).type('application/json').json({
+          error: message,
+          code: 'IMAGE_UPLOAD_ERROR'
+        });
+        return;
+      }
+      next();
+    });
+  }
+
+  const uploadMediaAssetMemory = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: 50 * 1024 * 1024,
+      files: 1
+    }
+  });
+
+  function handleMediaAssetUploadMiddleware(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) {
+    uploadMediaAssetMemory.single('file')(req, res, (err: any) => {
+      if (err) {
+        const message =
+          err?.code === 'LIMIT_FILE_SIZE'
+            ? 'Media file exceeds the 50 MB upload limit.'
+            : err?.message || 'Asset upload failed.';
+        res.status(400).type('application/json').json({
+          error: message,
+          code: 'ASSET_UPLOAD_ERROR'
+        });
+        return;
+      }
+      next();
+    });
+  }
+
+  function sendRouterError(res: express.Response, err: unknown) {
+    if (err instanceof ProductionStudioError) {
+      res.status(err.statusCode).type('application/json').json({
+        error: err.message,
+        code: err.code
+      });
+      return;
+    }
+    const msg = err instanceof Error ? err.message : 'AI Production Studio operation failed.';
+    res.status(400).type('application/json').json({
+      error: msg,
+      code: 'PRODUCTION_STUDIO_ERROR'
+    });
+  }
+
+  // 1. Starter templates
+  router.get('/templates', (_req, res) => {
+    res.status(200).type('application/json').json({
+      templates: PRODUCTION_PROJECT_TEMPLATES
+    });
+  });
+
+  // 2. Caller Studio Settings
+  router.get('/settings', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const settings = getProductionStudioSettings(actor);
+      res.status(200).type('application/json').json({ settings });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.patch('/settings', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const settings = await updateProductionStudioSettings(actor, req.body || {});
+      res.status(200).type('application/json').json({ settings });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  // 3. Project List & Create
+  router.get('/projects', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const projects = listProductionProjectsForActor(actor);
+      res.status(200).type('application/json').json({ projects });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post('/projects', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const body = req.body || {};
+      const project = await createProductionProject({
+        actor,
+        name: String(body.name || '').trim(),
+        description: typeof body.description === 'string' ? body.description : undefined,
+        templateId: body.templateId as ProductionProjectTemplate['templateId'] | undefined,
+        entryMode: body.entryMode as ProductionEntryMode | undefined,
+        aspectRatio: body.aspectRatio as ProductionAspectRatio | undefined,
+        tags: Array.isArray(body.tags) ? body.tags : undefined
+      });
+      res.status(201).type('application/json').json({ project });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  // 4. Import JSON Manifest & Import ZIP Bundle (defined BEFORE :projectId routes)
+  router.post('/projects/import/json', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const body = req.body || {};
+      const manifestPayload = body.manifest !== undefined ? body.manifest : body;
+      const project = await importProductionProjectFromManifest({
+        actor,
+        rawManifest: manifestPayload,
+        overrideName: typeof body.overrideName === 'string' ? body.overrideName : undefined,
+        importedVia: body.importedVia === 'ai-bridge' ? 'ai-bridge' : 'json-import'
+      });
+      res.status(201).type('application/json').json({ project });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post(
+    '/projects/import/zip',
+    deps.requireAuthenticatedSession,
+    handleZipUploadMiddleware,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        if (!req.file?.buffer) {
+          res.status(400).type('application/json').json({
+            error: 'Please attach a .zip archive file under the "archive" field.',
+            code: 'ZIP_FILE_REQUIRED'
+          });
+          return;
+        }
+        const overrideName =
+          typeof req.body?.overrideName === 'string' ? req.body.overrideName : undefined;
+        const project = await importProductionProjectFromZip({
+          actor,
+          zipBuffer: req.file.buffer,
+          overrideName
+        });
+        res.status(201).type('application/json').json({ project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 5. Single Project Read, Save/Update, Duplicate, Restore, Export, Delete
+  router.get('/projects/:projectId', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const project = getProductionProjectForActor(actor, String(req.params.projectId || '').trim());
+      res.status(200).type('application/json').json({ project });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.patch('/projects/:projectId', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const project = await updateProductionProject(
+        actor,
+        String(req.params.projectId || '').trim(),
+        req.body || {}
+      );
+      res.status(200).type('application/json').json({ project });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post('/projects/:projectId/duplicate', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const newName = typeof req.body?.name === 'string' ? req.body.name : undefined;
+      const project = await duplicateProductionProject(
+        actor,
+        String(req.params.projectId || '').trim(),
+        newName
+      );
+      res.status(201).type('application/json').json({ project });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post(
+    '/projects/:projectId/versions/:versionId/restore',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const project = await restoreProductionProjectVersion(
+          actor,
+          String(req.params.projectId || '').trim(),
+          String(req.params.versionId || '').trim()
+        );
+        res.status(200).type('application/json').json({ project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get('/projects/:projectId/export/json', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const project = getProductionProjectForActor(actor, String(req.params.projectId || '').trim());
+      const manifest = buildProductionManifest(project);
+      if (req.query.download === '1' || req.query.download === 'true') {
+        const safeBase =
+          project.name.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') ||
+          project.projectId;
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${safeBase}.manifest.json"`
+        );
+      }
+      res.status(200).type('application/json').json(manifest);
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.get('/projects/:projectId/export/zip', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const { filename, zipBuffer } = exportProductionProjectAsZip(
+        actor,
+        String(req.params.projectId || '').trim()
+      );
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.status(200).send(zipBuffer);
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.delete('/projects/:projectId', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const projectId = String(req.params.projectId || '').trim();
+      await deleteProductionProject(actor, projectId);
+      res.status(200).type('application/json').json({ ok: true, deletedProjectId: projectId });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  // 6. Ownership-verified Image / Graphic Asset Upload & Read (Phase 3 Visual Editor)
+  router.post(
+    '/projects/:projectId/assets/image',
+    deps.requireAuthenticatedSession,
+    handleImageUploadMiddleware,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        if (!req.file?.buffer) {
+          res.status(400).type('application/json').json({
+            error: 'Please attach a PNG, JPG, WEBP, GIF, or SVG file under the "image" field.',
+            code: 'IMAGE_FILE_REQUIRED'
+          });
+          return;
+        }
+        const replaceAssetId =
+          typeof req.body?.replaceAssetId === 'string'
+            ? req.body.replaceAssetId.trim()
+            : undefined;
+        const result = await saveProjectImageAsset(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            buffer: req.file.buffer,
+            originalName: req.file.originalname || 'image.png',
+            mimeType: req.file.mimetype || 'image/png',
+            replaceAssetId: replaceAssetId || undefined
+          }
+        );
+        res.status(201).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get(
+    '/projects/:projectId/assets/:assetId',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const assetData = await readProjectAssetForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          String(req.params.assetId || '').trim()
+        );
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline';");
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.setHeader('Content-Length', String(assetData.buffer.length));
+        res.status(200).type(assetData.mimeType).send(assetData.buffer);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 7. Phase 4: Storage Providers, Unified Multi-Media Asset Manager, VoiceLab TTS Adapter & SRT Import
+  router.get('/storage-providers', deps.requireAuthenticatedSession, (_req, res) => {
+    res.status(200).type('application/json').json({
+      providers: listProductionStorageProviders()
+    });
+  });
+
+  router.patch(
+    '/projects/:projectId/storage-provider',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const providerId = String(req.body?.providerId || '').trim() as ProductionStorageProviderId;
+        const project = await setProjectStorageProviderForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          providerId
+        );
+        res.status(200).type('application/json').json({ project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get(
+    '/projects/:projectId/assets',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const data = listProjectAssetsForActor(
+          actor,
+          String(req.params.projectId || '').trim()
+        );
+        res.status(200).type('application/json').json(data);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/assets/upload',
+    deps.requireAuthenticatedSession,
+    handleMediaAssetUploadMiddleware,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        if (!req.file?.buffer) {
+          res.status(400).type('application/json').json({
+            error: 'Please attach a valid media file under the "file" field.',
+            code: 'ASSET_FILE_REQUIRED'
+          });
+          return;
+        }
+        const replaceAssetId =
+          typeof req.body?.replaceAssetId === 'string'
+            ? req.body.replaceAssetId.trim()
+            : undefined;
+        const storageProviderId =
+          typeof req.body?.storageProviderId === 'string' && req.body.storageProviderId.trim()
+            ? (req.body.storageProviderId.trim() as ProductionStorageProviderId)
+            : undefined;
+        const result = await saveProjectAssetForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            buffer: req.file.buffer,
+            originalName: req.file.originalname || 'media.bin',
+            mimeType: req.file.mimetype || 'application/octet-stream',
+            replaceAssetId: replaceAssetId || undefined,
+            storageProviderId
+          }
+        );
+        res.status(201).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/assets/:assetId/replace',
+    deps.requireAuthenticatedSession,
+    handleMediaAssetUploadMiddleware,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        if (!req.file?.buffer) {
+          res.status(400).type('application/json').json({
+            error: 'Please attach a replacement file under the "file" field.',
+            code: 'ASSET_FILE_REQUIRED'
+          });
+          return;
+        }
+        const result = await saveProjectAssetForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            buffer: req.file.buffer,
+            originalName: req.file.originalname || 'replacement.bin',
+            mimeType: req.file.mimetype || 'application/octet-stream',
+            replaceAssetId: String(req.params.assetId || '').trim()
+          }
+        );
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.patch(
+    '/projects/:projectId/assets/:assetId',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const result = await renameProjectAssetForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          String(req.params.assetId || '').trim(),
+          String(req.body?.name || '')
+        );
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.delete(
+    '/projects/:projectId/assets/:assetId',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const result = await deleteProjectAssetForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          String(req.params.assetId || '').trim()
+        );
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get('/voicelab-audio', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const items = listImportableVoiceLabAudioForActor(actor);
+      res.status(200).type('application/json').json({ items });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post(
+    '/projects/:projectId/assets/import-voicelab',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const sourceId = String(req.body?.sourceId || '').trim();
+        const sourceType =
+          req.body?.sourceType === 'external-voice-studio'
+            ? 'external-voice-studio'
+            : 'voicelab-tts';
+        const result = await importVoiceLabTtsAudioIntoProject(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            sourceId,
+            sourceType,
+            addToTimeline: Boolean(req.body?.addToTimeline),
+            addToSceneId:
+              typeof req.body?.addToSceneId === 'string' && req.body.addToSceneId.trim()
+                ? req.body.addToSceneId.trim()
+                : undefined
+          }
+        );
+        res.status(201).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/subtitles/import-srt',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const result = await importSrtIntoProjectForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            rawSrt: String(req.body?.rawSrt || ''),
+            filename:
+              typeof req.body?.filename === 'string' ? req.body.filename.trim() : undefined,
+            createTextLayersInSceneId:
+              typeof req.body?.createTextLayersInSceneId === 'string' &&
+              req.body.createTextLayersInSceneId.trim()
+                ? req.body.createTextLayersInSceneId.trim()
+                : undefined
+          }
+        );
+        res.status(201).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 8. Phase 5: AI Bridge Adapters, MCP Contract, Safe Interpreter, Code Validation, Scene/Layer Patching & Revisions
+  router.get('/ai-bridge/adapters', deps.requireAuthenticatedSession, (_req, res) => {
+    res.status(200).type('application/json').json({
+      providers: listAiBridgeProviders(),
+      mcpTools: getMcpToolContractSpecs()
+    });
+  });
+
+  router.post('/ai-bridge/validate', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const body = req.body || {};
+      // Validate raw bundle or standalone code fields safely
+      if (body.rawInput || body.manifest || body.scenes || body.format === 'srt-subtitle' || body.format === 'svg-graphic') {
+        const interpreted = interpretAiBundleForActor(actor, body);
+        res.status(200).type('application/json').json({
+          valid: interpreted.valid,
+          detectedFormat: interpreted.detectedFormat,
+          entryMode: interpreted.entryMode,
+          sceneSummaries: interpreted.sceneSummaries,
+          extractedLayerCount: interpreted.extractedLayerCount,
+          errors: interpreted.errors,
+          warnings: interpreted.warnings,
+          securityFindings: interpreted.securityFindings
+        });
+        return;
+      }
+      const codeReport = validateProductionCodeBundle({
+        entryMode: body.entryMode,
+        reactCode: body.reactCode,
+        htmlCode: body.htmlCode,
+        cssCode: body.cssCode,
+        jsCode: body.jsCode,
+        svgMarkup: body.svgMarkup,
+        scenesJson: typeof body.scenesJson === 'string' ? body.scenesJson : undefined
+      });
+      res.status(200).type('application/json').json({
+        valid: codeReport.valid,
+        detectedFormat: codeReport.entryMode === 'html' ? 'html-css-js' : 'react-tsx',
+        entryMode: codeReport.entryMode,
+        compiledJsLength: codeReport.compiledJsLength,
+        errors: codeReport.issues.filter((i) => i.severity === 'error').map((i) => `${i.file}${i.line ? `:${i.line}` : ''}: ${i.message}`),
+        warnings: codeReport.issues.filter((i) => i.severity === 'warning').map((i) => i.message),
+        securityFindings: codeReport.securityFindings
+      });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post('/ai-bridge/interpret', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const interpreted = interpretAiBundleForActor(actor, req.body || {});
+      res.status(200).type('application/json').json({ interpreted });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post('/ai-bridge/import', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const result = await importAiProjectForActor(actor, req.body || {});
+      res.status(201).type('application/json').json(result);
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post(
+    '/projects/:projectId/code/validate',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const report = validateProjectCodeForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          req.body || {}
+        );
+        res.status(200).type('application/json').json({ report });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/scenes/import',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const project = await importOrUpdateSceneForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            scene: req.body?.scene || req.body,
+            replaceSceneId:
+              typeof req.body?.replaceSceneId === 'string' ? req.body.replaceSceneId.trim() : undefined,
+            createVersionSnapshot: Boolean(req.body?.createVersionSnapshot),
+            versionMessage:
+              typeof req.body?.versionMessage === 'string' ? req.body.versionMessage : undefined
+          }
+        );
+        res.status(200).type('application/json').json({ project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.patch(
+    '/projects/:projectId/scenes/:sceneId',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const sceneId = String(req.params.sceneId || '').trim();
+        const project = await importOrUpdateSceneForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            scene: { ...(req.body || {}), sceneId },
+            replaceSceneId: sceneId,
+            createVersionSnapshot: Boolean(req.body?.createVersionSnapshot),
+            versionMessage:
+              typeof req.body?.versionMessage === 'string' ? req.body.versionMessage : undefined
+          }
+        );
+        res.status(200).type('application/json').json({ project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.patch(
+    '/projects/:projectId/scenes/:sceneId/layers/:layerId',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const project = await patchProjectLayerForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          String(req.params.sceneId || '').trim(),
+          String(req.params.layerId || '').trim(),
+          req.body || {}
+        );
+        res.status(200).type('application/json').json({ project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get(
+    '/projects/:projectId/revisions',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const revisions = listProjectRevisionsForActor(
+          actor,
+          String(req.params.projectId || '').trim()
+        );
+        res.status(200).type('application/json').json({ revisions });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/revisions/preview',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const revision = await createProjectRevisionProposalForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            sourceLabel: typeof req.body?.sourceLabel === 'string' ? req.body.sourceLabel : undefined,
+            providerId: req.body?.providerId,
+            patch: req.body?.patch || req.body
+          }
+        );
+        res.status(201).type('application/json').json({ revision });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/revisions/:revisionId/accept',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const result = await acceptProjectRevisionForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          String(req.params.revisionId || '').trim()
+        );
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/revisions/:revisionId/reject',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const result = await rejectProjectRevisionForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          String(req.params.revisionId || '').trim()
+        );
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  return router;
+}

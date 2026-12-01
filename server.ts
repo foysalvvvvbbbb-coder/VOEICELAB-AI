@@ -67,6 +67,7 @@ import {
   runBengaliPronunciationBenchmarkEvaluation
 } from './src/server/bengaliPronunciationQa.ts';
 import { createExternalStudioRouter } from './src/server/externalStudioRoutes.ts';
+import { createProductionStudioRouter } from './src/server/productionStudioRoutes.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -8353,6 +8354,24 @@ async function startServer() {
   app.use(
     '/api/external-studio',
     createExternalStudioRouter({
+      requireAuthenticatedSession,
+      resolveCallerActor: async (req) => {
+        const fbIdentity = await extractVerifiedFirebaseIdentity(req);
+        const sess = (req as any).voicelabSession as VerifiedSessionState | undefined;
+        return {
+          uid: fbIdentity?.uid || null,
+          email: fbIdentity?.email || null,
+          isOwner: fbIdentity?.role === 'owner',
+          sessionId: sess?.valid && sess.sessionId ? sess.sessionId : null
+        };
+      }
+    })
+  );
+
+  // Isolated AI Production Studio (Code-to-Video) module routes (strictly additive)
+  app.use(
+    '/api/production-studio',
+    createProductionStudioRouter({
       requireAuthenticatedSession,
       resolveCallerActor: async (req) => {
         const fbIdentity = await extractVerifiedFirebaseIdentity(req);
