@@ -7,6 +7,7 @@ export type ProductionModuleSection =
   | 'asset-manager'
   | 'render-center'
   | 'ai-bridge'
+  | 'developer-mode'
   | 'render-history'
   | 'studio-settings';
 
@@ -456,14 +457,19 @@ export interface ProductionInterpretedResult {
 export type ProductionAiRevisionMode =
   | 'full-import'
   | 'scene-patch'
+  | 'scene-delete'
   | 'layer-patch'
+  | 'layer-delete'
   | 'asset-replace'
   | 'animation-update'
   | 'text-update'
-  | 'code-update';
+  | 'code-update'
+  | 'subtitle-update'
+  | 'timeline-update'
+  | 'render-settings-update';
 
 export interface ProductionRevisionDiffEntry {
-  targetType: 'project' | 'scene' | 'layer' | 'code' | 'asset' | 'subtitle' | 'timeline';
+  targetType: 'project' | 'scene' | 'layer' | 'code' | 'asset' | 'subtitle' | 'timeline' | 'render-config';
   targetId: string;
   label: string;
   action: 'add' | 'update' | 'replace' | 'remove';
@@ -495,6 +501,9 @@ export interface ProductionAiRevisionPatch {
   codePatch?: Partial<ProductionSourceCode> & {
     svgMarkup?: string;
   };
+  subtitlePatch?: Partial<ProductionSubtitleConfig>;
+  timelinePatch?: Partial<ProductionTimeline>;
+  renderConfigPatch?: Partial<ProductionRenderConfig>;
   fullProjectManifest?: Partial<ProductionManifestV1['project']>;
 }
 

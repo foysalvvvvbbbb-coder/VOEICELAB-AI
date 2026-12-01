@@ -1942,6 +1942,84 @@ export function buildRevisionProposalDiff(
         afterSummary: `${nextScenesCount} scenes · Full project refresh (auto-snapshot before apply)`
       });
     }
+  } else if (mode === 'scene-delete') {
+    const targetId = patch.targetSceneId;
+    const existing = targetId ? project.scenes.find((s) => s.sceneId === targetId) : undefined;
+    if (!existing) {
+      errors.push(`Scene "${targetId || ''}" not found for deletion.`);
+    } else if (project.scenes.length <= 1) {
+      errors.push('Cannot delete the only remaining scene in a project.');
+    } else {
+      diffEntries.push({
+        targetType: 'scene',
+        targetId: existing.sceneId,
+        label: existing.title,
+        action: 'remove',
+        beforeSummary: `${existing.title} · ${(existing.durationMs / 1000).toFixed(1)}s · ${existing.layers.length} layers`,
+        afterSummary: 'Scene removed (destructive action — confirmation required)'
+      });
+      warnings.push('Deleting a scene removes its visual layers and timeline slot.');
+    }
+  } else if (mode === 'layer-delete') {
+    const scene =
+      project.scenes.find((s) => s.sceneId === patch.targetSceneId) || project.scenes[0];
+    const layer = scene?.layers.find((l) => l.layerId === patch.targetLayerId);
+    if (!scene || !layer) {
+      errors.push(
+        `Layer "${patch.targetLayerId || ''}" not found in scene "${patch.targetSceneId || ''}".`
+      );
+    } else {
+      diffEntries.push({
+        targetType: 'layer',
+        targetId: layer.layerId,
+        label: `${layer.name} (in ${scene.title})`,
+        action: 'remove',
+        beforeSummary: `${layer.type} (${layer.x},${layer.y} ${layer.width}×${layer.height})`,
+        afterSummary: 'Layer removed (destructive action — confirmation required)'
+      });
+      warnings.push('Deleting a layer removes it from the scene.');
+    }
+  } else if (mode === 'subtitle-update') {
+    if (!patch.subtitlePatch) {
+      errors.push('subtitle-update requires subtitlePatch payload.');
+    } else {
+      const nextCount = patch.subtitlePatch.items?.length ?? project.subtitles.items.length;
+      diffEntries.push({
+        targetType: 'subtitle',
+        targetId: 'subtitles',
+        label: 'Subtitle Track',
+        action: 'update',
+        beforeSummary: `${project.subtitles.items.length} cues · preset ${project.subtitles.stylePreset}`,
+        afterSummary: `${nextCount} cues · preset ${patch.subtitlePatch.stylePreset || project.subtitles.stylePreset}`
+      });
+    }
+  } else if (mode === 'timeline-update') {
+    if (!patch.timelinePatch) {
+      errors.push('timeline-update requires timelinePatch payload.');
+    } else {
+      diffEntries.push({
+        targetType: 'timeline',
+        targetId: 'timeline',
+        label: 'Project Timeline',
+        action: 'update',
+        beforeSummary: `${project.timeline.fps}fps · ${(project.timeline.totalDurationMs / 1000).toFixed(1)}s`,
+        afterSummary: `${patch.timelinePatch.fps || project.timeline.fps}fps · ${((patch.timelinePatch.totalDurationMs ?? project.timeline.totalDurationMs) / 1000).toFixed(1)}s`
+      });
+    }
+  } else if (mode === 'render-settings-update') {
+    if (!patch.renderConfigPatch) {
+      errors.push('render-settings-update requires renderConfigPatch payload.');
+    } else {
+      const nextRc = { ...project.renderConfig, ...patch.renderConfigPatch };
+      diffEntries.push({
+        targetType: 'render-config',
+        targetId: 'renderConfig',
+        label: 'Render Settings',
+        action: 'update',
+        beforeSummary: `${project.renderConfig.aspectRatio} (${project.renderConfig.width}×${project.renderConfig.height}) @ ${project.renderConfig.fps}fps ${project.renderConfig.format.toUpperCase()}`,
+        afterSummary: `${nextRc.aspectRatio} (${nextRc.width}×${nextRc.height}) @ ${nextRc.fps}fps ${nextRc.format.toUpperCase()}`
+      });
+    }
   }
 
   if (diffEntries.length === 0 && errors.length === 0) {
@@ -1977,8 +2055,58 @@ export function applyRevisionPatchToProject(
   let nextSourceCode: ProductionSourceCode = { ...project.sourceCode };
   let nextSvgs = [...project.svgGraphics];
   let nextSubtitles = { ...project.subtitles };
+  let nextRenderConfig = { ...project.renderConfig };
+  let nextTimelineOverride: ProductionTimeline | undefined;
 
-  if (patch.mode === 'scene-patch' && patch.scenePatch) {
+  if (patch.mode === 'scene-delete' && patch.targetSceneId && nextScenes.length > 1) {
+    nextScenes = nextScenes
+      .filter((s) => s.sceneId !== patch.targetSceneId)
+      .map((s, idx) => ({ ...s, order: idx }));
+  } else if (patch.mode === 'layer-delete' && patch.targetLayerId) {
+    const sceneIdx = patch.targetSceneId
+      ? nextScenes.findIndex((s) => s.sceneId === patch.targetSceneId)
+      : 0;
+    if (sceneIdx >= 0) {
+      nextScenes[sceneIdx] = {
+        ...nextScenes[sceneIdx],
+        layers: nextScenes[sceneIdx].layers.filter((l) => l.layerId !== patch.targetLayerId)
+      };
+    }
+  } else if (patch.mode === 'subtitle-update' && patch.subtitlePatch) {
+    nextSubtitles = {
+      ...nextSubtitles,
+      ...patch.subtitlePatch,
+      items: Array.isArray(patch.subtitlePatch.items)
+        ? patch.subtitlePatch.items
+        : nextSubtitles.items
+    };
+  } else if (patch.mode === 'timeline-update' && patch.timelinePatch) {
+    nextTimelineOverride = {
+      ...project.timeline,
+      ...patch.timelinePatch,
+      tracks: Array.isArray(patch.timelinePatch.tracks)
+        ? patch.timelinePatch.tracks
+        : project.timeline.tracks
+    };
+  } else if (patch.mode === 'render-settings-update' && patch.renderConfigPatch) {
+    const ratio = patch.renderConfigPatch.aspectRatio || nextRenderConfig.aspectRatio;
+    const dims =
+      patch.renderConfigPatch.width && patch.renderConfigPatch.height
+        ? {
+            width: patch.renderConfigPatch.width,
+            height: patch.renderConfigPatch.height
+          }
+        : patch.renderConfigPatch.aspectRatio
+          ? dimensionsForRatio(ratio)
+          : { width: nextRenderConfig.width, height: nextRenderConfig.height };
+    nextRenderConfig = {
+      ...nextRenderConfig,
+      ...patch.renderConfigPatch,
+      aspectRatio: ratio,
+      width: dims.width,
+      height: dims.height
+    };
+  } else if (patch.mode === 'scene-patch' && patch.scenePatch) {
     const targetId = patch.targetSceneId || patch.scenePatch.sceneId!;
     const idx = nextScenes.findIndex((s) => s.sceneId === targetId);
     if (idx >= 0) {
@@ -2140,12 +2268,16 @@ export function applyRevisionPatchToProject(
     if (m.subtitles) nextSubtitles = m.subtitles;
   }
 
+  const rawFps = nextTimelineOverride?.fps || nextRenderConfig.fps;
+  const resolvedFps: 24 | 30 | 60 =
+    rawFps === 24 || rawFps === 60 ? rawFps : 30;
+
   const nextTimeline = buildTimelineFromScenes(
     nextScenes,
-    project.renderConfig.fps,
-    project.renderConfig.width,
-    project.renderConfig.height,
-    project.timeline
+    resolvedFps,
+    nextRenderConfig.width,
+    nextRenderConfig.height,
+    nextTimelineOverride || project.timeline
   );
 
   return {
@@ -2155,6 +2287,7 @@ export function applyRevisionPatchToProject(
     scenes: nextScenes,
     timeline: nextTimeline,
     subtitles: nextSubtitles,
+    renderConfig: nextRenderConfig,
     updatedAt: nowIso
   };
 }

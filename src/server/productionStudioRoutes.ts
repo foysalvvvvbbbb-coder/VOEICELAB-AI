@@ -13,6 +13,7 @@ import {
 } from './productionAiAdapter.ts';
 import { listProductionStorageProviders } from './productionStorageAdapter.ts';
 import { listImportableVoiceLabAudioForActor } from './productionVoiceLabAdapter.ts';
+import { createProductionDevModeRouter } from './devMode/devModeRoutes.ts';
 import {
   acceptProjectRevisionForActor,
   buildProductionManifest,
@@ -880,6 +881,8 @@ export function createProductionStudioRouter(
       }
     }
   );
+
+  router.use('/dev', createProductionDevModeRouter(deps));
 
   return router;
 }

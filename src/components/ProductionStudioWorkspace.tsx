@@ -28,6 +28,7 @@ import {
   Search,
   Settings,
   Smartphone,
+  Terminal,
   Trash2,
   Upload,
   X
@@ -55,6 +56,7 @@ import {
   resolveApiUrl
 } from '../utils/apiClient';
 import { ProductionAiBridge } from './ProductionAiBridge';
+import { DeveloperModeWorkspace } from './devMode/DeveloperModeWorkspace';
 import { ProductionAssetManager } from './ProductionAssetManager';
 import { ProductionCodeEditor } from './ProductionCodeEditor';
 import { ProductionPreviewPlayer } from './ProductionPreviewPlayer';
@@ -75,6 +77,7 @@ const MODULE_NAV_ITEMS: Array<{
   { id: 'asset-manager', label: 'Asset Manager', phase: 'Phase 4', icon: ImageIcon },
   { id: 'render-center', label: 'Render Center', phase: 'Phase 6-8', icon: Film },
   { id: 'ai-bridge', label: 'AI Bridge', phase: 'Phase 5', icon: Bot },
+  { id: 'developer-mode', label: 'Developer Mode', phase: 'Phase 5', icon: Terminal },
   { id: 'render-history', label: 'Render History', phase: 'Phase 1-6', icon: History },
   { id: 'studio-settings', label: 'Studio Settings', phase: 'Phase 1', icon: Settings }
 ];
@@ -2081,6 +2084,20 @@ export const ProductionStudioWorkspace: React.FC = () => {
                 await loadWorkspaceData();
                 setActiveSection('video-studio');
               }}
+              onProjectUpdated={async (proj) => {
+                setActiveProject(proj);
+                syncDraftFromProject(proj);
+                await loadWorkspaceData();
+              }}
+              onRestoreVersion={handleRestoreVersion}
+              onNotify={showToast}
+            />
+          )}
+
+          {/* 8B. CLAUDE DESKTOP-STYLE DEVELOPER MODE & UNIVERSAL AI AGENT WORKSPACE */}
+          {activeSection === 'developer-mode' && (
+            <DeveloperModeWorkspace
+              activeProject={activeProject}
               onProjectUpdated={async (proj) => {
                 setActiveProject(proj);
                 syncDraftFromProject(proj);
