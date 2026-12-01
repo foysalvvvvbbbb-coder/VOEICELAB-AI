@@ -14,6 +14,7 @@ import {
 import { listProductionStorageProviders } from './productionStorageAdapter.ts';
 import { listImportableVoiceLabAudioForActor } from './productionVoiceLabAdapter.ts';
 import { createProductionDevModeRouter } from './devMode/devModeRoutes.ts';
+import { createProductionPhase6Router } from './phase6/phase6Routes.ts';
 import {
   acceptProjectRevisionForActor,
   buildProductionManifest,
@@ -883,6 +884,7 @@ export function createProductionStudioRouter(
   );
 
   router.use('/dev', createProductionDevModeRouter(deps));
+  router.use('/v6', createProductionPhase6Router(deps));
 
   return router;
 }

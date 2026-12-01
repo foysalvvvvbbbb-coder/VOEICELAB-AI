@@ -61,6 +61,8 @@ import { ProductionAssetManager } from './ProductionAssetManager';
 import { ProductionCodeEditor } from './ProductionCodeEditor';
 import { ProductionPreviewPlayer } from './ProductionPreviewPlayer';
 import { ProductionVisualEditor } from './ProductionVisualEditor';
+import { RenderCenterPanel } from './phase6/RenderCenterPanel';
+import { UsageReliabilityPanel } from './phase6/UsageReliabilityPanel';
 import { createLayerFromAssetRef } from '../utils/productionCanvasEngine';
 
 const MODULE_NAV_ITEMS: Array<{
@@ -213,6 +215,18 @@ export const ProductionStudioWorkspace: React.FC = () => {
   const [scenesJsonError, setScenesJsonError] = useState<string | null>(null);
   const [snapshotMessage, setSnapshotMessage] = useState('');
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [pendingDraftBackup, setPendingDraftBackup] = useState<{
+    savedAt: string;
+    name?: string;
+    description?: string;
+    entryMode?: ProductionEntryMode;
+    reactCode?: string;
+    htmlCode?: string;
+    cssCode?: string;
+    jsCode?: string;
+    svgCode?: string;
+    scenesJson?: string;
+  } | null>(null);
 
   // Authenticated client-side asset cache (blob:/data: URIs for both Visual Canvas & CSP-hardened Sandbox)
   const [assetDataMap, setAssetDataMap] = useState<Record<string, string>>({});
@@ -235,6 +249,7 @@ export const ProductionStudioWorkspace: React.FC = () => {
       setDraftScenesJson('');
       setScenesJsonError(null);
       setHasUnsavedChanges(false);
+      setPendingDraftBackup(null);
       return;
     }
     setDraftName(proj.name);
@@ -248,6 +263,16 @@ export const ProductionStudioWorkspace: React.FC = () => {
     setDraftScenesJson(JSON.stringify(proj.scenes, null, 2));
     setScenesJsonError(null);
     setHasUnsavedChanges(false);
+    try {
+      const rawBackup = window.localStorage?.getItem(`voicelab_studio_draft_v1_${proj.projectId}`);
+      if (rawBackup) {
+        setPendingDraftBackup(JSON.parse(rawBackup));
+      } else {
+        setPendingDraftBackup(null);
+      }
+    } catch {
+      setPendingDraftBackup(null);
+    }
   }, []);
 
   const loadWorkspaceData = useCallback(async () => {
@@ -578,6 +603,11 @@ export const ProductionStudioWorkspace: React.FC = () => {
         setActiveProject(res.project);
         syncDraftFromProject(res.project);
         if (createSnapshot) setSnapshotMessage('');
+        try {
+          window.localStorage?.removeItem(`voicelab_studio_draft_v1_${proj.projectId}`);
+        } catch {
+          // ignore
+        }
         await loadWorkspaceData();
         showToast(
           'ok',
@@ -586,7 +616,29 @@ export const ProductionStudioWorkspace: React.FC = () => {
             : 'Project changes saved.'
         );
       } catch (err: any) {
-        showToast('error', err?.message || 'Failed to save project.');
+        try {
+          window.localStorage?.setItem(
+            `voicelab_studio_draft_v1_${proj.projectId}`,
+            JSON.stringify({
+              savedAt: new Date().toISOString(),
+              name: snap.draftName,
+              description: snap.draftDescription,
+              entryMode: snap.draftEntryMode,
+              reactCode: snap.draftReactCode,
+              htmlCode: snap.draftHtmlCode,
+              cssCode: snap.draftCssCode,
+              jsCode: snap.draftJsCode,
+              svgCode: snap.draftSvgCode,
+              scenesJson: snap.draftScenesJson
+            })
+          );
+        } catch {
+          // ignore quota error
+        }
+        showToast(
+          'error',
+          (err?.message || 'Failed to save project.') + ' Unsaved edits preserved in local recovery backup.'
+        );
       } finally {
         setSavingProject(false);
       }
@@ -1142,6 +1194,61 @@ export const ProductionStudioWorkspace: React.FC = () => {
           </button>
         </div>
       </section>
+
+      {/* Autosave Failure Crash Recovery Banner */}
+      {activeProject && pendingDraftBackup && (
+        <div className="bg-amber-950/40 border border-amber-500/50 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="text-amber-100">
+            <strong>Unsaved Draft Recovery Available:</strong> Found a newer local backup saved at{' '}
+            <span className="font-mono">{formatDateTime(pendingDraftBackup.savedAt)}</span> after a previous save interruption.
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (pendingDraftBackup.name) setDraftName(pendingDraftBackup.name);
+                if (pendingDraftBackup.description !== undefined)
+                  setDraftDescription(pendingDraftBackup.description);
+                if (pendingDraftBackup.entryMode) setDraftEntryMode(pendingDraftBackup.entryMode);
+                if (pendingDraftBackup.reactCode !== undefined)
+                  setDraftReactCode(pendingDraftBackup.reactCode);
+                if (pendingDraftBackup.htmlCode !== undefined)
+                  setDraftHtmlCode(pendingDraftBackup.htmlCode);
+                if (pendingDraftBackup.cssCode !== undefined)
+                  setDraftCssCode(pendingDraftBackup.cssCode);
+                if (pendingDraftBackup.jsCode !== undefined)
+                  setDraftJsCode(pendingDraftBackup.jsCode);
+                if (pendingDraftBackup.svgCode !== undefined)
+                  setDraftSvgCode(pendingDraftBackup.svgCode);
+                if (pendingDraftBackup.scenesJson !== undefined)
+                  setDraftScenesJson(pendingDraftBackup.scenesJson);
+                setHasUnsavedChanges(true);
+                setPendingDraftBackup(null);
+                showToast('ok', 'Recovered unsaved draft edits into workspace.');
+              }}
+              className="px-3 py-1.5 rounded-lg bg-[#16A36A] text-[#F4F8F5] font-semibold cursor-pointer"
+            >
+              Restore Draft
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                try {
+                  window.localStorage?.removeItem(
+                    `voicelab_studio_draft_v1_${activeProject.projectId}`
+                  );
+                } catch {
+                  // ignore
+                }
+                setPendingDraftBackup(null);
+              }}
+              className="px-3 py-1.5 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#A2B5AA] cursor-pointer"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Inline Status Notification */}
       {statusNotice && (
@@ -1950,126 +2057,22 @@ export const ProductionStudioWorkspace: React.FC = () => {
               onGoToProjects={() => setActiveSection('my-projects')}
             >
               {activeProject && (
-                <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 space-y-4">
-                  <div>
-                    <h2 className="text-sm font-bold text-[#F4F8F5]">
-                      Hybrid Render Configuration
-                    </h2>
-                    <p className="text-xs text-[#A2B5AA]">
-                      Configure free Browser, Cloud, Android, or Computer execution settings saved in your project manifest. Video export workers launch in Phases 5, 6, and 8.
-                    </p>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                    <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 space-y-1">
-                      <div className="flex items-center gap-2 font-semibold text-[#F4F8F5]">
-                        <Activity className="w-4 h-4 text-[#42D9A0]" />
-                        <span>Browser / Cloud (Free)</span>
-                      </div>
-                      <p className="text-[11px] text-[#A2B5AA]">
-                        WebCodecs / Canvas + Free FFmpeg backend encoding (Phase 5 &amp; 8).
-                      </p>
-                    </div>
-                    <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 space-y-1">
-                      <div className="flex items-center gap-2 font-semibold text-[#F4F8F5]">
-                        <Smartphone className="w-4 h-4 text-[#42D9A0]" />
-                        <span>Android Device</span>
-                      </div>
-                      <p className="text-[11px] text-[#A2B5AA]">
-                        On-device Chrome WebCodecs / Termux FFmpeg bridge (Phase 6 &amp; 8).
-                      </p>
-                    </div>
-                    <div className="bg-[#0B1512] border border-[#19352A] rounded-xl p-3 space-y-1">
-                      <div className="flex items-center gap-2 font-semibold text-[#F4F8F5]">
-                        <Monitor className="w-4 h-4 text-[#42D9A0]" />
-                        <span>Personal Computer</span>
-                      </div>
-                      <p className="text-[11px] text-[#A2B5AA]">
-                        Local Worker / Desktop CLI high-FPS MP4 render (Phase 6 &amp; 8).
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#19352A]">
-                    <div>
-                      <label className="block text-[11px] text-[#A2B5AA] mb-1">
-                        Target Executor
-                      </label>
-                      <select
-                        value={activeProject.renderConfig.targetExecutor}
-                        onChange={(e) => {
-                          setActiveProject({
-                            ...activeProject,
-                            renderConfig: {
-                              ...activeProject.renderConfig,
-                              targetExecutor: e.target.value as ProductionRenderTarget
-                            }
-                          });
-                          setHasUnsavedChanges(true);
-                        }}
-                        className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-xs text-[#F4F8F5]"
-                      >
-                        <option value="browser">Browser WebCodecs (Zero Cost)</option>
-                        <option value="cloud">Free Cloud FFmpeg</option>
-                        <option value="android">Android Device</option>
-                        <option value="computer">Personal Computer Worker</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-[#A2B5AA] mb-1">Frame Rate</label>
-                      <select
-                        value={activeProject.renderConfig.fps}
-                        onChange={(e) => {
-                          setActiveProject({
-                            ...activeProject,
-                            renderConfig: {
-                              ...activeProject.renderConfig,
-                              fps: Number(e.target.value) as 24 | 30 | 60
-                            }
-                          });
-                          setHasUnsavedChanges(true);
-                        }}
-                        className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-xs font-mono text-[#F4F8F5]"
-                      >
-                        <option value={24}>24 FPS</option>
-                        <option value={30}>30 FPS</option>
-                        <option value={60}>60 FPS</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-[#A2B5AA] mb-1">Format</label>
-                      <select
-                        value={activeProject.renderConfig.format}
-                        onChange={(e) => {
-                          setActiveProject({
-                            ...activeProject,
-                            renderConfig: {
-                              ...activeProject.renderConfig,
-                              format: e.target.value as 'mp4' | 'webm' | 'mov'
-                            }
-                          });
-                          setHasUnsavedChanges(true);
-                        }}
-                        className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-xs font-mono uppercase text-[#F4F8F5]"
-                      >
-                        <option value="mp4">MP4 (H.264)</option>
-                        <option value="webm">WebM (VP9)</option>
-                        <option value="mov">MOV</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={savingProject}
-                      onClick={() => void handleSaveProject(false)}
-                      className="px-4 py-2 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
-                    >
-                      Save Render Config
-                    </button>
-                  </div>
-                </div>
+                <RenderCenterPanel
+                  project={activeProject}
+                  savingProject={savingProject}
+                  onUpdateRenderConfig={(patch) => {
+                    setActiveProject({
+                      ...activeProject,
+                      renderConfig: {
+                        ...activeProject.renderConfig,
+                        ...patch
+                      }
+                    });
+                    setHasUnsavedChanges(true);
+                  }}
+                  onSaveRenderConfig={() => handleSaveProject(false)}
+                  onNotify={showToast}
+                />
               )}
             </ActiveProjectGate>
           )}
@@ -2164,102 +2167,105 @@ export const ProductionStudioWorkspace: React.FC = () => {
 
           {/* 10. STUDIO SETTINGS */}
           {activeSection === 'studio-settings' && (
-            <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 space-y-4">
-              <div>
-                <h2 className="text-sm font-bold text-[#F4F8F5]">Studio Preferences</h2>
-                <p className="text-xs text-[#A2B5AA]">
-                  Default canvas dimensions, frame rate, language, and hybrid target for new projects.
-                </p>
-              </div>
+            <div className="space-y-4">
+              <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 space-y-4">
+                <div>
+                  <h2 className="text-sm font-bold text-[#F4F8F5]">Studio Preferences</h2>
+                  <p className="text-xs text-[#A2B5AA]">
+                    Default canvas dimensions, frame rate, language, and hybrid target for new projects.
+                  </p>
+                </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <div>
-                  <label className="block text-[11px] text-[#A2B5AA] mb-1">
-                    Default Aspect Ratio
-                  </label>
-                  <select
-                    value={studioSettings.defaultAspectRatio}
-                    onChange={(e) =>
-                      setStudioSettings({
-                        ...studioSettings,
-                        defaultAspectRatio: e.target.value as ProductionAspectRatio
-                      })
-                    }
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#F4F8F5]"
-                  >
-                    <option value="16:9">16:9 Landscape</option>
-                    <option value="9:16">9:16 Vertical Shorts</option>
-                    <option value="1:1">1:1 Square</option>
-                    <option value="4:5">4:5 Portrait</option>
-                  </select>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="block text-[11px] text-[#A2B5AA] mb-1">
+                      Default Aspect Ratio
+                    </label>
+                    <select
+                      value={studioSettings.defaultAspectRatio}
+                      onChange={(e) =>
+                        setStudioSettings({
+                          ...studioSettings,
+                          defaultAspectRatio: e.target.value as ProductionAspectRatio
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#F4F8F5]"
+                    >
+                      <option value="16:9">16:9 Landscape</option>
+                      <option value="9:16">9:16 Vertical Shorts</option>
+                      <option value="1:1">1:1 Square</option>
+                      <option value="4:5">4:5 Portrait</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#A2B5AA] mb-1">Default FPS</label>
+                    <select
+                      value={studioSettings.defaultFps}
+                      onChange={(e) =>
+                        setStudioSettings({
+                          ...studioSettings,
+                          defaultFps: Number(e.target.value) as 24 | 30 | 60
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#F4F8F5]"
+                    >
+                      <option value={24}>24 FPS</option>
+                      <option value={30}>30 FPS</option>
+                      <option value={60}>60 FPS</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#A2B5AA] mb-1">
+                      Preferred Language
+                    </label>
+                    <select
+                      value={studioSettings.preferredLanguage}
+                      onChange={(e) =>
+                        setStudioSettings({
+                          ...studioSettings,
+                          preferredLanguage: e.target.value as 'bn' | 'en' | 'hi'
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#F4F8F5]"
+                    >
+                      <option value="bn">Bengali (বাংলা)</option>
+                      <option value="en">English</option>
+                      <option value="hi">Hindi (हिन्दी)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[#A2B5AA] mb-1">
+                      Default Render Target
+                    </label>
+                    <select
+                      value={studioSettings.defaultRenderTarget}
+                      onChange={(e) =>
+                        setStudioSettings({
+                          ...studioSettings,
+                          defaultRenderTarget: e.target.value as ProductionRenderTarget
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#F4F8F5]"
+                    >
+                      <option value="browser">Browser WebCodecs (Free)</option>
+                      <option value="cloud">Free Cloud FFmpeg</option>
+                      <option value="android">Android Device</option>
+                      <option value="computer">Personal Computer</option>
+                    </select>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[11px] text-[#A2B5AA] mb-1">Default FPS</label>
-                  <select
-                    value={studioSettings.defaultFps}
-                    onChange={(e) =>
-                      setStudioSettings({
-                        ...studioSettings,
-                        defaultFps: Number(e.target.value) as 24 | 30 | 60
-                      })
-                    }
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#F4F8F5]"
-                  >
-                    <option value={24}>24 FPS</option>
-                    <option value={30}>30 FPS</option>
-                    <option value={60}>60 FPS</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] text-[#A2B5AA] mb-1">
-                    Preferred Language
-                  </label>
-                  <select
-                    value={studioSettings.preferredLanguage}
-                    onChange={(e) =>
-                      setStudioSettings({
-                        ...studioSettings,
-                        preferredLanguage: e.target.value as 'bn' | 'en' | 'hi'
-                      })
-                    }
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#F4F8F5]"
-                  >
-                    <option value="bn">Bengali (বাংলা)</option>
-                    <option value="en">English</option>
-                    <option value="hi">Hindi (हिन्दी)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] text-[#A2B5AA] mb-1">
-                    Default Render Target
-                  </label>
-                  <select
-                    value={studioSettings.defaultRenderTarget}
-                    onChange={(e) =>
-                      setStudioSettings({
-                        ...studioSettings,
-                        defaultRenderTarget: e.target.value as ProductionRenderTarget
-                      })
-                    }
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B1512] border border-[#19352A] text-[#F4F8F5]"
-                  >
-                    <option value="browser">Browser WebCodecs (Free)</option>
-                    <option value="cloud">Free Cloud FFmpeg</option>
-                    <option value="android">Android Device</option>
-                    <option value="computer">Personal Computer</option>
-                  </select>
-                </div>
-              </div>
 
-              <div className="flex justify-end pt-2 border-t border-[#19352A]">
-                <button
-                  type="button"
-                  onClick={() => void handleSaveStudioSettings(studioSettings)}
-                  className="px-4 py-2 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] cursor-pointer"
-                >
-                  Save Studio Settings
-                </button>
+                <div className="flex justify-end pt-2 border-t border-[#19352A]">
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveStudioSettings(studioSettings)}
+                    className="px-4 py-2 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] cursor-pointer"
+                  >
+                    Save Studio Settings
+                  </button>
+                </div>
               </div>
+              <UsageReliabilityPanel onNotify={showToast} />
             </div>
           )}
         </div>

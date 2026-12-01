@@ -253,7 +253,10 @@ function createDefaultWorkspace(actorKey: string): ActorDevModeWorkspaceFile {
       enabled: true,
       confirmDestructiveActions: true,
       warnOnLargeContextChars: 45_000,
-      defaultMaxAgentSteps: 6
+      defaultMaxAgentSteps: 6,
+      enablePaidCostEstimation: false,
+      dailyTokenWarningLimit: 200_000,
+      dailyTokenHardLimit: 500_000
     },
     providers: [],
     taskRouting: {
@@ -274,6 +277,11 @@ function createDefaultWorkspace(actorKey: string): ActorDevModeWorkspaceFile {
       promptTokens: 0,
       completionTokens: 0,
       totalTokens: 0,
+      tokensSavedApprox: 0,
+      estimatedCostUsd: 0,
+      todayDateKey: new Date().toISOString().slice(0, 10),
+      todayTokens: 0,
+      requestHistory: [],
       byProvider: {}
     },
     toolHistory: [],
@@ -484,7 +492,25 @@ export async function updateDevModeSettingsForActor(
         patch.defaultMaxAgentSteps >= 1 &&
         patch.defaultMaxAgentSteps <= 15
           ? Math.round(patch.defaultMaxAgentSteps)
-          : ws.settings.defaultMaxAgentSteps
+          : ws.settings.defaultMaxAgentSteps,
+      enablePaidCostEstimation:
+        typeof patch.enablePaidCostEstimation === 'boolean'
+          ? patch.enablePaidCostEstimation
+          : Boolean(ws.settings.enablePaidCostEstimation),
+      dailyTokenWarningLimit:
+        typeof patch.dailyTokenWarningLimit === 'number' &&
+        Number.isFinite(patch.dailyTokenWarningLimit) &&
+        patch.dailyTokenWarningLimit >= 10_000 &&
+        patch.dailyTokenWarningLimit <= 50_000_000
+          ? Math.round(patch.dailyTokenWarningLimit)
+          : ws.settings.dailyTokenWarningLimit || 200_000,
+      dailyTokenHardLimit:
+        typeof patch.dailyTokenHardLimit === 'number' &&
+        Number.isFinite(patch.dailyTokenHardLimit) &&
+        patch.dailyTokenHardLimit >= 20_000 &&
+        patch.dailyTokenHardLimit <= 100_000_000
+          ? Math.round(patch.dailyTokenHardLimit)
+          : ws.settings.dailyTokenHardLimit || 500_000
     };
     await writeActorWorkspace(ws);
     return ws.settings;
@@ -1147,23 +1173,70 @@ export async function setMcpToolPermissionForActor(
   });
 }
 
+function estimateModelTokenCostUsd(
+  modelId: string,
+  promptTokens: number,
+  completionTokens: number
+): number {
+  const m = String(modelId || '').toLowerCase();
+  // Conservative default reference rates ONLY computed when user explicitly enables paid cost tracking
+  let inPer1M = 1.5;
+  let outPer1M = 5.0;
+  if (m.includes('claude') && (m.includes('opus') || m.includes('sonnet'))) {
+    inPer1M = m.includes('opus') ? 15.0 : 3.0;
+    outPer1M = m.includes('opus') ? 75.0 : 15.0;
+  } else if (m.includes('claude') && m.includes('haiku')) {
+    inPer1M = 0.8;
+    outPer1M = 4.0;
+  } else if (m.includes('gpt-4o-mini') || m.includes('gpt-4.1-mini') || m.includes('flash')) {
+    inPer1M = 0.15;
+    outPer1M = 0.6;
+  } else if (m.includes('gpt-4') || m.includes('o1') || m.includes('o3')) {
+    inPer1M = 2.5;
+    outPer1M = 10.0;
+  }
+  const usd = (promptTokens / 1_000_000) * inPer1M + (completionTokens / 1_000_000) * outPer1M;
+  return Number(usd.toFixed(6));
+}
+
 // Usage tracking & daily rate limits
 export function checkProviderDailyLimitForActor(
   actor: CallerActorContext,
   providerId: string
-): void {
+): { warningMessage: string | null } {
   const ws = readActorWorkspace(actor);
   const prov = ws.providers.find((p) => p.providerId === providerId);
-  if (!prov || !prov.dailyRequestLimit) return;
   const todayKey = new Date().toISOString().slice(0, 10);
-  const entry = ws.usage.byProvider[providerId];
-  if (entry && entry.todayDateKey === todayKey && entry.todayRequests >= prov.dailyRequestLimit) {
+
+  if (prov && prov.dailyRequestLimit) {
+    const entry = ws.usage.byProvider[providerId];
+    if (entry && entry.todayDateKey === todayKey && entry.todayRequests >= prov.dailyRequestLimit) {
+      throw new DevModeStoreError(
+        429,
+        'PROVIDER_DAILY_LIMIT_REACHED',
+        `Daily Developer Mode safety limit reached for "${prov.name}" (${prov.dailyRequestLimit} requests today). Increase the limit in Provider Settings if intentional.`
+      );
+    }
+  }
+
+  const todayTokens = ws.usage.todayDateKey === todayKey ? ws.usage.todayTokens || 0 : 0;
+  const hardLimit = ws.settings.dailyTokenHardLimit || 500_000;
+  const warnLimit = ws.settings.dailyTokenWarningLimit || 200_000;
+
+  if (todayTokens >= hardLimit) {
     throw new DevModeStoreError(
       429,
-      'PROVIDER_DAILY_LIMIT_REACHED',
-      `Daily Developer Mode safety limit reached for "${prov.name}" (${prov.dailyRequestLimit} requests today). Increase the limit in Provider Settings if intentional.`
+      'DAILY_TOKEN_LIMIT_REACHED',
+      `Daily AI token limit reached (${todayTokens.toLocaleString()} / ${hardLimit.toLocaleString()} tokens). Adjust your Usage Quota in Settings if needed.`
     );
   }
+
+  const warningMessage =
+    todayTokens >= Math.floor(warnLimit * 0.8)
+      ? `Pre-limit warning: ${todayTokens.toLocaleString()} tokens used today (warning threshold: ${warnLimit.toLocaleString()}).`
+      : null;
+
+  return { warningMessage };
 }
 
 export async function recordUsageForActor(
@@ -1171,10 +1244,14 @@ export async function recordUsageForActor(
   params: {
     providerId: string;
     providerName: string;
+    modelId?: string;
+    taskType?: DevAgentConversation['taskType'];
     success: boolean;
     promptTokens?: number;
     completionTokens?: number;
     totalTokens?: number;
+    tokensSavedApprox?: number;
+    deltaMode?: 'full' | 'incremental-delta' | 'unchanged-skip';
   }
 ): Promise<DevUsageStats> {
   return enqueueDevStore(async () => {
@@ -1182,7 +1259,13 @@ export async function recordUsageForActor(
     const pTok = Math.max(0, Math.round(params.promptTokens || 0));
     const cTok = Math.max(0, Math.round(params.completionTokens || 0));
     const tTok = Math.max(pTok + cTok, Math.round(params.totalTokens || 0));
+    const savedTok = Math.max(0, Math.round(params.tokensSavedApprox || 0));
     const todayKey = new Date().toISOString().slice(0, 10);
+
+    const billingEnabled = Boolean(ws.settings.enablePaidCostEstimation);
+    const reqCostUsd = billingEnabled
+      ? estimateModelTokenCostUsd(params.modelId || '', pTok, cTok)
+      : 0;
 
     ws.usage.totalRequests += 1;
     if (params.success) {
@@ -1193,6 +1276,29 @@ export async function recordUsageForActor(
     ws.usage.promptTokens += pTok;
     ws.usage.completionTokens += cTok;
     ws.usage.totalTokens += tTok;
+    ws.usage.tokensSavedApprox = (ws.usage.tokensSavedApprox || 0) + savedTok;
+    ws.usage.estimatedCostUsd = Number(((ws.usage.estimatedCostUsd || 0) + reqCostUsd).toFixed(6));
+
+    const sameDayGlobal = ws.usage.todayDateKey === todayKey;
+    ws.usage.todayDateKey = todayKey;
+    ws.usage.todayTokens = (sameDayGlobal ? ws.usage.todayTokens || 0 : 0) + tTok;
+
+    const historyEntry = {
+      requestId: `req_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      providerId: params.providerId,
+      providerName: params.providerName,
+      modelId: params.modelId || 'unknown',
+      taskType: params.taskType || 'planning',
+      promptTokens: pTok,
+      completionTokens: cTok,
+      totalTokens: tTok,
+      tokensSavedApprox: savedTok,
+      estimatedCostUsd: reqCostUsd,
+      deltaMode: params.deltaMode || 'full',
+      success: params.success
+    };
+    ws.usage.requestHistory = [historyEntry, ...(ws.usage.requestHistory || [])].slice(0, 100);
 
     const prev = ws.usage.byProvider[params.providerId];
     const isSameDay = prev?.todayDateKey === todayKey;
@@ -1274,7 +1380,20 @@ export async function appendConversationMessagesForActor(
   actor: CallerActorContext,
   conversationId: string,
   newMessages: DevAgentMessage[],
-  metadataPatch?: Partial<Pick<DevAgentConversation, 'title' | 'projectId' | 'providerId' | 'modelId' | 'taskType'>>
+  metadataPatch?: Partial<
+    Pick<
+      DevAgentConversation,
+      | 'title'
+      | 'projectId'
+      | 'providerId'
+      | 'modelId'
+      | 'taskType'
+      | 'lastSentProjectVersion'
+      | 'lastSentContextHash'
+      | 'lastSentSceneHashes'
+      | 'lastSentCodeHashes'
+    >
+  >
 ): Promise<DevAgentConversation> {
   return enqueueDevStore(async () => {
     const ws = readActorWorkspace(actor);

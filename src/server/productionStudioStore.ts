@@ -1282,6 +1282,18 @@ export async function deleteProductionProject(
   });
 }
 
+function stripAssetPrivateFields<T extends Record<string, any>>(items: T[] = []): T[] {
+  return items.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const clone: Record<string, any> = { ...item };
+    delete clone.storagePath;
+    delete clone.ownerUid;
+    delete clone.ownerSessionId;
+    delete clone.ownerEmail;
+    return clone as T;
+  });
+}
+
 export function buildProductionManifest(project: ProductionProject): ProductionManifestV1 {
   return {
     schemaVersion: 'voicelab-production-manifest-v1',
@@ -1293,11 +1305,11 @@ export function buildProductionManifest(project: ProductionProject): ProductionM
       sourceCode: project.sourceCode,
       reactComponents: project.reactComponents,
       svgGraphics: project.svgGraphics,
-      images: project.images,
-      videoAssets: project.videoAssets,
-      audioAssets: project.audioAssets,
-      fontAssets: project.fontAssets || [],
-      subtitleAssets: project.subtitleAssets || [],
+      images: stripAssetPrivateFields(project.images),
+      videoAssets: stripAssetPrivateFields(project.videoAssets),
+      audioAssets: stripAssetPrivateFields(project.audioAssets),
+      fontAssets: stripAssetPrivateFields(project.fontAssets || []),
+      subtitleAssets: stripAssetPrivateFields(project.subtitleAssets || []),
       fonts: project.fonts,
       preferredStorageProvider: project.preferredStorageProvider || 'local-fs',
       scenes: project.scenes,
@@ -3163,4 +3175,68 @@ export async function rejectProjectRevisionForActor(
   });
 }
 
+export function verifyProjectVersionIntegrityForActor(
+  actor: CallerActorContext,
+  projectId: string
+): {
+  projectId: string;
+  projectName: string;
+  currentVersionNumber: number;
+  versionsCount: number;
+  scenesCount: number;
+  assetsCount: number;
+  sha256Digest: string;
+  integrityStatus: 'valid' | 'corrupted-recovered' | 'warning';
+  issues: string[];
+  checkedAt: string;
+} {
+  const project = getProductionProjectForActor(actor, projectId);
+  const issues: string[] = [];
 
+  if (!Array.isArray(project.scenes) || project.scenes.length === 0) {
+    issues.push('Project has zero active scenes.');
+  }
+  if (!Array.isArray(project.versions) || project.versions.length === 0) {
+    issues.push('No version snapshots recorded yet.');
+  } else {
+    const versionNums = project.versions.map((v) => v.versionNumber);
+    const uniqueNums = new Set(versionNums);
+    if (uniqueNums.size !== versionNums.length) {
+      issues.push('Duplicate version numbers detected in snapshot history.');
+    }
+    if (!project.versions.some((v) => v.versionNumber === project.currentVersionNumber)) {
+      issues.push(`Active version v${project.currentVersionNumber} does not have a matching snapshot entry.`);
+    }
+  }
+
+  const assetsCount =
+    (project.images?.length || 0) +
+    (project.videoAssets?.length || 0) +
+    (project.audioAssets?.length || 0) +
+    (project.fontAssets?.length || 0) +
+    (project.subtitleAssets?.length || 0);
+
+  const canonicalPayload = JSON.stringify({
+    projectId: project.projectId,
+    currentVersionNumber: project.currentVersionNumber,
+    scenes: project.scenes,
+    sourceCode: project.sourceCode,
+    timeline: project.timeline,
+    subtitles: project.subtitles,
+    renderConfig: project.renderConfig
+  });
+  const sha256Digest = crypto.createHash('sha256').update(canonicalPayload).digest('hex');
+
+  return {
+    projectId: project.projectId,
+    projectName: project.name,
+    currentVersionNumber: project.currentVersionNumber,
+    versionsCount: project.versions.length,
+    scenesCount: project.scenes.length,
+    assetsCount,
+    sha256Digest,
+    integrityStatus: issues.length === 0 ? 'valid' : 'warning',
+    issues,
+    checkedAt: new Date().toISOString()
+  };
+}

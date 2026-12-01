@@ -394,6 +394,7 @@ export const ProductionPreviewPlayer: React.FC<ProductionPreviewPlayerProps> = (
   // Sync frame immediately when sandbox reports ready or when project/time changes while paused
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
+      if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
       if (ev.data?.type === 'STUDIO_SANDBOX_READY') {
         sendFrameToSandbox(currentTimeRef.current);
       }

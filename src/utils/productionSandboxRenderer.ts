@@ -105,8 +105,27 @@ function escapeHtmlScriptClose(text: string): string {
 
 function sanitizeCssForSandbox(css: string): string {
   return css
-    .replace(/@import\s+url\([^)]+\)\s*;?/gi, '')
+    .replace(/@import\s+(?:url\s*\()?[^;\n]+;?/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, 'none')
+    .replace(/javascript\s*:/gi, 'blocked:')
     .replace(/<\/style/gi, '<\\/style');
+}
+
+function sanitizeHtmlForSandbox(html: string): string {
+  return String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
+    .replace(/<(?:object|embed|meta)\b[^>]*>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(?:javascript|vbscript)\s*:/gi, 'blocked:');
+}
+
+function sanitizeRawSvgMarkup(svg: string): string {
+  return String(svg || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(?:javascript|vbscript)\s*:/gi, 'blocked:');
 }
 
 export function buildHardenedSandboxSrcDoc(
@@ -114,11 +133,11 @@ export function buildHardenedSandboxSrcDoc(
   compiledBundle: TranspiledBundleResult,
   assetDataMap: Record<string, string> = {}
 ): string {
-  const safeHtml = (project.sourceCode?.htmlCode || '').replace(/<script[\s\S]*?<\/script>/gi, '');
+  const safeHtml = sanitizeHtmlForSandbox(project.sourceCode?.htmlCode || '');
   const safeCss = sanitizeCssForSandbox(project.sourceCode?.cssCode || '');
   const svgMap: Record<string, string> = {};
   for (const s of project.svgGraphics || []) {
-    svgMap[s.id] = s.svgMarkup || '';
+    svgMap[s.id] = sanitizeRawSvgMarkup(s.svgMarkup || '');
   }
   const safeAssetMap: Record<string, string> = {};
   for (const [k, v] of Object.entries(assetDataMap)) {
@@ -153,7 +172,7 @@ export function buildHardenedSandboxSrcDoc(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data: blob:; img-src data: blob:; media-src data: blob:;" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data: blob:; img-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';" />
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+Bengali:wght@400;500;600;700&family=Noto+Sans+Devanagari:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" />
 <style>
   ${customFontCss}
@@ -729,7 +748,15 @@ export function buildHardenedSandboxSrcDoc(
     }
   }
 
+  var sandboxHaltedReason = null;
+  var slowFrameStrikeCount = 0;
+
   function renderFrame(payload) {
+    if (sandboxHaltedReason) {
+      showError(sandboxHaltedReason);
+      return;
+    }
+    var frameStartTs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     fitStageToViewport(payload.compositionWidth, payload.compositionHeight);
     stage.style.backgroundColor = (payload.scene && payload.scene.backgroundColor) || '#0B1512';
     var trOpacity = payload.scene ? String(payload.scene.transitionOpacity) : '1';
@@ -794,6 +821,17 @@ export function buildHardenedSandboxSrcDoc(
 
     renderSceneLayers(payload);
     renderSubtitles(payload);
+
+    var frameElapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - frameStartTs;
+    if (frameElapsedMs > 1200) {
+      slowFrameStrikeCount += 1;
+      if (slowFrameStrikeCount >= 2) {
+        sandboxHaltedReason = 'Sandbox Execution Watchdog: Frame render exceeded safety budget (' + Math.round(frameElapsedMs) + 'ms). Halted to prevent browser freeze.';
+        showError(sandboxHaltedReason);
+      }
+    } else {
+      slowFrameStrikeCount = 0;
+    }
   }
 
   compileLoadedBundle();

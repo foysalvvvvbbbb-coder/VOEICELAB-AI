@@ -164,9 +164,19 @@ export function scanUntrustedStudioCode(
         msg: 'Auth headers or session token references are not permitted inside imported code.'
       },
       {
-        rx: /\b(?:fetch\s*\(|new\s+XMLHttpRequest\b|new\s+WebSocket\b|navigator\.sendBeacon\b)/g,
+        rx: /\b(?:fetch\s*\(|new\s+XMLHttpRequest\b|new\s+WebSocket\b|new\s+EventSource\b|navigator\.sendBeacon\b)/g,
         code: 'NETWORK_CALL_BLOCKED',
-        msg: 'Unrestricted network calls (fetch/XHR/WebSocket/sendBeacon) are blocked in sandboxed video compositions.'
+        msg: 'Unrestricted network calls (fetch/XHR/WebSocket/EventSource/sendBeacon) are blocked in sandboxed video compositions.'
+      },
+      {
+        rx: /(?:(?:window|globalThis|self)\s*\[\s*['"](?:eval|Function|fetch|XMLHttpRequest|WebSocket|localStorage|sessionStorage|cookie|parent|top|import)['"]\s*\]|Reflect\.construct\s*\(|\bimport\s*\()/g,
+        code: 'DYNAMIC_ESCAPE_BLOCKED',
+        msg: 'Computed property escapes (window["eval"]/globalThis["fetch"]), Reflect.construct, and dynamic import() are blocked.'
+      },
+      {
+        rx: /(?:window\.parent|window\.top|self\.parent|self\.top)\.postMessage\b/g,
+        code: 'PARENT_POSTMESSAGE_BLOCKED',
+        msg: 'Direct parent/top postMessage calls are blocked from user video composition code.'
       },
       {
         rx: /dangerouslySetInnerHTML/g,
@@ -204,8 +214,9 @@ export function scanUntrustedStudioCode(
     const unsafeHtml = [
       { rx: /<iframe\b/gi, code: 'HTML_IFRAME_BLOCKED', msg: 'Nested <iframe> tags are blocked inside HTML scenes.' },
       { rx: /<object\b|<embed\b/gi, code: 'HTML_OBJECT_BLOCKED', msg: '<object>/<embed> tags are blocked inside HTML scenes.' },
+      { rx: /<meta\b[^>]*http-equiv\s*=/gi, code: 'HTML_META_REFRESH_BLOCKED', msg: '<meta http-equiv> overrides are blocked inside HTML scenes.' },
       { rx: /\bon[a-z]+\s*=\s*['"]/gi, code: 'HTML_INLINE_HANDLER_BLOCKED', msg: 'Inline HTML event handlers (onclick/onload/etc.) are blocked.' },
-      { rx: /javascript:/gi, code: 'JAVASCRIPT_URI_BLOCKED', msg: 'javascript: URIs are blocked inside HTML scenes.' }
+      { rx: /(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/gi, code: 'JAVASCRIPT_URI_BLOCKED', msg: 'Executable URIs (javascript:/vbscript:/data:text/html) are blocked inside HTML scenes.' }
     ];
     for (const pat of unsafeHtml) {
       let match: RegExpExecArray | null;
@@ -222,16 +233,21 @@ export function scanUntrustedStudioCode(
   }
 
   if (kind === 'css') {
-    const cssImportRx = /@import\s+(?:url\s*\()?\s*['"]?https?:/gi;
-    let m: RegExpExecArray | null;
-    while ((m = cssImportRx.exec(text)) !== null) {
-      findings.push({
-        severity: 'error',
-        code: 'CSS_REMOTE_IMPORT_BLOCKED',
-        file: fileLabel,
-        line: getLineNumberAt(text, m.index),
-        message: 'Remote CSS @import URLs are blocked by sandbox CSP.'
-      });
+    const cssUnsafe = [
+      { rx: /@import\s+(?:url\s*\()?\s*['"]?https?:/gi, code: 'CSS_REMOTE_IMPORT_BLOCKED', msg: 'Remote CSS @import URLs are blocked by sandbox CSP.' },
+      { rx: /expression\s*\(|javascript\s*:/gi, code: 'CSS_EXPRESSION_BLOCKED', msg: 'CSS expression() and javascript: URLs are blocked.' }
+    ];
+    for (const pat of cssUnsafe) {
+      let match: RegExpExecArray | null;
+      while ((match = pat.rx.exec(text)) !== null) {
+        findings.push({
+          severity: 'error',
+          code: pat.code,
+          file: fileLabel,
+          line: getLineNumberAt(text, match.index),
+          message: pat.msg
+        });
+      }
     }
   }
 
@@ -241,7 +257,8 @@ export function scanUntrustedStudioCode(
       { rx: /<foreignObject\b/gi, code: 'SVG_FOREIGN_OBJECT_BLOCKED', msg: 'SVG <foreignObject> elements are blocked for XSS protection.' },
       { rx: /<iframe\b|<object\b|<embed\b/gi, code: 'SVG_EMBED_BLOCKED', msg: 'Embedded frames/objects inside SVG are blocked.' },
       { rx: /\son[a-z]+\s*=/gi, code: 'SVG_EVENT_HANDLER_BLOCKED', msg: 'Inline event attributes (onload/onclick/etc.) inside SVG are blocked.' },
-      { rx: /javascript:/gi, code: 'SVG_JAVASCRIPT_URI_BLOCKED', msg: 'javascript: links inside SVG are blocked.' }
+      { rx: /(?:javascript|vbscript)\s*:/gi, code: 'SVG_JAVASCRIPT_URI_BLOCKED', msg: 'javascript:/vbscript: links inside SVG are blocked.' },
+      { rx: /<(?:use|animate|set)\b[^>]*(?:href|xlink:href)\s*=\s*['"]\s*(?:https?:|javascript:)/gi, code: 'SVG_REMOTE_REF_BLOCKED', msg: 'Remote or executable <use>/<animate> SVG href references are blocked.' }
     ];
     for (const pat of svgUnsafe) {
       let match: RegExpExecArray | null;

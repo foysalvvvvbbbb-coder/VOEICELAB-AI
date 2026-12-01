@@ -241,6 +241,13 @@ export interface DevAgentContextSummary {
   estimatedChars: number;
   estimatedTokensApprox: number;
   includedSlices: string[];
+  contextHash?: string;
+  deltaMode?: 'full' | 'incremental-delta' | 'unchanged-skip';
+  changedSlices?: string[];
+  baselineFullChars?: number;
+  savedChars?: number;
+  savedTokensApprox?: number;
+  compressionRatioPct?: number;
 }
 
 export interface DevAgentMessage {
@@ -255,6 +262,8 @@ export interface DevAgentMessage {
     promptTokens?: number;
     completionTokens?: number;
     totalTokens?: number;
+    tokensSavedApprox?: number;
+    deltaMode?: 'full' | 'incremental-delta' | 'unchanged-skip';
     estimatedCostUsd?: number | null;
   };
   toolExecutions?: DevToolExecutionRecord[];
@@ -280,6 +289,17 @@ export interface DevAgentConversation {
   providerId: string | null;
   modelId: string | null;
   taskType: DevTaskType;
+  lastSentProjectVersion?: number | null;
+  lastSentContextHash?: string | null;
+  lastSentSceneHashes?: Record<string, string>;
+  lastSentCodeHashes?: {
+    react?: string;
+    html?: string;
+    css?: string;
+    js?: string;
+    subtitles?: string;
+    renderConfig?: string;
+  };
   messages: DevAgentMessage[];
   createdAt: string;
   updatedAt: string;
@@ -296,6 +316,22 @@ export interface DevDiagnosticLogEntry {
   detail?: string;
 }
 
+export interface DevUsageRequestHistoryItem {
+  requestId: string;
+  timestamp: string;
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  taskType: DevTaskType;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  tokensSavedApprox: number;
+  estimatedCostUsd: number;
+  deltaMode: 'full' | 'incremental-delta' | 'unchanged-skip';
+  success: boolean;
+}
+
 export interface DevUsageStats {
   totalRequests: number;
   successfulRequests: number;
@@ -303,6 +339,11 @@ export interface DevUsageStats {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  tokensSavedApprox?: number;
+  estimatedCostUsd?: number;
+  todayDateKey?: string;
+  todayTokens?: number;
+  requestHistory?: DevUsageRequestHistoryItem[];
   byProvider: Record<
     string,
     {
@@ -323,6 +364,9 @@ export interface DevModeSettings {
   confirmDestructiveActions: boolean;
   warnOnLargeContextChars: number;
   defaultMaxAgentSteps: number;
+  enablePaidCostEstimation?: boolean;
+  dailyTokenWarningLimit?: number;
+  dailyTokenHardLimit?: number;
 }
 
 export interface DevDeveloperState {

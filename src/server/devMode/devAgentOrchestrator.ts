@@ -149,7 +149,7 @@ export async function runAgentConversationTurn(params: {
     throw new DevModeStoreError(400, 'MODEL_NOT_AUTHORIZED', err?.message || 'Invalid model selected.');
   }
 
-  checkProviderDailyLimitForActor(params.actor, provider.providerId);
+  const { warningMessage } = checkProviderDailyLimitForActor(params.actor, provider.providerId);
 
   const targetProjectId =
     params.projectId !== undefined ? params.projectId : conv.projectId;
@@ -159,9 +159,10 @@ export async function runAgentConversationTurn(params: {
   }
 
   const ctxOptions = sanitizeContextOptions(params.contextOptions || DEFAULT_CONTEXT_OPTIONS);
-  const { contextText, summary: contextSummary } = buildSelectiveProjectContext(
+  const { contextText, summary: contextSummary, snapshotHashes } = buildSelectiveProjectContext(
     activeProject,
-    ctxOptions
+    ctxOptions,
+    conv
   );
 
   // Save user message immediately so conversation history persists even on cancel/failure
@@ -188,7 +189,15 @@ export async function runAgentConversationTurn(params: {
       projectId: targetProjectId,
       providerId: provider.providerId,
       modelId: finalModelId,
-      taskType
+      taskType,
+      ...(snapshotHashes
+        ? {
+            lastSentProjectVersion: snapshotHashes.projectVersion,
+            lastSentContextHash: snapshotHashes.contextHash,
+            lastSentSceneHashes: snapshotHashes.sceneHashes,
+            lastSentCodeHashes: snapshotHashes.codeHashes
+          }
+        : {})
     }
   );
 
@@ -357,10 +366,14 @@ export async function runAgentConversationTurn(params: {
     await recordUsageForActor(params.actor, {
       providerId: provider.providerId,
       providerName: provider.name,
+      modelId: finalModelId,
+      taskType,
       success: true,
       promptTokens: totalPromptTokens,
       completionTokens: totalCompletionTokens,
-      totalTokens
+      totalTokens,
+      tokensSavedApprox: contextSummary.savedTokensApprox || 0,
+      deltaMode: contextSummary.deltaMode || 'full'
     });
   } catch (err: any) {
     if (err?.name === 'AbortError' || controller.signal.aborted) {
@@ -373,10 +386,14 @@ export async function runAgentConversationTurn(params: {
       await recordUsageForActor(params.actor, {
         providerId: provider.providerId,
         providerName: provider.name,
+        modelId: finalModelId,
+        taskType,
         success: false,
         promptTokens: totalPromptTokens,
         completionTokens: totalCompletionTokens,
-        totalTokens
+        totalTokens,
+        tokensSavedApprox: contextSummary.savedTokensApprox || 0,
+        deltaMode: contextSummary.deltaMode || 'full'
       });
       await appendDiagnosticLogForActor(
         params.actor,
@@ -400,15 +417,17 @@ export async function runAgentConversationTurn(params: {
     await appendToolExecutionsForActor(params.actor, allToolExecutions);
   }
 
+  const warningPrefix = warningMessage ? `> ⚠ ${warningMessage}\n\n` : '';
   const scrubbedText = scrubSecretsFromText(
-    finalText ||
-      (aborted
-        ? '[Generation cancelled by user.]'
-        : fatalError
-          ? `Execution error: ${fatalError}`
-          : allToolExecutions.length > 0
-            ? 'Completed tool actions.'
-            : 'No output returned by model.'),
+    warningPrefix +
+      (finalText ||
+        (aborted
+          ? '[Generation cancelled by user.]'
+          : fatalError
+            ? `Execution error: ${fatalError}`
+            : allToolExecutions.length > 0
+              ? 'Completed tool actions.'
+              : 'No output returned by model.')),
     secretsToScrub
   );
 
@@ -421,11 +440,13 @@ export async function runAgentConversationTurn(params: {
     modelId: finalModelId,
     taskType,
     usage:
-      totalTokens > 0 || totalPromptTokens > 0 || totalCompletionTokens > 0
+      totalTokens > 0 || totalPromptTokens > 0 || totalCompletionTokens > 0 || (contextSummary.savedTokensApprox || 0) > 0
         ? {
             promptTokens: totalPromptTokens,
             completionTokens: totalCompletionTokens,
-            totalTokens
+            totalTokens,
+            tokensSavedApprox: contextSummary.savedTokensApprox || 0,
+            deltaMode: contextSummary.deltaMode || 'full'
           }
         : undefined,
     toolExecutions: allToolExecutions.length > 0 ? allToolExecutions : undefined,

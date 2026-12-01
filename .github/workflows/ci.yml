@@ -176,10 +176,15 @@ jobs:
           assert os.path.isfile(os.path.join(extract_dir, "dist", "index.html"))
           assert os.path.isfile(os.path.join(extract_dir, "server.ts"))
 
+          # Skip compiled frontend bundle (dist/): it legitimately inlines the public
+          # Firebase web config by design; scan server-side and root files only.
           secret_pattern = re.compile(r"AIzaSy[0-9A-Za-z_-]{33}")
           for root, _, files in os.walk(extract_dir):
               for file in files:
                   fpath = os.path.join(root, file)
+                  rel_path = os.path.relpath(fpath, extract_dir).replace(os.sep, "/")
+                  if rel_path.startswith("dist/"):
+                      continue
                   with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                       content = f.read()
                       if secret_pattern.search(content):

@@ -335,8 +335,17 @@ export function createProductionDevModeRouter(
           ? req.body.projectId.trim()
           : null;
       const project = projectId ? getProductionProjectForActor(actor, projectId) : null;
+      const conversationId =
+        typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
+          ? req.body.conversationId.trim()
+          : null;
+      let prevSnapshot = null;
+      if (conversationId) {
+        const state = getDeveloperStateForActor(actor);
+        prevSnapshot = state.conversations.find((c) => c.conversationId === conversationId) || null;
+      }
       const options = sanitizeContextOptions(req.body?.contextOptions || {});
-      const { summary } = buildSelectiveProjectContext(project, options);
+      const { summary } = buildSelectiveProjectContext(project, options, prevSnapshot);
       res.status(200).type('application/json').json({ summary });
     } catch (err) {
       handleRouteError(res, err);

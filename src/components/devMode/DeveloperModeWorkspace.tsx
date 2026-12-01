@@ -19,6 +19,7 @@ import {
   DevUsageDiagnosticsPanel
 } from './DevMcpPermissionsPanels';
 import { DevProvidersPanel } from './DevProvidersPanel';
+import { UsageReliabilityPanel } from '../phase6/UsageReliabilityPanel';
 
 interface DeveloperModeWorkspaceProps {
   activeProject: ProductionProject | null;
@@ -235,13 +236,20 @@ export const DeveloperModeWorkspace: React.FC<DeveloperModeWorkspaceProps> = ({
       )}
 
       {activeTab === 'diagnostics' && (
-        <DevUsageDiagnosticsPanel
-          usage={devState.usage}
-          toolHistory={devState.toolHistory}
-          diagnostics={devState.diagnostics}
-          onRefreshState={refreshState}
-          onNotify={onNotify}
-        />
+        <div className="space-y-4">
+          <UsageReliabilityPanel
+            devUsage={devState.usage}
+            onNotify={onNotify}
+            onRefreshDevState={refreshState}
+          />
+          <DevUsageDiagnosticsPanel
+            usage={devState.usage}
+            toolHistory={devState.toolHistory}
+            diagnostics={devState.diagnostics}
+            onRefreshState={refreshState}
+            onNotify={onNotify}
+          />
+        </div>
       )}
     </div>
   );

@@ -1,6 +1,8 @@
+import crypto from 'crypto';
 import type {
   DevAgentContextOptions,
-  DevAgentContextSummary
+  DevAgentContextSummary,
+  DevAgentConversation
 } from '../../types/productionDevMode.ts';
 import type { ProductionProject } from '../../types/productionStudio.ts';
 
@@ -13,6 +15,57 @@ export const DEFAULT_CONTEXT_OPTIONS: DevAgentContextOptions = {
   includeRenderConfig: true,
   changedSinceVersion: null
 };
+
+export interface ContextSnapshotHashes {
+  contextHash: string;
+  projectVersion: number;
+  sceneHashes: Record<string, string>;
+  codeHashes: {
+    react: string;
+    html: string;
+    css: string;
+    js: string;
+    subtitles: string;
+    renderConfig: string;
+  };
+}
+
+function shortSha(input: unknown): string {
+  const str = typeof input === 'string' ? input : JSON.stringify(input ?? '');
+  return crypto.createHash('sha256').update(str).digest('hex').slice(0, 16);
+}
+
+export function computeProjectSnapshotHashes(project: ProductionProject): ContextSnapshotHashes {
+  const sceneHashes: Record<string, string> = {};
+  for (const sc of project.scenes) {
+    sceneHashes[sc.sceneId] = shortSha(sc);
+  }
+  const codeHashes = {
+    react: shortSha(project.sourceCode.reactCode || ''),
+    html: shortSha(project.sourceCode.htmlCode || ''),
+    css: shortSha(project.sourceCode.cssCode || ''),
+    js: shortSha(project.sourceCode.jsCode || ''),
+    subtitles: shortSha(project.subtitles),
+    renderConfig: shortSha(project.renderConfig)
+  };
+  const contextHash = shortSha({
+    projectId: project.projectId,
+    entryMode: project.sourceCode.entryMode,
+    sceneHashes,
+    codeHashes,
+    assetsCount:
+      project.images.length +
+      project.videoAssets.length +
+      project.audioAssets.length +
+      project.svgGraphics.length
+  });
+  return {
+    contextHash,
+    projectVersion: project.currentVersionNumber,
+    sceneHashes,
+    codeHashes
+  };
+}
 
 export function sanitizeContextOptions(
   raw?: Partial<DevAgentContextOptions>
@@ -31,25 +84,10 @@ export function sanitizeContextOptions(
   };
 }
 
-export function buildSelectiveProjectContext(
-  project: ProductionProject | null,
+function buildFullContextText(
+  project: ProductionProject,
   options: DevAgentContextOptions
-): { contextText: string; summary: DevAgentContextSummary } {
-  if (!project) {
-    return {
-      contextText:
-        'No Production Studio project is currently selected. Ask the user to select a project or discuss general Production Studio tasks.',
-      summary: {
-        projectId: null,
-        projectName: null,
-        currentVersionNumber: null,
-        estimatedChars: 120,
-        estimatedTokensApprox: 30,
-        includedSlices: ['none']
-      }
-    };
-  }
-
+): { contextText: string; slices: string[] } {
   const slices: string[] = ['project-summary', 'scenes-index'];
   const lines: string[] = [];
 
@@ -58,18 +96,7 @@ export function buildSelectiveProjectContext(
   lines.push(`Name: ${project.name}`);
   lines.push(`Version: v${project.currentVersionNumber} (updated ${project.updatedAt})`);
   lines.push(`Entry Mode: ${project.sourceCode.entryMode}`);
-  if (
-    options.changedSinceVersion !== null &&
-    options.changedSinceVersion !== undefined &&
-    options.changedSinceVersion === project.currentVersionNumber
-  ) {
-    lines.push(
-      `Incremental Note: Project version v${project.currentVersionNumber} unchanged since previous turn; reuse prior context and call read tools only if verifying details.`
-    );
-    slices.push('incremental-unchanged');
-  }
 
-  // Scene overview + focused scene layer details
   const focusedSceneId =
     options.focusSceneId && project.scenes.some((s) => s.sceneId === options.focusSceneId)
       ? options.focusSceneId
@@ -159,17 +186,202 @@ export function buildSelectiveProjectContext(
     }
   }
 
-  const contextText = lines.join('\n');
+  return { contextText: lines.join('\n'), slices };
+}
+
+export function buildSelectiveProjectContext(
+  project: ProductionProject | null,
+  options: DevAgentContextOptions,
+  previousSnapshot?: Pick<
+    DevAgentConversation,
+    'projectId' | 'lastSentProjectVersion' | 'lastSentContextHash' | 'lastSentSceneHashes' | 'lastSentCodeHashes'
+  > | null
+): {
+  contextText: string;
+  summary: DevAgentContextSummary;
+  snapshotHashes: ContextSnapshotHashes | null;
+} {
+  if (!project) {
+    return {
+      contextText:
+        'No Production Studio project is currently selected. Ask the user to select a project or discuss general Production Studio tasks.',
+      summary: {
+        projectId: null,
+        projectName: null,
+        currentVersionNumber: null,
+        estimatedChars: 120,
+        estimatedTokensApprox: 30,
+        includedSlices: ['none'],
+        deltaMode: 'full',
+        changedSlices: [],
+        baselineFullChars: 120,
+        savedChars: 0,
+        savedTokensApprox: 0,
+        compressionRatioPct: 0
+      },
+      snapshotHashes: null
+    };
+  }
+
+  const snapshotHashes = computeProjectSnapshotHashes(project);
+  const full = buildFullContextText(project, options);
+  const baselineFullChars = full.contextText.length;
+
+  const sameProject = previousSnapshot && previousSnapshot.projectId === project.projectId;
+  const sameHash =
+    sameProject &&
+    previousSnapshot?.lastSentContextHash &&
+    previousSnapshot.lastSentContextHash === snapshotHashes.contextHash;
+  const sameVersion =
+    options.changedSinceVersion !== null &&
+    options.changedSinceVersion !== undefined &&
+    options.changedSinceVersion === project.currentVersionNumber;
+
+  if (sameHash || (sameProject && sameVersion && !previousSnapshot?.lastSentContextHash)) {
+    const compactMarker = [
+      `=== INCREMENTAL CONTEXT (UNCHANGED DELTA SKIP) ===`,
+      `Project: "${project.name}" (${project.projectId}), Version: v${project.currentVersionNumber}, Hash: ${snapshotHashes.contextHash}`,
+      `Scenes (${project.scenes.length}), code files, subtitles, assets, and renderConfig are IDENTICAL to the previous turn in this conversation.`,
+      `Reuse prior conversation context directly; call studio_read_* tools only if deep verification is needed.`
+    ].join('\n');
+
+    const savedChars = Math.max(0, baselineFullChars - compactMarker.length);
+    const savedTokensApprox = Math.ceil(savedChars / 4);
+    const compressionRatioPct =
+      baselineFullChars > 0 ? Math.round((savedChars / baselineFullChars) * 100) : 0;
+
+    return {
+      contextText: compactMarker,
+      summary: {
+        projectId: project.projectId,
+        projectName: project.name,
+        currentVersionNumber: project.currentVersionNumber,
+        estimatedChars: compactMarker.length,
+        estimatedTokensApprox: Math.ceil(compactMarker.length / 4),
+        includedSlices: ['incremental-unchanged-marker'],
+        contextHash: snapshotHashes.contextHash,
+        deltaMode: 'unchanged-skip',
+        changedSlices: [],
+        baselineFullChars,
+        savedChars,
+        savedTokensApprox,
+        compressionRatioPct
+      },
+      snapshotHashes
+    };
+  }
+
+  // Incremental diff when prior hashes exist for same project
+  if (sameProject && previousSnapshot?.lastSentSceneHashes && !options.includeFullCodeFiles) {
+    const prevScenes = previousSnapshot.lastSentSceneHashes || {};
+    const prevCode = previousSnapshot.lastSentCodeHashes || {};
+    const changedScenes = project.scenes.filter(
+      (sc) => prevScenes[sc.sceneId] !== snapshotHashes.sceneHashes[sc.sceneId]
+    );
+    const deletedSceneIds = Object.keys(prevScenes).filter(
+      (id) => !snapshotHashes.sceneHashes[id]
+    );
+    const changedSlices: string[] = [];
+    const lines: string[] = [
+      `=== INCREMENTAL PROJECT DELTA (v${previousSnapshot.lastSentProjectVersion ?? '?'} -> v${project.currentVersionNumber}) ===`,
+      `Project: "${project.name}" (${project.projectId}) | Hash: ${snapshotHashes.contextHash}`
+    ];
+
+    if (changedScenes.length > 0 || deletedSceneIds.length > 0) {
+      changedSlices.push('scenes-delta');
+      lines.push(
+        `Changed Scenes (${changedScenes.length}), Removed Scenes (${deletedSceneIds.length}), Unchanged Scenes (${Math.max(0, project.scenes.length - changedScenes.length)} skipped):`
+      );
+      for (const sc of changedScenes) {
+        lines.push(
+          `• [MODIFIED] Scene "${sc.title}" (${sc.sceneId}, dur=${sc.durationMs}ms, bg=${sc.backgroundColor}, layers=${sc.layers.length})`
+        );
+        for (const ly of sc.layers.slice(0, 25)) {
+          lines.push(
+            `   - Layer "${ly.name}" (${ly.layerId}, ${ly.type}, x=${ly.x}, y=${ly.y}, ${ly.width}x${ly.height}, visible=${ly.visible})`
+          );
+        }
+      }
+      if (deletedSceneIds.length > 0) {
+        lines.push(`• Removed Scene IDs: ${deletedSceneIds.join(', ')}`);
+      }
+    } else {
+      lines.push(`All ${project.scenes.length} scenes unchanged.`);
+    }
+
+    const codeChanged: string[] = [];
+    (['react', 'html', 'css', 'js'] as const).forEach((k) => {
+      if (prevCode[k] !== snapshotHashes.codeHashes[k]) {
+        codeChanged.push(k);
+        const keyMap = {
+          react: project.sourceCode.reactCode,
+          html: project.sourceCode.htmlCode,
+          css: project.sourceCode.cssCode,
+          js: project.sourceCode.jsCode
+        };
+        const snippet = String(keyMap[k] || '').slice(0, 3500);
+        lines.push(`\n[UPDATED ${k.toUpperCase()} CODE]\n${snippet}`);
+      }
+    });
+    if (codeChanged.length > 0) changedSlices.push(...codeChanged.map((c) => `code:${c}`));
+
+    if (prevCode.subtitles !== snapshotHashes.codeHashes.subtitles) {
+      changedSlices.push('subtitles');
+      lines.push(
+        `\n[UPDATED SUBTITLES] enabled=${project.subtitles.enabled}, cues=${project.subtitles.items.length}`
+      );
+    }
+    if (prevCode.renderConfig !== snapshotHashes.codeHashes.renderConfig) {
+      changedSlices.push('renderConfig');
+      lines.push(
+        `\n[UPDATED RENDER CONFIG] ${project.renderConfig.width}x${project.renderConfig.height}@${project.renderConfig.fps}fps ${project.renderConfig.format}`
+      );
+    }
+
+    const deltaText = lines.join('\n');
+    if (deltaText.length < baselineFullChars) {
+      const savedChars = Math.max(0, baselineFullChars - deltaText.length);
+      return {
+        contextText: deltaText,
+        summary: {
+          projectId: project.projectId,
+          projectName: project.name,
+          currentVersionNumber: project.currentVersionNumber,
+          estimatedChars: deltaText.length,
+          estimatedTokensApprox: Math.ceil(deltaText.length / 4),
+          includedSlices: ['incremental-delta', ...changedSlices],
+          contextHash: snapshotHashes.contextHash,
+          deltaMode: 'incremental-delta',
+          changedSlices,
+          baselineFullChars,
+          savedChars,
+          savedTokensApprox: Math.ceil(savedChars / 4),
+          compressionRatioPct:
+            baselineFullChars > 0 ? Math.round((savedChars / baselineFullChars) * 100) : 0
+        },
+        snapshotHashes
+      };
+    }
+  }
+
   return {
-    contextText,
+    contextText: full.contextText,
     summary: {
       projectId: project.projectId,
       projectName: project.name,
       currentVersionNumber: project.currentVersionNumber,
-      estimatedChars: contextText.length,
-      estimatedTokensApprox: Math.ceil(contextText.length / 4),
-      includedSlices: slices
-    }
+      estimatedChars: full.contextText.length,
+      estimatedTokensApprox: Math.ceil(full.contextText.length / 4),
+      includedSlices: full.slices,
+      contextHash: snapshotHashes.contextHash,
+      deltaMode: 'full',
+      changedSlices: full.slices,
+      baselineFullChars,
+      savedChars: 0,
+      savedTokensApprox: 0,
+      compressionRatioPct: 0
+    },
+    snapshotHashes
   };
 }
 
