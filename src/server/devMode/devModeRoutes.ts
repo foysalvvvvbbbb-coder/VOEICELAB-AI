@@ -1,4 +1,8 @@
+import crypto from 'crypto';
 import express from 'express';
+import fs from 'fs';
+import multer from 'multer';
+import path from 'path';
 import type { ProductionStudioMiddlewareDeps } from '../productionStudioRoutes.ts';
 import {
   acceptProjectRevisionForActor,
@@ -40,6 +44,14 @@ import {
 } from './devModeStore.ts';
 import { testAndDiscoverProviderModels } from './devProviderAdapters.ts';
 import { DevEndpointSecurityError } from './devSecretStore.ts';
+import {
+  deleteAgentUploadForActor,
+  getAgentUploadsRootDir,
+  getStoredAgentUploadForActor,
+  listAgentUploadsForActor,
+  MAX_AGENT_UPLOAD_BYTES,
+  registerStreamedAgentUploadForActor
+} from './devUploadManager.ts';
 
 export function createProductionDevModeRouter(
   deps: ProductionStudioMiddlewareDeps
@@ -413,6 +425,7 @@ export function createProductionDevModeRouter(
             actor,
             conversationId,
             userPrompt: String(body.prompt || ''),
+            uploadIds: Array.isArray(body.uploadIds) ? body.uploadIds : undefined,
             projectId: body.projectId,
             providerId: body.providerId,
             modelId: body.modelId,
@@ -446,6 +459,7 @@ export function createProductionDevModeRouter(
           actor,
           conversationId,
           userPrompt: String(body.prompt || ''),
+          uploadIds: Array.isArray(body.uploadIds) ? body.uploadIds : undefined,
           projectId: body.projectId,
           providerId: body.providerId,
           modelId: body.modelId,
@@ -534,6 +548,138 @@ export function createProductionDevModeRouter(
       const actor = await deps.resolveCallerActor(req);
       await clearDiagnosticsForActor(actor);
       res.status(200).type('application/json').json({ cleared: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // 9. Universal Agent File & Media Streaming Disk Upload Endpoints
+  const stagingUploadStorage = multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      const stagingDir = path.join(getAgentUploadsRootDir(), '_staging');
+      fs.mkdirSync(stagingDir, { recursive: true });
+      cb(null, stagingDir);
+    },
+    filename: (_req, _file, cb) => {
+      cb(
+        null,
+        `stage_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}.part`
+      );
+    }
+  });
+
+  const uploadStreamMiddleware = multer({
+    storage: stagingUploadStorage,
+    limits: {
+      fileSize: MAX_AGENT_UPLOAD_BYTES,
+      files: 1
+    }
+  });
+
+  router.post(
+    '/uploads',
+    deps.requireAuthenticatedSession,
+    (req, res, next) => {
+      uploadStreamMiddleware.single('file')(req, res, (err: any) => {
+        if (err) {
+          const message =
+            err?.code === 'LIMIT_FILE_SIZE'
+              ? `File exceeds the maximum 50 MB upload limit.`
+              : err?.message || 'File upload failed.';
+          res.status(err?.code === 'LIMIT_FILE_SIZE' ? 413 : 400).type('application/json').json({
+            error: message,
+            code: 'UPLOAD_STREAM_ERROR'
+          });
+          return;
+        }
+        next();
+      });
+    },
+    async (req, res) => {
+      const file = req.file;
+      if (!file) {
+        res.status(400).type('application/json').json({
+          error: 'No file received in multipart field "file".',
+          code: 'MISSING_UPLOAD_FILE'
+        });
+        return;
+      }
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const conversationId =
+          typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
+            ? req.body.conversationId.trim()
+            : null;
+        const upload = await registerStreamedAgentUploadForActor({
+          actor,
+          tempDiskPath: file.path,
+          originalName: file.originalname,
+          declaredMimeType: file.mimetype,
+          sizeBytes: file.size,
+          conversationId
+        });
+        await appendDiagnosticLogForActor(actor, {
+          level: 'info',
+          category: 'agent',
+          message: `Uploaded attachment "${upload.originalName}" (${upload.category}, ${(upload.sizeBytes / 1024).toFixed(1)} KB) -> ${upload.uploadId}`
+        });
+        res.status(201).type('application/json').json({ upload });
+      } catch (err) {
+        try {
+          if (file?.path && fs.existsSync(file.path)) {
+            fs.unlinkSync(file.path);
+          }
+        } catch {
+          // Ignore cleanup errors
+        }
+        handleRouteError(res, err);
+      }
+    }
+  );
+
+  router.get('/uploads', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const conversationId =
+        typeof req.query.conversationId === 'string' && req.query.conversationId.trim()
+          ? req.query.conversationId.trim()
+          : null;
+      const uploads = listAgentUploadsForActor(actor, conversationId);
+      res.status(200).type('application/json').json({ uploads });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/uploads/:uploadId/content', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const uploadId = String(req.params.uploadId || '').trim();
+      const { record, diskPath } = getStoredAgentUploadForActor(actor, uploadId);
+      res.setHeader('Content-Type', record.mimeType || 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="${record.safeName.replace(/"/g, '')}"`
+      );
+      const stream = fs.createReadStream(diskPath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(404).end();
+        }
+      });
+      stream.pipe(res);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.delete('/uploads/:uploadId', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const uploadId = String(req.params.uploadId || '').trim();
+      const result = deleteAgentUploadForActor(actor, uploadId);
+      res.status(200).type('application/json').json(result);
     } catch (err) {
       handleRouteError(res, err);
     }

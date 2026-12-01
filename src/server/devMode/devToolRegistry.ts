@@ -34,6 +34,15 @@ import {
   readApprovedGitHubFile,
   searchApprovedGitHubRepoPaths
 } from './githubRepoReader.ts';
+import {
+  analyzeErrorLogsForActor,
+  analyzeUploadedAudioForActor,
+  analyzeUploadedDocumentForActor,
+  analyzeUploadedVideoForActor,
+  inspectUploadedArchiveForActor,
+  inspectUploadedCodeForActor,
+  inspectUploadedImageForActor
+} from './devUploadManager.ts';
 
 export interface StudioToolContext {
   actor: CallerActorContext;
@@ -438,6 +447,204 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
         signal: ctx.signal
       });
       return { result: fileData as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'inspect_uploaded_image',
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'inspect_uploaded_image',
+      description:
+        'Inspect a user-uploaded screenshot or image attachment (PNG, JPG, JPEG, WEBP) by uploadId. Returns resolution, aspect ratio, luminance stats, and verification metadata.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'The uploadId of the uploaded image attachment.'
+          }
+        },
+        required: ['uploadId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const res = await inspectUploadedImageForActor(ctx.actor, String(args.uploadId || ''));
+      return { result: res };
+    }
+  },
+  {
+    name: 'analyze_uploaded_document',
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'analyze_uploaded_document',
+      description:
+        'Extract and analyze text content, headings, and metadata from a user-uploaded document (PDF, DOCX, TXT, MD) by uploadId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'The uploadId of the uploaded document.'
+          },
+          maxChars: {
+            type: 'number',
+            description: 'Optional maximum characters to return (500-24000, default 14000).'
+          }
+        },
+        required: ['uploadId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const res = await analyzeUploadedDocumentForActor(ctx.actor, String(args.uploadId || ''), {
+        maxChars: typeof args.maxChars === 'number' ? args.maxChars : undefined
+      });
+      return { result: res };
+    }
+  },
+  {
+    name: 'inspect_uploaded_code',
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'inspect_uploaded_code',
+      description:
+        'Read and run compiler/static diagnostics on a user-uploaded code file (TS, TSX, JS, JSX, JSON, CSS, HTML, PY) by uploadId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'The uploadId of the uploaded code file.'
+          },
+          startLine: {
+            type: 'number',
+            description: 'Optional 1-indexed start line.'
+          },
+          endLine: {
+            type: 'number',
+            description: 'Optional 1-indexed end line.'
+          }
+        },
+        required: ['uploadId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const res = await inspectUploadedCodeForActor(ctx.actor, String(args.uploadId || ''), {
+        startLine: typeof args.startLine === 'number' ? args.startLine : undefined,
+        endLine: typeof args.endLine === 'number' ? args.endLine : undefined
+      });
+      return { result: res };
+    }
+  },
+  {
+    name: 'analyze_uploaded_audio',
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'analyze_uploaded_audio',
+      description:
+        'Run FFprobe and FFmpeg acoustic signal analysis (duration, codec, sample rate, channels, volume, silence detection, clipping check) on a user-uploaded audio file (MP3, WAV, M4A, AAC, OGG, FLAC, WEBM) by uploadId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'The uploadId of the uploaded audio file.'
+          }
+        },
+        required: ['uploadId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const res = await analyzeUploadedAudioForActor(ctx.actor, String(args.uploadId || ''));
+      return { result: res };
+    }
+  },
+  {
+    name: 'analyze_uploaded_video',
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'analyze_uploaded_video',
+      description:
+        'Run FFprobe stream inspection, audio track signal analysis, and keyframe extraction on a user-uploaded short video (MP4, WEBM, MOV) by uploadId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'The uploadId of the uploaded video file.'
+          }
+        },
+        required: ['uploadId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const res = await analyzeUploadedVideoForActor(ctx.actor, String(args.uploadId || ''));
+      return { result: res };
+    }
+  },
+  {
+    name: 'inspect_uploaded_archive',
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'inspect_uploaded_archive',
+      description:
+        'Safely inspect a user-uploaded ZIP archive (path traversal check, file inventory, and extracted text/code samples) by uploadId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'The uploadId of the uploaded ZIP archive.'
+          },
+          targetEntryPath: {
+            type: 'string',
+            description: 'Optional relative file path inside the ZIP archive to read in full.'
+          }
+        },
+        required: ['uploadId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const res = await inspectUploadedArchiveForActor(ctx.actor, String(args.uploadId || ''), {
+        targetEntryPath:
+          typeof args.targetEntryPath === 'string' ? args.targetEntryPath : undefined
+      });
+      return { result: res };
+    }
+  },
+  {
+    name: 'analyze_error_logs',
+    permissionTool: 'analyze_uploaded_files',
+    requiresProject: false,
+    definition: {
+      name: 'analyze_error_logs',
+      description:
+        'Parse error lines, stack traces, and referenced source files (src/*, server.ts) from an uploaded log/text file (via uploadId) or inline rawLogText.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uploadId: {
+            type: 'string',
+            description: 'Optional uploadId of an uploaded log or text file.'
+          },
+          rawLogText: {
+            type: 'string',
+            description: 'Optional raw error log or stack trace string.'
+          }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      const res = await analyzeErrorLogsForActor(ctx.actor, {
+        uploadId: typeof args.uploadId === 'string' ? args.uploadId : undefined,
+        rawLogText: typeof args.rawLogText === 'string' ? args.rawLogText : undefined
+      });
+      return { result: res };
     }
   },
   {

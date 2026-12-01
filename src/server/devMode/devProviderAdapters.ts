@@ -23,9 +23,15 @@ export interface UnifiedToolCall {
   arguments: Record<string, unknown>;
 }
 
+export interface UnifiedImagePart {
+  fileName: string;
+  mimeType: string;
+  base64Data: string;
+}
+
 export type UnifiedChatMessage =
   | { role: 'system'; content: string }
-  | { role: 'user'; content: string }
+  | { role: 'user'; content: string; images?: UnifiedImagePart[] }
   | {
       role: 'assistant';
       content: string;
@@ -524,6 +530,20 @@ async function invokeOpenAiChat(params: {
         }))
       };
     }
+    if (m.role === 'user' && m.images && m.images.length > 0) {
+      return {
+        role: 'user',
+        content: [
+          { type: 'text', text: m.content },
+          ...m.images.map((img) => ({
+            type: 'image_url',
+            image_url: {
+              url: `data:${img.mimeType};base64,${img.base64Data}`
+            }
+          }))
+        ]
+      };
+    }
     return {
       role: m.role,
       content: m.content
@@ -697,7 +717,22 @@ async function invokeAnthropicMessages(params: {
       continue;
     }
     if (m.role === 'user') {
-      anthropicMessages.push({ role: 'user', content: m.content });
+      if (m.images && m.images.length > 0) {
+        const blocks: any[] = [
+          ...m.images.map((img) => ({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: img.mimeType,
+              data: img.base64Data
+            }
+          })),
+          { type: 'text', text: m.content }
+        ];
+        anthropicMessages.push({ role: 'user', content: blocks });
+      } else {
+        anthropicMessages.push({ role: 'user', content: m.content });
+      }
       continue;
     }
     if (m.role === 'assistant') {
@@ -903,7 +938,18 @@ async function invokeGeminiGenerate(params: {
       continue;
     }
     if (m.role === 'user') {
-      contents.push({ role: 'user', parts: [{ text: m.content }] });
+      const parts: any[] = [{ text: m.content }];
+      if (m.images && m.images.length > 0) {
+        for (const img of m.images) {
+          parts.push({
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.base64Data
+            }
+          });
+        }
+      }
+      contents.push({ role: 'user', parts });
       continue;
     }
     if (m.role === 'assistant') {

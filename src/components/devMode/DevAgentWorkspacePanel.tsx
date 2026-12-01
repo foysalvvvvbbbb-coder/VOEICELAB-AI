@@ -4,14 +4,21 @@ import {
   Bot,
   Check,
   Code2,
+  FileArchive,
+  FileAudio,
   FileCode2,
+  FileText,
+  FileVideo,
   GitCompare,
+  Image as ImageIcon,
   Layers,
   Loader2,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Paperclip,
   Plus,
+  RefreshCw,
   RotateCcw,
   Send,
   SlidersHorizontal,
@@ -28,7 +35,8 @@ import type {
   DevModeSettings,
   DevProviderPublicSummary,
   DevTaskType,
-  DevToolExecutionRecord
+  DevToolExecutionRecord,
+  DevUploadedAttachmentSummary
 } from '../../types/productionDevMode';
 import type {
   ProductionAiRevision,
@@ -64,6 +72,67 @@ const DEFAULT_CTX: DevAgentContextOptions = {
   includeRenderConfig: true,
   changedSinceVersion: null
 };
+
+const ACCEPTED_UPLOAD_EXTENSIONS = [
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.pdf',
+  '.txt',
+  '.md',
+  '.docx',
+  '.log',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.json',
+  '.css',
+  '.html',
+  '.py',
+  '.zip',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.flac',
+  '.webm',
+  '.mp4',
+  '.mov'
+];
+
+const ACCEPT_ATTR = [
+  ...ACCEPTED_UPLOAD_EXTENSIONS,
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'application/pdf',
+  'text/plain',
+  'text/markdown',
+  'application/zip',
+  'audio/*',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime'
+].join(',');
+
+interface LocalAttachmentItem {
+  localId: string;
+  file: File;
+  localPreviewUrl: string | null;
+  status: 'uploading' | 'ready' | 'error';
+  progressPct: number;
+  errorText: string | null;
+  uploaded: DevUploadedAttachmentSummary | null;
+}
+
+function formatBytesLabel(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
   activeProject,
@@ -119,6 +188,11 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
     Record<string, ProductionAiRevision>
   >({});
   const [resolvingRevId, setResolvingRevId] = useState<string | null>(null);
+
+  // Universal File & Media Upload states
+  const [attachments, setAttachments] = useState<LocalAttachmentItem[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -242,10 +316,239 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
     }
   };
 
+  const uploadSingleAttachmentItem = useCallback(
+    async (localId: string, file: File) => {
+      const lowerName = file.name.toLowerCase();
+      const dotIdx = lowerName.lastIndexOf('.');
+      const ext = dotIdx !== -1 ? lowerName.slice(dotIdx) : '';
+
+      if (!ACCEPTED_UPLOAD_EXTENSIONS.includes(ext)) {
+        setAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: 'error',
+                  progressPct: 0,
+                  errorText: `Unsupported format (${ext || 'no extension'}).`
+                }
+              : item
+          )
+        );
+        return;
+      }
+
+      if (file.size <= 0) {
+        setAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, status: 'error', progressPct: 0, errorText: 'File is empty (0 bytes).' }
+              : item
+          )
+        );
+        return;
+      }
+
+      if (file.size > 50 * 1024 * 1024) {
+        setAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: 'error',
+                  progressPct: 0,
+                  errorText: 'File exceeds maximum 50 MB limit.'
+                }
+              : item
+          )
+        );
+        return;
+      }
+
+      setAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === localId
+            ? { ...item, status: 'uploading', progressPct: 4, errorText: null }
+            : item
+        )
+      );
+
+      try {
+        await ensureSessionInitialized(false);
+        const tok = getCachedSessionTokenHeader();
+        let idToken: string | null = null;
+        if (IS_FIREBASE_CONFIGURED && auth?.currentUser) {
+          try {
+            idToken = await auth.currentUser.getIdToken();
+          } catch {
+            idToken = null;
+          }
+        }
+
+        const formData = new FormData();
+        formData.append('file', file);
+        if (activeConversation?.conversationId) {
+          formData.append('conversationId', activeConversation.conversationId);
+        }
+
+        const uploadUrl = resolveApiUrl('/api/production-studio/dev/uploads');
+
+        const uploadedSummary = await new Promise<DevUploadedAttachmentSummary>(
+          (resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', uploadUrl, true);
+            xhr.withCredentials = true;
+            xhr.setRequestHeader('X-Requested-With', 'VoiceLab-Web-Client');
+            if (tok) xhr.setRequestHeader('X-VoiceLab-Session', tok);
+            if (idToken) xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+
+            xhr.upload.onprogress = (ev) => {
+              if (ev.lengthComputable && ev.total > 0) {
+                const pct = Math.max(8, Math.min(96, Math.round((ev.loaded / ev.total) * 100)));
+                setAttachments((prev) =>
+                  prev.map((item) =>
+                    item.localId === localId ? { ...item, progressPct: pct } : item
+                  )
+                );
+              }
+            };
+
+            xhr.onload = () => {
+              let parsed: any = null;
+              try {
+                parsed = JSON.parse(xhr.responseText || '{}');
+              } catch {
+                parsed = null;
+              }
+              if (xhr.status >= 200 && xhr.status < 300 && parsed?.upload) {
+                resolve(parsed.upload as DevUploadedAttachmentSummary);
+              } else {
+                reject(
+                  new Error(
+                    parsed?.error || `Upload failed (HTTP ${xhr.status}).`
+                  )
+                );
+              }
+            };
+
+            xhr.onerror = () => {
+              reject(new Error('Network error while uploading attachment.'));
+            };
+
+            xhr.send(formData);
+          }
+        );
+
+        setAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: 'ready',
+                  progressPct: 100,
+                  errorText: null,
+                  uploaded: uploadedSummary
+                }
+              : item
+          )
+        );
+      } catch (err: any) {
+        const errMsg = err?.message || 'Attachment upload failed.';
+        setAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: 'error',
+                  progressPct: 0,
+                  errorText: errMsg
+                }
+              : item
+          )
+        );
+      }
+    },
+    [activeConversation?.conversationId]
+  );
+
+  const handleFilesSelected = useCallback(
+    (fileList: FileList | File[] | null) => {
+      if (!fileList) return;
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      const newItems: LocalAttachmentItem[] = files.map((file) => {
+        const isImg = /\.(png|jpe?g|webp)$/i.test(file.name);
+        const localPreviewUrl = isImg ? URL.createObjectURL(file) : null;
+        return {
+          localId: `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          localPreviewUrl,
+          status: 'uploading',
+          progressPct: 2,
+          errorText: null,
+          uploaded: null
+        };
+      });
+
+      setAttachments((prev) => [...prev, ...newItems]);
+      for (const item of newItems) {
+        void uploadSingleAttachmentItem(item.localId, item.file);
+      }
+    },
+    [uploadSingleAttachmentItem]
+  );
+
+  const handleRemoveAttachment = useCallback(async (localId: string) => {
+    let targetUploadId: string | null = null;
+    setAttachments((prev) => {
+      const target = prev.find((x) => x.localId === localId);
+      if (target?.localPreviewUrl) {
+        try {
+          URL.revokeObjectURL(target.localPreviewUrl);
+        } catch {
+          // Ignore revoke error
+        }
+      }
+      if (target?.uploaded?.uploadId) {
+        targetUploadId = target.uploaded.uploadId;
+      }
+      return prev.filter((x) => x.localId !== localId);
+    });
+    if (targetUploadId) {
+      await fetchApiJson(
+        `/api/production-studio/dev/uploads/${encodeURIComponent(targetUploadId)}`,
+        { method: 'DELETE' }
+      ).catch(() => {});
+    }
+  }, []);
+
+  const handleRetryAttachment = useCallback(
+    (localId: string) => {
+      const found = attachments.find((a) => a.localId === localId);
+      if (!found) return;
+      void uploadSingleAttachmentItem(found.localId, found.file);
+    },
+    [attachments, uploadSingleAttachmentItem]
+  );
+
+  const readyUploads = useMemo(
+    () =>
+      attachments
+        .filter((a) => a.status === 'ready' && a.uploaded)
+        .map((a) => a.uploaded!),
+    [attachments]
+  );
+
+  const anyUploading = useMemo(
+    () => attachments.some((a) => a.status === 'uploading'),
+    [attachments]
+  );
+
   const handleSendMessage = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const prompt = promptDraft.trim();
-    if (!prompt || isStreaming) return;
+    if ((!prompt && readyUploads.length === 0) || isStreaming || anyUploading) return;
 
     if (!settings.enabled) {
       onNotify('error', 'Developer Mode is disabled. Toggle Enable Developer Mode at the top.');
@@ -256,7 +559,21 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
       return;
     }
 
+    const uploadIdsToSend = readyUploads.map((u) => u.uploadId);
+
     setPromptDraft('');
+    setAttachments((prev) => {
+      for (const item of prev) {
+        if (item.localPreviewUrl) {
+          try {
+            URL.revokeObjectURL(item.localPreviewUrl);
+          } catch {
+            // Ignore
+          }
+        }
+      }
+      return [];
+    });
     setIsStreaming(true);
     setStreamText('');
     setStreamTools([]);
@@ -297,7 +614,10 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
         credentials: 'include',
         signal: controller.signal,
         body: JSON.stringify({
-          prompt,
+          prompt:
+            prompt ||
+            'Please inspect and analyze the uploaded file(s) and provide a complete diagnosis.',
+          uploadIds: uploadIdsToSend.length > 0 ? uploadIdsToSend : undefined,
           projectId: activeProject?.projectId || null,
           providerId: activeProvider.providerId,
           modelId: selectedModelId,
@@ -806,6 +1126,53 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
                 onCopyError={(errMsg) => onNotify('error', errMsg)}
               />
 
+              {/* Attached Uploaded Files & Media Badges */}
+              {msg.attachments && msg.attachments.length > 0 && (
+                <div className="space-y-1.5 pt-1.5 border-t border-[#19352A]/80">
+                  <div className="text-[10px] font-semibold text-[#42D9A0] flex items-center gap-1">
+                    <Paperclip className="w-3 h-3" />
+                    <span>Attached Files ({msg.attachments.length})</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {msg.attachments.map((att) => (
+                      <div
+                        key={att.uploadId}
+                        className="bg-[#0B1512] border border-[#19352A] rounded-xl px-2.5 py-2 flex items-start gap-2 text-[11px]"
+                      >
+                        <div className="w-6 h-6 rounded-lg bg-[#12231D] border border-[#19352A] flex items-center justify-center shrink-0 mt-0.5 text-[#42D9A0]">
+                          {att.category === 'image' ? (
+                            <ImageIcon className="w-3.5 h-3.5" />
+                          ) : att.category === 'audio' ? (
+                            <FileAudio className="w-3.5 h-3.5" />
+                          ) : att.category === 'video' ? (
+                            <FileVideo className="w-3.5 h-3.5" />
+                          ) : att.category === 'archive' ? (
+                            <FileArchive className="w-3.5 h-3.5" />
+                          ) : att.category === 'code' ? (
+                            <FileCode2 className="w-3.5 h-3.5" />
+                          ) : (
+                            <FileText className="w-3.5 h-3.5" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium text-[#F4F8F5] truncate" title={att.originalName}>
+                            {att.originalName}
+                          </div>
+                          <div className="text-[10px] text-[#A2B5AA] font-mono truncate">
+                            {att.category.toUpperCase()} · {formatBytesLabel(att.sizeBytes)}
+                          </div>
+                          {att.analysisSummary && (
+                            <div className="text-[10px] text-[#42D9A0]/90 line-clamp-2 mt-0.5">
+                              {att.analysisSummary}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Tool Execution Trace */}
               {msg.toolExecutions && msg.toolExecutions.length > 0 && (
                 <div className="space-y-1.5 pt-1 border-t border-[#19352A]">
@@ -1045,47 +1412,203 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
           <div ref={messagesEndRef} />
         </div>
 
-        {/* Bottom Prompt Composer */}
+        {/* Bottom Prompt Composer with Universal File & Media Attachment Support */}
         <form
           onSubmit={handleSendMessage}
-          className="p-3 border-t border-[#19352A] bg-[#0B1512]/70 flex items-end gap-2"
-        >
-          <textarea
-            rows={2}
-            value={promptDraft}
-            onChange={(e) => setPromptDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSendMessage();
-              }
-            }}
-            placeholder={
-              activeProject
-                ? `Ask ${activeProvider?.name || 'AI Agent'} to modify "${activeProject.name}"...`
-                : 'Select or configure an AI provider, then type instructions...'
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!isDragOver) setIsDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setIsDragOver(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setIsDragOver(false);
+            if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+              handleFilesSelected(e.dataTransfer.files);
             }
-            className="flex-1 px-3 py-2 rounded-xl bg-[#0B1512] border border-[#19352A] text-xs text-[#F4F8F5] resize-none focus:outline-none focus:border-[#42D9A0]"
+          }}
+          className={`p-3 border-t transition-colors space-y-2.5 ${
+            isDragOver
+              ? 'border-[#42D9A0] bg-[#19352A]/50'
+              : 'border-[#19352A] bg-[#0B1512]/70'
+          }`}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept={ACCEPT_ATTR}
+            onChange={(e) => {
+              handleFilesSelected(e.target.files);
+              e.target.value = '';
+            }}
+            className="hidden"
           />
-          {isStreaming ? (
+
+          {/* Attached Files Staging Tray */}
+          {attachments.length > 0 && (
+            <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+              <div className="flex items-center justify-between text-[11px] text-[#A2B5AA]">
+                <span>
+                  Staged Attachments ({readyUploads.length}/{attachments.length} ready)
+                </span>
+                <span className="text-[10px] font-mono">
+                  PNG/JPG/WEBP · PDF/DOCX/MD/TXT · TS/TSX/JS/PY/JSON · ZIP · Audio · MP4/WEBM/MOV
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {attachments.map((item) => (
+                  <div
+                    key={item.localId}
+                    className={`rounded-xl border p-2 flex items-center justify-between gap-2 text-xs ${
+                      item.status === 'error'
+                        ? 'bg-red-950/30 border-red-700/60'
+                        : item.status === 'ready'
+                          ? 'bg-[#12231D] border-[#16A36A]/50'
+                          : 'bg-[#12231D] border-[#19352A]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      {item.localPreviewUrl ? (
+                        <img
+                          src={item.localPreviewUrl}
+                          alt={item.file.name}
+                          referrerPolicy="no-referrer"
+                          className="w-9 h-9 rounded-lg object-cover border border-[#19352A] shrink-0"
+                        />
+                      ) : (
+                        <div className="w-9 h-9 rounded-lg bg-[#0B1512] border border-[#19352A] flex items-center justify-center shrink-0 text-[#42D9A0]">
+                          {/\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(item.file.name) ? (
+                            <FileAudio className="w-4 h-4" />
+                          ) : /\.(mp4|webm|mov)$/i.test(item.file.name) ? (
+                            <FileVideo className="w-4 h-4" />
+                          ) : /\.zip$/i.test(item.file.name) ? (
+                            <FileArchive className="w-4 h-4" />
+                          ) : /\.(ts|tsx|js|jsx|json|css|html|py)$/i.test(item.file.name) ? (
+                            <FileCode2 className="w-4 h-4" />
+                          ) : (
+                            <FileText className="w-4 h-4" />
+                          )}
+                        </div>
+                      )}
+
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="font-medium text-[#F4F8F5] truncate" title={item.file.name}>
+                          {item.file.name}
+                        </div>
+                        <div className="text-[10px] text-[#A2B5AA] font-mono flex items-center gap-1.5">
+                          <span>{formatBytesLabel(item.file.size)}</span>
+                          {item.status === 'uploading' && (
+                            <span className="text-[#42D9A0]">Uploading {item.progressPct}%</span>
+                          )}
+                          {item.status === 'ready' && (
+                            <span className="text-[#42D9A0]">Ready</span>
+                          )}
+                        </div>
+                        {item.status === 'uploading' && (
+                          <div className="w-full h-1 rounded-full bg-[#0B1512] overflow-hidden">
+                            <div
+                              className="h-full bg-[#42D9A0] transition-all duration-150"
+                              style={{ width: `${item.progressPct}%` }}
+                            />
+                          </div>
+                        )}
+                        {item.status === 'error' && item.errorText && (
+                          <div className="text-[10px] text-red-300 truncate" title={item.errorText}>
+                            {item.errorText}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {item.status === 'error' && (
+                        <button
+                          type="button"
+                          onClick={() => handleRetryAttachment(item.localId)}
+                          title="Retry upload"
+                          className="p-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] text-amber-300 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveAttachment(item.localId)}
+                        title="Remove attachment"
+                        className="p-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] text-[#A2B5AA] hover:text-red-300 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-end gap-2">
             <button
               type="button"
-              onClick={() => void handleStopStreaming()}
-              className="px-3.5 py-2.5 rounded-xl bg-red-600/80 hover:bg-red-600 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isStreaming}
+              title="Upload Screenshot, PDF/Doc, Code, ZIP, Audio, or Short Video"
+              aria-label="Attach files or media"
+              className="min-h-[40px] px-3 py-2 rounded-xl bg-[#12231D] hover:bg-[#19352A] border border-[#19352A] hover:border-[#42D9A0]/60 text-xs font-medium text-[#A2B5AA] hover:text-[#F4F8F5] inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-40 touch-manipulation"
             >
-              <Square className="w-3.5 h-3.5 fill-current" />
-              <span>Stop</span>
+              <Paperclip className="w-4 h-4 text-[#42D9A0] shrink-0" />
+              <span className="hidden sm:inline">Attach</span>
             </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={!promptDraft.trim() || enabledProviders.length === 0}
-              className="px-4 py-2.5 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 shrink-0"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>Run Agent</span>
-            </button>
-          )}
+
+            <textarea
+              rows={2}
+              value={promptDraft}
+              onChange={(e) => setPromptDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSendMessage();
+                }
+              }}
+              placeholder={
+                isDragOver
+                  ? 'Drop files here to attach to this Agent conversation...'
+                  : activeProject
+                    ? `Ask ${activeProvider?.name || 'AI Agent'} or attach files/media for "${activeProject.name}"...`
+                    : 'Attach files (Screenshot, Code, ZIP, Audio, Video, PDF) or type instructions...'
+              }
+              className="flex-1 px-3 py-2 rounded-xl bg-[#0B1512] border border-[#19352A] text-xs text-[#F4F8F5] resize-none focus:outline-none focus:border-[#42D9A0]"
+            />
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={() => void handleStopStreaming()}
+                className="min-h-[40px] px-3.5 py-2.5 rounded-xl bg-red-600/80 hover:bg-red-600 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                <span>Stop</span>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={
+                  (!promptDraft.trim() && readyUploads.length === 0) ||
+                  anyUploading ||
+                  enabledProviders.length === 0
+                }
+                className="min-h-[40px] px-4 py-2.5 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{anyUploading ? 'Uploading...' : 'Run Agent'}</span>
+              </button>
+            )}
+          </div>
         </form>
       </div>
     </div>

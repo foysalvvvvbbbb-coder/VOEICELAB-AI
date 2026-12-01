@@ -37,6 +37,11 @@ import {
   buildAvailableToolsForActor,
   executeStudioOrMcpToolCall
 } from './devToolRegistry.ts';
+import {
+  bindUploadsToConversationForActor,
+  listAgentUploadsForActor,
+  loadMultimodalImageAttachmentsForActor
+} from './devUploadManager.ts';
 
 const activeControllers = new Map<string, AbortController>();
 
@@ -79,6 +84,7 @@ export async function runAgentConversationTurn(params: {
   actor: CallerActorContext;
   conversationId: string;
   userPrompt: string;
+  uploadIds?: string[];
   projectId?: string | null;
   providerId?: string | null;
   modelId?: string | null;
@@ -92,9 +98,17 @@ export async function runAgentConversationTurn(params: {
   assistantMessage: DevAgentMessage;
   latestProject?: ProductionProject;
 }> {
-  const cleanPrompt = String(params.userPrompt || '').trim();
+  const incomingUploadIds = Array.isArray(params.uploadIds)
+    ? params.uploadIds.map((x) => String(x || '').trim()).filter(Boolean)
+    : [];
+  const rawPrompt = String(params.userPrompt || '').trim();
+  const cleanPrompt =
+    rawPrompt ||
+    (incomingUploadIds.length > 0
+      ? 'Please inspect and analyze the uploaded file(s) and provide a complete diagnosis.'
+      : '');
   if (!cleanPrompt) {
-    throw new DevModeStoreError(400, 'EMPTY_PROMPT', 'Please enter a message for the AI agent.');
+    throw new DevModeStoreError(400, 'EMPTY_PROMPT', 'Please enter a message or attach a file for the AI agent.');
   }
 
   const state = getDeveloperStateForActor(params.actor);
@@ -165,11 +179,18 @@ export async function runAgentConversationTurn(params: {
     conv
   );
 
+  const boundAttachments = bindUploadsToConversationForActor(
+    params.actor,
+    incomingUploadIds,
+    conv.conversationId
+  );
+
   // Save user message immediately so conversation history persists even on cancel/failure
   const userMessage: DevAgentMessage = {
     messageId: `msg_u_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
     role: 'user',
     content: cleanPrompt,
+    attachments: boundAttachments.length > 0 ? boundAttachments : undefined,
     providerId: provider.providerId,
     providerName: provider.name,
     modelId: finalModelId,
@@ -224,6 +245,29 @@ export async function runAgentConversationTurn(params: {
     ...Object.values(credentials.customHeaders || {})
   ];
 
+  const conversationUploads = listAgentUploadsForActor(params.actor, conv.conversationId);
+  const uploadContextSection =
+    conversationUploads.length > 0
+      ? [
+          `\n=== ATTACHED CONVERSATION FILES & MEDIA (${conversationUploads.length}) ===`,
+          ...conversationUploads.slice(0, 20).map(
+            (u) =>
+              `- uploadId="${u.uploadId}" | fileName="${u.originalName}" | category="${u.category}" | mimeType="${u.mimeType}" | sizeBytes=${u.sizeBytes} | summary: ${u.analysisSummary || 'ready'}`
+          ),
+          `UPLOAD ANALYSIS WORKFLOW REQUIREMENT:`,
+          `Whenever the user uploads or asks about attached files, call the appropriate inspection tool(s) (` +
+            `inspect_uploaded_image, analyze_uploaded_document, inspect_uploaded_code, analyze_uploaded_audio, analyze_uploaded_video, inspect_uploaded_archive, analyze_error_logs) and include these 8 points clearly in your diagnosis:`,
+          `1. File Name & File Type`,
+          `2. Whether the File was Successfully Received`,
+          `3. Whether File Analysis was Possible (and what method/tool was used)`,
+          `4. Detected Issues / Findings (across all related uploaded files)`,
+          `5. Probable Root Cause`,
+          `6. Recommended Solution`,
+          `7. Which Source File(s) need modification`,
+          `8. How to Test after applying the change`
+        ].join('\n')
+      : '';
+
   const systemPrompt = [
     `You are the VoiceLab AI Production Studio Developer Agent.`,
     `Your role is to assist with Code-to-Video projects (scenes, layers, React/TSX, HTML/CSS/JS, SVG, keyframes, timeline, subtitles, render settings, and safe bug analysis).`,
@@ -234,18 +278,42 @@ export async function runAgentConversationTurn(params: {
     `3. Do NOT fabricate tool execution, file edits, API responses, or render outputs. If a tool fails, permission blocks a tool, or user confirmation is needed, report the exact error clearly.`,
     `4. Generated React/TSX/HTML/CSS/JS/SVG code runs exclusively inside a browser sandboxed iframe (never Node). Avoid eval, Function, cookies, localStorage, fetch, or external unapproved URLs.`,
     `5. When updating existing project visuals, scenes, subtitles, or code, prefer targeted minimal tools so diff previews stay clean and reviewable.`,
-    `\n${contextText}`
+    `\n${contextText}${uploadContextSection}`
   ].join('\n');
+
+  const currentTurnMultimodalImages = loadMultimodalImageAttachmentsForActor(
+    params.actor,
+    incomingUploadIds
+  );
 
   const historyWindow = currentConv.messages.slice(-12);
   const messages: UnifiedChatMessage[] = [
     { role: 'system', content: systemPrompt },
     ...historyWindow
       .filter((m) => m.role === 'user' || (m.role === 'assistant' && m.content.trim()))
-      .map((m) => ({
-        role: m.role as 'user' | 'assistant',
-        content: m.content
-      }))
+      .map((m) => {
+        const isCurrentUserMsg = m.messageId === userMessage.messageId;
+        const attNote =
+          m.attachments && m.attachments.length > 0
+            ? `\n\n[Attached Files in this message: ${m.attachments
+                .map((a) => `${a.originalName} (uploadId: ${a.uploadId}, type: ${a.mimeType}, ${a.analysisSummary || a.category})`)
+                .join(' | ')}]`
+            : '';
+        if (m.role === 'user') {
+          return {
+            role: 'user' as const,
+            content: `${m.content}${attNote}`,
+            images:
+              isCurrentUserMsg && currentTurnMultimodalImages.length > 0
+                ? currentTurnMultimodalImages
+                : undefined
+          };
+        }
+        return {
+          role: 'assistant' as const,
+          content: m.content
+        };
+      })
   ];
 
   const toolCtx = {

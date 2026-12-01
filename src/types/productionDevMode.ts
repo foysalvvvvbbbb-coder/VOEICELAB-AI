@@ -126,6 +126,7 @@ export type DevToolName =
   | 'read_assets'
   | 'read_source_code'
   | 'read_github_repo'
+  | 'analyze_uploaded_files'
   | 'create_scene'
   | 'edit_scene'
   | 'delete_scene'
@@ -251,10 +252,38 @@ export interface DevAgentContextSummary {
   compressionRatioPct?: number;
 }
 
+export type DevUploadedFileCategory =
+  | 'image'
+  | 'document'
+  | 'code'
+  | 'archive'
+  | 'audio'
+  | 'video'
+  | 'log';
+
+export interface DevUploadedAttachmentSummary {
+  uploadId: string;
+  conversationId: string | null;
+  originalName: string;
+  safeName: string;
+  extension: string;
+  mimeType: string;
+  category: DevUploadedFileCategory;
+  sizeBytes: number;
+  sha256: string;
+  status: 'ready' | 'error';
+  analysisSummary?: string;
+  metadata?: Record<string, unknown>;
+  storageBackend: 'local-persistent' | 'local-with-personal-cloud';
+  previewUrl?: string;
+  createdAt: string;
+}
+
 export interface DevAgentMessage {
   messageId: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  attachments?: DevUploadedAttachmentSummary[];
   providerId?: string;
   providerName?: string;
   modelId?: string;

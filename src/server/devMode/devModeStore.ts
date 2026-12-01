@@ -149,6 +149,24 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     requiresConfirmationWhenDestructive: false
   },
   {
+    tool: 'analyze_uploaded_files',
+    label: 'Inspect Uploaded Files & Media',
+    description:
+      'Analyze user-uploaded screenshots, documents, source code, ZIP bundles, audio, short videos, and error logs attached to the conversation.',
+    category: 'read',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'analyze_uploaded_files',
+    label: 'Inspect Uploaded Files & Media',
+    description:
+      'Analyze user-uploaded screenshots, documents, source code, ZIP bundles, audio, short videos, and error logs attached to the conversation.',
+    category: 'read',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
     tool: 'create_scene',
     label: 'Create Scene',
     description: 'Propose or insert new scenes into the active video project.',
