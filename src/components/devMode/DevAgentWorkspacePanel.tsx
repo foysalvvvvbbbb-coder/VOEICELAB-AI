@@ -4,7 +4,6 @@ import {
   Bot,
   Check,
   Code2,
-  Copy,
   FileCode2,
   GitCompare,
   Layers,
@@ -41,6 +40,8 @@ import {
   getCachedSessionTokenHeader,
   resolveApiUrl
 } from '../../utils/apiClient';
+import { CopyButton } from './CopyButton';
+import { MessageContentRenderer } from './MessageContentRenderer';
 
 interface DevAgentWorkspacePanelProps {
   activeProject: ProductionProject | null;
@@ -118,7 +119,6 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
     Record<string, ProductionAiRevision>
   >({});
   const [resolvingRevId, setResolvingRevId] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -465,20 +465,9 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
         ...prev,
         { projectId: activeProject.projectId, revision: res.revision }
       ]);
-      setCopiedKey(blockKey);
       onNotify('ok', 'Code validated cleanly and prepared as a Change Proposal below.');
     } catch (err: any) {
       onNotify('error', err?.message || 'Code validation failed.');
-    }
-  };
-
-  const handleCopyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
-      // Ignore clipboard failure
     }
   };
 
@@ -812,9 +801,10 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
                 </span>
               </div>
 
-              <div className="text-[#F4F8F5] whitespace-pre-wrap leading-relaxed break-words">
-                {msg.content}
-              </div>
+              <MessageContentRenderer
+                content={msg.content}
+                onCopyError={(errMsg) => onNotify('error', errMsg)}
+              />
 
               {/* Tool Execution Trace */}
               {msg.toolExecutions && msg.toolExecutions.length > 0 && (
@@ -856,14 +846,12 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
                             <span>{blk.language || 'code'}</span>
                           </span>
                           <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyText(key, blk.code)}
-                              className="px-2 py-0.5 rounded bg-[#0B1512] border border-[#19352A] text-[#A2B5AA] hover:text-[#F4F8F5] inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Copy className="w-3 h-3" />
-                              <span>{copiedKey === key ? 'Copied' : 'Copy'}</span>
-                            </button>
+                            <CopyButton
+                              text={blk.code}
+                              size="xs"
+                              ariaLabel={`Copy ${blk.language || 'code'} snippet`}
+                              onCopyError={(errMsg) => onNotify('error', errMsg)}
+                            />
                             {activeProject && (
                               <button
                                 type="button"
@@ -1004,6 +992,18 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
                   })}
                 </div>
               )}
+
+              {/* Bottom-Right One-Tap Full Message Copy Action (AI & User) */}
+              <div className="pt-2.5 mt-2 border-t border-[#19352A]/60 flex items-center justify-end gap-2">
+                <CopyButton
+                  text={msg.content}
+                  size="sm"
+                  ariaLabel={
+                    msg.role === 'user' ? 'Copy user message' : 'Copy AI message'
+                  }
+                  onCopyError={(errMsg) => onNotify('error', errMsg)}
+                />
+              </div>
             </div>
           ))}
 
@@ -1017,9 +1017,10 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
                 </span>
               </div>
               {streamText && (
-                <div className="text-[#F4F8F5] whitespace-pre-wrap leading-relaxed">
-                  {streamText}
-                </div>
+                <MessageContentRenderer
+                  content={streamText}
+                  onCopyError={(errMsg) => onNotify('error', errMsg)}
+                />
               )}
               {streamTools.map((exec) => (
                 <div
