@@ -14,6 +14,26 @@ export type ExternalProviderId =
 
 export type ExternalCredentialScope = 'personal' | 'shared' | 'admin';
 
+export type ExternalKeySelectionStrategy = 'priority' | 'round_robin' | 'least_used';
+
+export type ExternalKeyHealthState =
+  | 'healthy'
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'invalid'
+  | 'restricted'
+  | 'disabled'
+  | 'revoked';
+
+export type ExternalProviderFailureCategory =
+  | 'quota_exceeded'
+  | 'rate_limit'
+  | 'invalid_credential'
+  | 'account_restricted'
+  | 'bad_request_content'
+  | 'network_or_timeout'
+  | 'server_error';
+
 export interface ExternalProviderCredentialField {
   key: 'apiKey' | 'userId' | 'region' | 'accessKeyId' | 'secretAccessKey' | 'projectId';
   label: string;
@@ -59,6 +79,7 @@ export interface ExternalProviderDescriptor {
   supportsVoiceCloning: boolean;
   supportsCloneDeletion: boolean;
   supportsNativeStt: boolean;
+  supportsRemoteQuota: boolean;
   nativeSttLabel: string;
   bengaliSupportLevel: 'native' | 'multilingual' | 'experimental';
   bengaliSupportNote: string;
@@ -81,6 +102,48 @@ export interface ExternalSharedKeyLimits {
   allowedUserEmails: string[]; // empty = all signed-in verified users
 }
 
+export interface ExternalKeyCustomLimits {
+  dailyCharLimit: number; // 0 = unlimited
+  monthlyCharLimit: number; // 0 = unlimited
+  dailyRequestLimit: number; // 0 = unlimited
+}
+
+export interface ExternalKeyErrorEntry {
+  timestamp: string;
+  code: string;
+  category: ExternalProviderFailureCategory | 'internal';
+  message: string;
+  operation: string;
+  httpStatus?: number;
+  failoverTriggered: boolean;
+}
+
+export interface ExternalProviderPoolConfig {
+  providerId: ExternalProviderId;
+  strategy: ExternalKeySelectionStrategy;
+  autoFailoverEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface ExternalPoolFailoverAttempt {
+  keyId: string;
+  keyLabel: string;
+  scope: ExternalCredentialScope;
+  priority: number;
+  outcome: 'success' | 'failover_skipped' | 'aborted_uncertain' | 'aborted_input_error';
+  failureCategory?: ExternalProviderFailureCategory;
+  errorMessage?: string;
+}
+
+export interface ExternalPoolExecutionMeta {
+  selectedKeyId: string;
+  selectedKeyLabel: string;
+  selectedKeyScope: ExternalCredentialScope;
+  strategyUsed: ExternalKeySelectionStrategy;
+  failoverCount: number;
+  attempts: ExternalPoolFailoverAttempt[];
+}
+
 export interface ExternalApiKeySummary {
   keyId: string;
   providerId: ExternalProviderId;
@@ -91,21 +154,39 @@ export interface ExternalApiKeySummary {
   ownerUid: string | null;
   ownerEmail: string | null;
   isCallerOwned: boolean;
+  priority: number;
   isActive: boolean;
   isRevoked: boolean;
+  healthState: ExternalKeyHealthState;
+  cooldownUntilMs: number | null;
   permissions: ExternalKeyPermissions;
   sharedLimits: ExternalSharedKeyLimits;
+  customLimits: ExternalKeyCustomLimits;
   lastTestedAt: string | null;
   lastTestOk: boolean | null;
   lastTestMessage: string | null;
+  providerSupportsRemoteQuota: boolean;
   remotePlanSummary: string | null;
   remoteQuotaRemaining: number | null;
   remoteQuotaLimit: number | null;
+  remoteQuotaResetAt: string | null;
+  lastUsedAt: string | null;
+  lastErrorAt: string | null;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  errorHistory: ExternalKeyErrorEntry[];
   createdAt: string;
   updatedAt: string;
+  // Per-caller usage for this key
   callerUsageTodayChars: number;
   callerUsageMonthChars: number;
   callerUsageTodayRequests: number;
+  // Total per-key usage across all authorized callers (strictly isolated to this keyId)
+  keyUsageTodayChars: number;
+  keyUsageMonthChars: number;
+  keyUsageTotalChars: number;
+  keyUsageTodayRequests: number;
+  keyUsageTotalRequests: number;
 }
 
 export interface ExternalVoiceItem {
@@ -129,6 +210,7 @@ export interface ExternalVoiceItem {
 
 export interface ExternalTtsSynthesisParams {
   keyId?: string;
+  clientRequestId?: string;
   voiceId: string;
   voiceName?: string;
   modelId: string;
@@ -151,7 +233,11 @@ export interface ExternalTtsGenerationRecord {
   providerId: ExternalProviderId;
   providerName: string;
   keyId: string;
+  keyLabel?: string;
   keyScope: ExternalCredentialScope;
+  failoverCount?: number;
+  poolStrategyUsed?: ExternalKeySelectionStrategy;
+  clientRequestId?: string;
   ownerUid: string | null;
   voiceId: string;
   voiceName: string;
@@ -190,6 +276,7 @@ export interface ExternalUsageLedgerEntry {
   actorEmail: string | null;
   providerId: ExternalProviderId;
   keyId: string;
+  keyLabel?: string;
   keyScope: ExternalCredentialScope;
   operation: 'tts' | 'voice_list' | 'voice_clone' | 'voice_delete' | 'stt' | 'key_test';
   charsUsed: number;

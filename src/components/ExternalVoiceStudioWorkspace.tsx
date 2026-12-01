@@ -5,32 +5,43 @@ import {
   Captions,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ClipboardPaste,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileAudio,
   KeyRound,
   Layers,
   Loader2,
   Lock,
   Mic2,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   Sliders,
   Square,
   Trash2,
   Upload,
-  Volume2
+  Volume2,
+  Zap
 } from 'lucide-react';
 import { useFirebaseAuth } from '../contexts/FirebaseAuthContext';
 import type {
   ExternalApiKeySummary,
   ExternalCredentialScope,
+  ExternalKeySelectionStrategy,
+  ExternalPoolExecutionMeta,
   ExternalProviderDescriptor,
   ExternalProviderId,
   ExternalProviderModelDescriptor,
+  ExternalProviderPoolConfig,
   ExternalSrtGenerationResult,
   ExternalTtsGenerationRecord,
   ExternalUsageSummaryPayload,
@@ -81,19 +92,68 @@ function formatDuration(sec: number): string {
   return `${mins}m ${String(rem).padStart(2, '0')}s`;
 }
 
+function formatShortTimestamp(iso?: string | null): string {
+  if (!iso) return 'Never';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Never';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+function getKeyHealthBadgeInfo(k: ExternalApiKeySummary): {
+  label: string;
+  badgeClass: string;
+} {
+  if (k.isRevoked || k.healthState === 'revoked') {
+    return { label: 'Revoked', badgeClass: 'bg-red-950/60 text-red-300 border-red-800/50' };
+  }
+  if (!k.isActive || k.healthState === 'disabled') {
+    return { label: 'Disabled', badgeClass: 'bg-zinc-900 text-[#A2B5AA] border-[#19352A]' };
+  }
+  switch (k.healthState) {
+    case 'quota_exhausted':
+      return {
+        label: 'Quota Exhausted',
+        badgeClass: 'bg-amber-950/60 text-amber-300 border-amber-700/50'
+      };
+    case 'rate_limited':
+      return {
+        label: 'Rate Limited',
+        badgeClass: 'bg-amber-950/50 text-amber-200 border-amber-700/40'
+      };
+    case 'invalid':
+      return { label: 'Invalid Key', badgeClass: 'bg-red-950/60 text-red-300 border-red-800/50' };
+    case 'restricted':
+      return { label: 'Restricted', badgeClass: 'bg-red-950/60 text-red-300 border-red-800/50' };
+    default:
+      return {
+        label: k.lastTestOk === false ? 'Unverified' : 'Healthy',
+        badgeClass:
+          k.lastTestOk === false
+            ? 'bg-amber-950/40 text-amber-200 border-amber-700/40'
+            : 'bg-[#19352A] text-[#42D9A0] border-[#16A36A]/50'
+      };
+  }
+}
+
 export const ExternalVoiceStudioWorkspace: React.FC = () => {
   const { user, isOwner } = useFirebaseAuth();
 
   // Catalog & Auth State
   const [providers, setProviders] = useState<ExternalProviderDescriptor[]>([]);
   const [keys, setKeys] = useState<ExternalApiKeySummary[]>([]);
+  const [poolConfigs, setPoolConfigs] = useState<Record<string, ExternalProviderPoolConfig>>({});
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
   // Active Navigation
   const [activeProviderId, setActiveProviderId] = useState<ExternalProviderId>('elevenlabs');
   const [activeTab, setActiveTab] = useState<StudioTab>('tts');
-  const [selectedKeyId, setSelectedKeyId] = useState<string>('');
+  const [selectedKeyId, setSelectedKeyId] = useState<string>('auto');
 
   // Voice Library & Models
   const [voices, setVoices] = useState<ExternalVoiceItem[]>([]);
@@ -126,6 +186,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
   const [isGeneratingTts, setIsGeneratingTts] = useState(false);
   const [ttsError, setTtsError] = useState<string | null>(null);
   const [latestGeneration, setLatestGeneration] = useState<ExternalTtsGenerationRecord | null>(null);
+  const [lastPoolExecution, setLastPoolExecution] = useState<ExternalPoolExecutionMeta | null>(null);
 
   // Voice Cloning Form
   const [cloneName, setCloneName] = useState('');
@@ -149,9 +210,10 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
   const [editableSegments, setEditableSegments] = useState<SrtSegment[]>([]);
   const [copiedSrt, setCopiedSrt] = useState(false);
 
-  // API Key Creation Form
+  // API Key Creation & Pool Management State
   const [newKeyScope, setNewKeyScope] = useState<ExternalCredentialScope>('personal');
   const [newKeyLabel, setNewKeyLabel] = useState('');
+  const [newKeyPriority, setNewKeyPriority] = useState('');
   const [newKeyCreds, setNewKeyCreds] = useState<Record<string, string>>({});
   const [newKeyAllowCloning, setNewKeyAllowCloning] = useState(false);
   const [newKeyAllowStt, setNewKeyAllowStt] = useState(true);
@@ -159,10 +221,23 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
   const [newKeyMonthlyChars, setNewKeyMonthlyChars] = useState('300000');
   const [newKeyDailyReqs, setNewKeyDailyReqs] = useState('100');
   const [newKeyAllowedEmails, setNewKeyAllowedEmails] = useState('');
+  const [newKeyCustomDailyChars, setNewKeyCustomDailyChars] = useState('0');
+  const [newKeyCustomMonthlyChars, setNewKeyCustomMonthlyChars] = useState('0');
+  const [newKeyCustomDailyReqs, setNewKeyCustomDailyReqs] = useState('0');
+  const [revealedCredFields, setRevealedCredFields] = useState<Record<string, boolean>>({});
+  const credInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const [isSavingKey, setIsSavingKey] = useState(false);
   const [keyActionMsg, setKeyActionMsg] = useState<string | null>(null);
   const [keyActionErr, setKeyActionErr] = useState<string | null>(null);
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [editKeyLabel, setEditKeyLabel] = useState('');
+  const [editKeyPriority, setEditKeyPriority] = useState('1');
+  const [editKeyDailyChars, setEditKeyDailyChars] = useState('0');
+  const [editKeyMonthlyChars, setEditKeyMonthlyChars] = useState('0');
+  const [editKeyDailyReqs, setEditKeyDailyReqs] = useState('0');
+  const [expandedErrorKeyId, setExpandedErrorKeyId] = useState<string | null>(null);
+  const [isSavingPoolConfig, setIsSavingPoolConfig] = useState(false);
 
   // History & Usage
   const [history, setHistory] = useState<ExternalTtsGenerationRecord[]>([]);
@@ -176,9 +251,13 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
       const data = await fetchApiJson<{
         providers: ExternalProviderDescriptor[];
         keys: ExternalApiKeySummary[];
+        poolConfigs?: Record<string, ExternalProviderPoolConfig>;
       }>('/api/external-studio/providers');
       setProviders(Array.isArray(data.providers) ? data.providers : []);
       setKeys(Array.isArray(data.keys) ? data.keys : []);
+      if (data.poolConfigs) {
+        setPoolConfigs(data.poolConfigs);
+      }
     } catch (err: any) {
       setCatalogError(err?.message || 'Unable to load External Voice Studio catalog.');
     } finally {
@@ -212,6 +291,17 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
     [providers, activeProviderId]
   );
 
+  const activePoolConfig = useMemo<ExternalProviderPoolConfig>(() => {
+    return (
+      poolConfigs[activeProviderId] || {
+        providerId: activeProviderId,
+        strategy: 'priority',
+        autoFailoverEnabled: true,
+        updatedAt: ''
+      }
+    );
+  }, [poolConfigs, activeProviderId]);
+
   const providerKeys = useMemo(
     () => keys.filter((k) => k.providerId === activeProviderId),
     [keys, activeProviderId]
@@ -219,16 +309,15 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
 
   const activeKey = useMemo(() => {
     const validKeys = providerKeys.filter((k) => k.isActive && !k.isRevoked);
-    if (selectedKeyId) {
+    if (selectedKeyId && selectedKeyId !== 'auto') {
       const explicit = validKeys.find((k) => k.keyId === selectedKeyId);
       if (explicit) return explicit;
     }
-    return (
-      validKeys.find((k) => k.scope === 'personal') ||
-      validKeys.find((k) => k.scope === 'shared') ||
-      validKeys[0] ||
-      null
+    const healthyKeys = validKeys.filter(
+      (k) => k.healthState === 'healthy' || k.healthState === 'rate_limited'
     );
+    const pool = healthyKeys.length > 0 ? healthyKeys : validKeys;
+    return pool[0] || null;
   }, [providerKeys, selectedKeyId]);
 
   const effectiveModels = useMemo(() => {
@@ -250,7 +339,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
   useEffect(() => {
     if (!activeProvider) return;
     setSelectedModelId(activeProvider.defaultModels[0]?.modelId || '');
-    setSelectedKeyId('');
+    setSelectedKeyId('auto');
     setVoices([]);
     setLiveModels([]);
     setSelectedVoiceId('');
@@ -259,6 +348,8 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
     setCloneError(null);
     setCloneSuccessMsg(null);
     setNewKeyCreds({});
+    setEditingKeyId(null);
+    setExpandedErrorKeyId(null);
     if (activeTab === 'cloning' && !activeProvider.supportsVoiceCloning) {
       setActiveTab('tts');
     }
@@ -273,7 +364,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
       setVoicesLoading(true);
       setVoicesError(null);
       try {
-        const qs = new URLSearchParams({ keyId: activeKey.keyId });
+        const qs = new URLSearchParams({ keyId: selectedKeyId || 'auto' });
         if (forceRefresh) qs.set('refresh', '1');
         const res = await fetchApiJson<{
           voices: ExternalVoiceItem[];
@@ -297,7 +388,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
         setVoicesLoading(false);
       }
     },
-    [activeProvider, activeKey]
+    [activeProvider, activeKey, selectedKeyId]
   );
 
   useEffect(() => {
@@ -352,7 +443,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
       const url = buildAuthenticatedMediaUrl(
         `/api/external-studio/${encodeURIComponent(activeProvider.id)}/voices/${encodeURIComponent(
           voice.voiceId
-        )}/preview?keyId=${encodeURIComponent(activeKey.keyId)}`
+        )}/preview?keyId=${encodeURIComponent(selectedKeyId || activeKey.keyId)}`
       );
       const audio = new Audio(url);
       previewAudioRef.current = audio;
@@ -388,10 +479,13 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
 
     setIsGeneratingTts(true);
     setTtsError(null);
+    setLastPoolExecution(null);
     try {
       const p = selectedModel?.parameters;
+      const clientRequestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       const payload: Record<string, any> = {
-        keyId: activeKey.keyId,
+        keyId: selectedKeyId || 'auto',
+        clientRequestId,
         voiceId: selectedVoiceId,
         voiceName: selectedVoice?.name || selectedVoiceId,
         modelId: selectedModel?.modelId || activeProvider.defaultModels[0]?.modelId,
@@ -408,7 +502,10 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
       if (p?.voiceStyleTag && voiceStyleTag.trim()) payload.voiceStyleTag = voiceStyleTag.trim();
       if (p?.emotion && emotionTag.trim()) payload.emotion = emotionTag.trim();
 
-      const res = await fetchApiJson<{ generation: ExternalTtsGenerationRecord }>(
+      const res = await fetchApiJson<{
+        generation: ExternalTtsGenerationRecord;
+        poolExecution?: ExternalPoolExecutionMeta;
+      }>(
         `/api/external-studio/${encodeURIComponent(activeProvider.id)}/tts`,
         {
           method: 'POST',
@@ -418,10 +515,12 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
       );
 
       setLatestGeneration(res.generation);
+      setLastPoolExecution(res.poolExecution || null);
       setSrtSourceMode('generated');
       await Promise.all([loadHistoryAndUsage(), loadCatalogAndKeys()]);
     } catch (err: any) {
       setTtsError(err?.message || 'Speech synthesis failed.');
+      await loadCatalogAndKeys();
     } finally {
       setIsGeneratingTts(false);
     }
@@ -553,6 +652,51 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
     }
   };
 
+  const handlePasteCredentialField = async (fieldKey: string) => {
+    setKeyActionErr(null);
+    setKeyActionMsg(null);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        const clipText = await navigator.clipboard.readText();
+        const cleaned = clipText.trim();
+        if (cleaned) {
+          setNewKeyCreds((prev) => ({ ...prev, [fieldKey]: cleaned }));
+          setKeyActionMsg('Clipboard থেকে Key পেস্ট করা হয়েছে। এখন Save & Test Connection চাপুন।');
+          return;
+        }
+        setKeyActionErr('আপনার Clipboard খালি আছে। আগে Key-টি Copy করে আবার Paste চাপুন।');
+        return;
+      }
+    } catch {
+      // Browser/iframe denied direct clipboard read -> switch field to plain text and focus
+    }
+    setRevealedCredFields((prev) => ({ ...prev, [fieldKey]: true }));
+    setTimeout(() => {
+      const el = credInputRefs.current[fieldKey];
+      el?.focus();
+      el?.select();
+    }, 30);
+    setKeyActionMsg(
+      'ব্রাউজার অটো-পেস্ট ব্লক করেছে। এখন বক্সটি ভিজিবল মোডে আছে — বক্সে ট্যাপ করে ধরে রেখে Paste করুন বা Ctrl+V / Cmd+V চাপুন, অথবা .txt/.json ফাইল লোড করুন।'
+    );
+  };
+
+  const handleLoadCredentialFile = async (fieldKey: string, file: File | null) => {
+    if (!file) return;
+    setKeyActionErr(null);
+    try {
+      const content = (await file.text()).trim();
+      if (!content) {
+        setKeyActionErr('সিলেক্ট করা ফাইলটি খালি।');
+        return;
+      }
+      setNewKeyCreds((prev) => ({ ...prev, [fieldKey]: content }));
+      setKeyActionMsg(`${file.name} থেকে Credential লোড হয়েছে।`);
+    } catch {
+      setKeyActionErr('ফাইলটি পড়া যায়নি।');
+    }
+  };
+
   const handleSaveApiKey = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeProvider) return;
@@ -571,6 +715,7 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
         providerId: activeProvider.id,
         scope: isOwner ? newKeyScope : 'personal',
         label: newKeyLabel.trim() || `${activeProvider.name} (${newKeyScope})`,
+        priority: Number(newKeyPriority) >= 1 ? Math.round(Number(newKeyPriority)) : undefined,
         credentials: credentialsPayload,
         permissions: {
           allowTts: true,
@@ -579,6 +724,11 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
             activeProvider.supportsVoiceCloning &&
             (newKeyScope === 'personal' ? true : newKeyAllowCloning),
           allowNativeStt: activeProvider.supportsNativeStt && newKeyAllowStt
+        },
+        customLimits: {
+          dailyCharLimit: Math.max(0, Number(newKeyCustomDailyChars) || 0),
+          monthlyCharLimit: Math.max(0, Number(newKeyCustomMonthlyChars) || 0),
+          dailyRequestLimit: Math.max(0, Number(newKeyCustomDailyReqs) || 0)
         }
       };
 
@@ -604,8 +754,10 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
       );
 
       setNewKeyLabel('');
+      setNewKeyPriority('');
       setNewKeyCreds({});
-      setSelectedKeyId(created.key.keyId);
+      setRevealedCredFields({});
+      setSelectedKeyId('auto');
       setKeyActionMsg(`API key encrypted & saved for ${activeProvider.name}. Testing connection...`);
       await loadCatalogAndKeys();
 
@@ -662,7 +814,10 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
         { method: 'DELETE' }
       );
       if (selectedKeyId === keyId) {
-        setSelectedKeyId('');
+        setSelectedKeyId('auto');
+      }
+      if (editingKeyId === keyId) {
+        setEditingKeyId(null);
       }
       setKeyActionMsg(hardDelete ? 'API key permanently removed.' : 'API key revoked immediately.');
       await loadCatalogAndKeys();
@@ -681,6 +836,86 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
       await loadCatalogAndKeys();
     } catch (err: any) {
       setKeyActionErr(err?.message || 'Failed to update key state.');
+    }
+  };
+
+  const handleResetKeyHealth = async (k: ExternalApiKeySummary) => {
+    setKeyActionMsg(null);
+    setKeyActionErr(null);
+    try {
+      await fetchApiJson(`/api/external-studio/keys/${encodeURIComponent(k.keyId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ healthState: 'healthy', isActive: true, isRevoked: false })
+      });
+      setKeyActionMsg(`Key "${k.label}" pool health restored.`);
+      await loadCatalogAndKeys();
+    } catch (err: any) {
+      setKeyActionErr(err?.message || 'Failed to restore key health.');
+    }
+  };
+
+  const startEditingKey = (k: ExternalApiKeySummary) => {
+    setEditingKeyId(k.keyId);
+    setEditKeyLabel(k.label);
+    setEditKeyPriority(String(k.priority || 1));
+    setEditKeyDailyChars(String(k.customLimits?.dailyCharLimit || 0));
+    setEditKeyMonthlyChars(String(k.customLimits?.monthlyCharLimit || 0));
+    setEditKeyDailyReqs(String(k.customLimits?.dailyRequestLimit || 0));
+  };
+
+  const handleSaveKeyEdits = async (keyId: string) => {
+    setKeyActionMsg(null);
+    setKeyActionErr(null);
+    try {
+      await fetchApiJson(`/api/external-studio/keys/${encodeURIComponent(keyId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: editKeyLabel.trim(),
+          priority: Math.max(1, Math.round(Number(editKeyPriority) || 1)),
+          customLimits: {
+            dailyCharLimit: Math.max(0, Math.round(Number(editKeyDailyChars) || 0)),
+            monthlyCharLimit: Math.max(0, Math.round(Number(editKeyMonthlyChars) || 0)),
+            dailyRequestLimit: Math.max(0, Math.round(Number(editKeyDailyReqs) || 0))
+          }
+        })
+      });
+      setEditingKeyId(null);
+      setKeyActionMsg('Key settings & priority updated.');
+      await loadCatalogAndKeys();
+    } catch (err: any) {
+      setKeyActionErr(err?.message || 'Failed to update key.');
+    }
+  };
+
+  const handleUpdatePoolConfig = async (patch: {
+    strategy?: ExternalKeySelectionStrategy;
+    autoFailoverEnabled?: boolean;
+  }) => {
+    if (!activeProvider) return;
+    setIsSavingPoolConfig(true);
+    setKeyActionErr(null);
+    setKeyActionMsg(null);
+    try {
+      const res = await fetchApiJson<{ poolConfig: ExternalProviderPoolConfig }>(
+        `/api/external-studio/${encodeURIComponent(activeProvider.id)}/pool-config`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch)
+        }
+      );
+      setPoolConfigs((prev) => ({ ...prev, [activeProvider.id]: res.poolConfig }));
+      setKeyActionMsg(
+        `Pool strategy updated: ${res.poolConfig.strategy.replace('_', ' ')}${
+          res.poolConfig.autoFailoverEnabled ? ' · Auto Failover ON' : ' · Auto Failover OFF'
+        }`
+      );
+    } catch (err: any) {
+      setKeyActionErr(err?.message || 'Failed to update pool strategy.');
+    } finally {
+      setIsSavingPoolConfig(false);
     }
   };
 
@@ -750,9 +985,16 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
             >
               <KeyRound className="w-3.5 h-3.5 text-[#42D9A0]" />
               <span>
-                {activeKey
-                  ? `${activeProvider?.shortName}: ${activeKey.label}`
-                  : `Add ${activeProvider?.shortName || 'Provider'} Key`}
+                {(() => {
+                  const activeCount = providerKeys.filter((k) => k.isActive && !k.isRevoked).length;
+                  if (activeCount === 0) {
+                    return `Add ${activeProvider?.shortName || 'Provider'} Key`;
+                  }
+                  if (selectedKeyId === 'auto' && activeCount > 1) {
+                    return `${activeProvider?.shortName} Pool (${activeCount} Keys)`;
+                  }
+                  return `${activeProvider?.shortName}: ${activeKey?.label || 'Active'}`;
+                })()}
               </span>
             </button>
             <button
@@ -968,21 +1210,27 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
                 </h2>
                 <p className="text-[11px] text-[#A2B5AA] mt-0.5">{activeProvider.bengaliSupportNote}</p>
               </div>
-              {activeKey && (
-                <select
-                  value={activeKey.keyId}
-                  onChange={(e) => setSelectedKeyId(e.target.value)}
-                  aria-label="Active API Key"
-                  className="bg-[#0B1512] border border-[#19352A] rounded-lg px-2.5 py-1.5 text-xs text-[#F4F8F5] max-w-[180px]"
-                >
-                  {providerKeys
-                    .filter((k) => k.isActive && !k.isRevoked)
-                    .map((k) => (
-                      <option key={k.keyId} value={k.keyId}>
-                        {k.label} ({k.scope})
-                      </option>
-                    ))}
-                </select>
+              {providerKeys.some((k) => k.isActive && !k.isRevoked) && (
+                <div className="flex flex-col items-end gap-1">
+                  <select
+                    value={selectedKeyId}
+                    onChange={(e) => setSelectedKeyId(e.target.value)}
+                    aria-label="Key Selection Mode"
+                    className="bg-[#0B1512] border border-[#19352A] rounded-lg px-2.5 py-1.5 text-xs text-[#F4F8F5] max-w-[235px]"
+                  >
+                    <option value="auto">
+                      Auto Pool ({activePoolConfig.strategy.replace('_', ' ')})
+                      {activePoolConfig.autoFailoverEnabled ? ' · Failover ON' : ''}
+                    </option>
+                    {providerKeys
+                      .filter((k) => k.isActive && !k.isRevoked)
+                      .map((k) => (
+                        <option key={k.keyId} value={k.keyId}>
+                          #{k.priority} · {k.label} ({k.scope}) [{getKeyHealthBadgeInfo(k).label}]
+                        </option>
+                      ))}
+                  </select>
+                </div>
               )}
             </div>
 
@@ -1291,10 +1539,24 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
 
               {latestGeneration ? (
                 <div className="space-y-4">
-                  <div className="text-xs space-y-1">
-                    <div className="font-semibold text-[#F4F8F5]">
-                      {latestGeneration.providerName} · {latestGeneration.voiceName}
+                  <div className="text-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-[#F4F8F5]">
+                        {latestGeneration.providerName} · {latestGeneration.voiceName}
+                      </div>
+                      <span className="px-2 py-0.5 rounded-md bg-[#0B1512] border border-[#19352A] text-[10px] font-mono text-[#A2B5AA]">
+                        Key: {latestGeneration.keyLabel}
+                      </span>
                     </div>
+                    {lastPoolExecution && lastPoolExecution.failoverCount > 0 && (
+                      <div className="rounded-lg bg-amber-950/40 border border-amber-700/40 px-2.5 py-1.5 text-[11px] text-amber-200 flex items-center gap-1.5">
+                        <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>
+                          Auto Failover: {lastPoolExecution.failoverCount} failed key(s) skipped cleanly → Served by{' '}
+                          <strong className="text-[#F4F8F5]">{lastPoolExecution.selectedKeyLabel}</strong>
+                        </span>
+                      </div>
+                    )}
                     <div className="text-[#A2B5AA] line-clamp-2">{latestGeneration.textPreview}</div>
                   </div>
 
@@ -1989,92 +2251,219 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 5: API KEYS & ACCESS CONTROL */}
+      {/* TAB 5: API KEYS POOL, FAILOVER & ACCESS CONTROL */}
       {activeProvider && activeTab === 'keys' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Add Key Form */}
-          <form
-            onSubmit={handleSaveApiKey}
-            className="lg:col-span-5 bg-[#12231D] border border-[#19352A] rounded-2xl p-5 space-y-4"
-          >
-            <div className="flex items-center gap-2">
-              <Shield className="w-4 h-4 text-[#42D9A0]" />
-              <h2 className="text-sm font-bold text-[#F4F8F5]">
-                Add {activeProvider.name} Credential
-              </h2>
+        <div className="space-y-5">
+          {/* Provider Key Pool Strategy & Auto-Failover Banner */}
+          <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-bold text-[#F4F8F5]">
+                <Zap className="w-4 h-4 text-[#42D9A0]" />
+                <span>{activeProvider.name} Multi-API Key Pool &amp; Safe Auto-Failover</span>
+              </div>
+              <p className="text-[11px] text-[#A2B5AA]">
+                Add unlimited keys for {activeProvider.shortName}. Deterministic pre-execution rejections (quota, 429 rate-limit, invalid credentials) fail over safely; uncertain network timeouts block auto-retry to prevent duplicate audio or double billing.
+              </p>
             </div>
-            <p className="text-[11px] text-[#A2B5AA]">
-              Credentials are encrypted at rest with AES-256-GCM on our server and never returned to the browser.
-            </p>
 
-            {isOwner && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-[#A2B5AA]">Key Scope</label>
-                <div className="grid grid-cols-3 gap-1.5 text-xs">
-                  {(['personal', 'shared', 'admin'] as const).map((sc) => (
-                    <button
-                      key={sc}
-                      type="button"
-                      onClick={() => setNewKeyScope(sc)}
-                      className={`py-2 rounded-lg font-medium capitalize cursor-pointer ${
-                        newKeyScope === sc
-                          ? 'bg-[#19352A] text-[#42D9A0] border border-[#16A36A]/50'
-                          : 'bg-[#0B1512] text-[#A2B5AA] border border-[#19352A]'
-                      }`}
-                    >
-                      {sc}
-                    </button>
-                  ))}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex items-center bg-[#0B1512] border border-[#19352A] rounded-xl p-1 gap-1 text-[11px]">
+                {(
+                  [
+                    { id: 'priority', label: 'Priority' },
+                    { id: 'round_robin', label: 'Round Robin' },
+                    { id: 'least_used', label: 'Least Used' }
+                  ] as const
+                ).map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    disabled={isSavingPoolConfig}
+                    onClick={() => void handleUpdatePoolConfig({ strategy: st.id })}
+                    className={`px-2.5 py-1.5 rounded-lg font-medium cursor-pointer transition-colors ${
+                      activePoolConfig.strategy === st.id
+                        ? 'bg-[#19352A] text-[#42D9A0] border border-[#16A36A]/50'
+                        : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
+                    }`}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                disabled={isSavingPoolConfig}
+                onClick={() =>
+                  void handleUpdatePoolConfig({
+                    autoFailoverEnabled: !activePoolConfig.autoFailoverEnabled
+                  })
+                }
+                className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  activePoolConfig.autoFailoverEnabled
+                    ? 'bg-[#19352A] border-[#16A36A]/60 text-[#42D9A0]'
+                    : 'bg-[#0B1512] border-[#19352A] text-[#A2B5AA]'
+                }`}
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>Auto Failover: {activePoolConfig.autoFailoverEnabled ? 'ON' : 'OFF'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Add Key Form */}
+            <form
+              onSubmit={handleSaveApiKey}
+              className="lg:col-span-5 bg-[#12231D] border border-[#19352A] rounded-2xl p-5 space-y-4"
+            >
+              <div className="flex items-center gap-2">
+                <Shield className="w-4 h-4 text-[#42D9A0]" />
+                <h2 className="text-sm font-bold text-[#F4F8F5]">
+                  Add {activeProvider.name} Credential
+                </h2>
+              </div>
+              <p className="text-[11px] text-[#A2B5AA]">
+                Credentials are encrypted at rest with AES-256-GCM on our server and never returned to the browser. Private keys stay isolated to your account unless marked Shared Pool by an admin.
+              </p>
+
+              {isOwner && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-[#A2B5AA]">Key Scope</label>
+                  <div className="grid grid-cols-3 gap-1.5 text-xs">
+                    {(['personal', 'shared', 'admin'] as const).map((sc) => (
+                      <button
+                        key={sc}
+                        type="button"
+                        onClick={() => setNewKeyScope(sc)}
+                        className={`py-2 rounded-lg font-medium capitalize cursor-pointer ${
+                          newKeyScope === sc
+                            ? 'bg-[#19352A] text-[#42D9A0] border border-[#16A36A]/50'
+                            : 'bg-[#0B1512] text-[#A2B5AA] border border-[#19352A]'
+                        }`}
+                      >
+                        {sc === 'shared' ? 'Shared Pool' : sc}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="sm:col-span-2 space-y-1.5">
+                  <label className="text-xs font-medium text-[#A2B5AA]">Key Label</label>
+                  <input
+                    type="text"
+                    value={newKeyLabel}
+                    onChange={(e) => setNewKeyLabel(e.target.value)}
+                    placeholder={`${activeProvider.shortName} Key ${String(providerKeys.length + 1).padStart(2, '0')}`}
+                    className="w-full bg-[#0B1512] border border-[#19352A] rounded-xl px-3 py-2 text-xs text-[#F4F8F5]"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-[#A2B5AA]">Priority (1 = First)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={newKeyPriority}
+                    onChange={(e) => setNewKeyPriority(e.target.value)}
+                    placeholder={String(providerKeys.length + 1)}
+                    className="w-full bg-[#0B1512] border border-[#19352A] rounded-xl px-3 py-2 text-xs text-[#F4F8F5] font-mono"
+                  />
                 </div>
               </div>
-            )}
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[#A2B5AA]">Key Label</label>
-              <input
-                type="text"
-                value={newKeyLabel}
-                onChange={(e) => setNewKeyLabel(e.target.value)}
-                placeholder={`${activeProvider.shortName} Production Key`}
-                className="w-full bg-[#0B1512] border border-[#19352A] rounded-xl px-3 py-2 text-xs text-[#F4F8F5]"
-              />
-            </div>
+              {activeProvider.credentialFields.map((field) => {
+                const isRevealed = Boolean(revealedCredFields[field.key]);
+                return (
+                  <div key={field.key} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-[#A2B5AA]">
+                        {field.label} {field.required ? '*' : ''}
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handlePasteCredentialField(field.key)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#19352A] hover:bg-[#16A36A]/25 border border-[#16A36A]/40 text-[10px] font-medium text-[#42D9A0] cursor-pointer"
+                          title="Paste from clipboard"
+                        >
+                          <ClipboardPaste className="w-3 h-3" />
+                          <span>Paste</span>
+                        </button>
+                        <label
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-[10px] font-medium text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer"
+                          title="Load API key from .txt or .json file"
+                        >
+                          <Upload className="w-3 h-3" />
+                          <span>File</span>
+                          <input
+                            type="file"
+                            accept=".txt,.json,.key,.env,text/plain,application/json"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0] || null;
+                              void handleLoadCredentialFile(field.key, file);
+                              e.currentTarget.value = '';
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                    <div className="relative flex items-center">
+                      <input
+                        ref={(el) => {
+                          credInputRefs.current[field.key] = el;
+                        }}
+                        type={field.secret && !isRevealed ? 'password' : 'text'}
+                        autoComplete="off"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        value={newKeyCreds[field.key] || ''}
+                        onChange={(e) =>
+                          setNewKeyCreds((prev) => ({ ...prev, [field.key]: e.target.value }))
+                        }
+                        placeholder={field.placeholder}
+                        required={field.required}
+                        className={`w-full bg-[#0B1512] border border-[#19352A] rounded-xl px-3 py-2 text-xs text-[#F4F8F5] font-mono select-text ${
+                          field.secret ? 'pr-10' : ''
+                        }`}
+                      />
+                      {field.secret && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRevealedCredFields((prev) => ({ ...prev, [field.key]: !isRevealed }))
+                          }
+                          className="absolute right-2.5 p-1 rounded text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer"
+                          title={isRevealed ? 'Hide key' : 'Show key (helps mobile Paste menu appear)'}
+                          aria-label={isRevealed ? 'Hide key' : 'Show key'}
+                        >
+                          {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+                    </div>
+                    {field.helperText && (
+                      <p className="text-[10px] text-[#A2B5AA]/80">{field.helperText}</p>
+                    )}
+                  </div>
+                );
+              })}
 
-            {activeProvider.credentialFields.map((field) => (
-              <div key={field.key} className="space-y-1.5">
-                <label className="text-xs font-medium text-[#A2B5AA]">
-                  {field.label} {field.required ? '*' : ''}
-                </label>
-                <input
-                  type={field.secret ? 'password' : 'text'}
-                  autoComplete="off"
-                  value={newKeyCreds[field.key] || ''}
-                  onChange={(e) =>
-                    setNewKeyCreds((prev) => ({ ...prev, [field.key]: e.target.value }))
-                  }
-                  placeholder={field.placeholder}
-                  required={field.required}
-                  className="w-full bg-[#0B1512] border border-[#19352A] rounded-xl px-3 py-2 text-xs text-[#F4F8F5] font-mono"
-                />
-                {field.helperText && (
-                  <p className="text-[10px] text-[#A2B5AA]/80">{field.helperText}</p>
-                )}
-              </div>
-            ))}
-
-            {isOwner && newKeyScope === 'shared' && (
-              <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3.5 space-y-3 text-xs">
-                <div className="font-semibold text-[#42D9A0]">
-                  Shared Key Governance &amp; Per-User Limits
+              {/* Optional Per-Key Custom Caps (0 = Unlimited) */}
+              <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3 space-y-2 text-xs">
+                <div className="text-[11px] font-medium text-[#A2B5AA]">
+                  Per-Key Local Caps (Optional, 0 = Unlimited)
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   <label className="space-y-1 block">
-                    <span className="text-[10px] text-[#A2B5AA]">Daily Chars/User</span>
+                    <span className="text-[10px] text-[#A2B5AA]">Daily Chars</span>
                     <input
                       type="number"
                       min={0}
-                      value={newKeyDailyChars}
-                      onChange={(e) => setNewKeyDailyChars(e.target.value)}
+                      value={newKeyCustomDailyChars}
+                      onChange={(e) => setNewKeyCustomDailyChars(e.target.value)}
                       className="w-full bg-[#12231D] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
                     />
                   </label>
@@ -2083,8 +2472,8 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
                     <input
                       type="number"
                       min={0}
-                      value={newKeyMonthlyChars}
-                      onChange={(e) => setNewKeyMonthlyChars(e.target.value)}
+                      value={newKeyCustomMonthlyChars}
+                      onChange={(e) => setNewKeyCustomMonthlyChars(e.target.value)}
                       className="w-full bg-[#12231D] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
                     />
                   </label>
@@ -2093,185 +2482,431 @@ export const ExternalVoiceStudioWorkspace: React.FC = () => {
                     <input
                       type="number"
                       min={0}
-                      value={newKeyDailyReqs}
-                      onChange={(e) => setNewKeyDailyReqs(e.target.value)}
+                      value={newKeyCustomDailyReqs}
+                      onChange={(e) => setNewKeyCustomDailyReqs(e.target.value)}
                       className="w-full bg-[#12231D] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
                     />
                   </label>
                 </div>
+              </div>
 
-                <label className="space-y-1 block">
-                  <span className="text-[10px] text-[#A2B5AA]">
-                    Allowed User Emails (comma-separated, blank = all users)
-                  </span>
-                  <input
-                    type="text"
-                    value={newKeyAllowedEmails}
-                    onChange={(e) => setNewKeyAllowedEmails(e.target.value)}
-                    placeholder="user1@gmail.com, user2@gmail.com"
-                    className="w-full bg-[#12231D] border border-[#19352A] rounded px-2.5 py-1.5 text-xs text-[#F4F8F5]"
-                  />
-                </label>
+              {isOwner && newKeyScope === 'shared' && (
+                <div className="rounded-xl bg-[#0B1512] border border-[#19352A] p-3.5 space-y-3 text-xs">
+                  <div className="font-semibold text-[#42D9A0]">
+                    Shared Pool Governance &amp; Per-User Limits
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="space-y-1 block">
+                      <span className="text-[10px] text-[#A2B5AA]">Daily Chars/User</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={newKeyDailyChars}
+                        onChange={(e) => setNewKeyDailyChars(e.target.value)}
+                        className="w-full bg-[#12231D] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[10px] text-[#A2B5AA]">Monthly Chars</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={newKeyMonthlyChars}
+                        onChange={(e) => setNewKeyMonthlyChars(e.target.value)}
+                        className="w-full bg-[#12231D] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[10px] text-[#A2B5AA]">Daily Reqs</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={newKeyDailyReqs}
+                        onChange={(e) => setNewKeyDailyReqs(e.target.value)}
+                        className="w-full bg-[#12231D] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
+                      />
+                    </label>
+                  </div>
 
-                <div className="flex flex-wrap gap-4 pt-1">
-                  {activeProvider.supportsVoiceCloning && (
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={newKeyAllowCloning}
-                        onChange={(e) => setNewKeyAllowCloning(e.target.checked)}
-                        className="accent-[#16A36A]"
-                      />
-                      <span>Allow Voice Cloning on Shared Key</span>
-                    </label>
-                  )}
-                  {activeProvider.supportsNativeStt && (
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={newKeyAllowStt}
-                        onChange={(e) => setNewKeyAllowStt(e.target.checked)}
-                        className="accent-[#16A36A]"
-                      />
-                      <span>Allow Native STT</span>
-                    </label>
-                  )}
+                  <label className="space-y-1 block">
+                    <span className="text-[10px] text-[#A2B5AA]">
+                      Allowed User Emails (comma-separated, blank = all users)
+                    </span>
+                    <input
+                      type="text"
+                      value={newKeyAllowedEmails}
+                      onChange={(e) => setNewKeyAllowedEmails(e.target.value)}
+                      placeholder="user1@gmail.com, user2@gmail.com"
+                      className="w-full bg-[#12231D] border border-[#19352A] rounded px-2.5 py-1.5 text-xs text-[#F4F8F5]"
+                    />
+                  </label>
+
+                  <div className="flex flex-wrap gap-4 pt-1">
+                    {activeProvider.supportsVoiceCloning && (
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={newKeyAllowCloning}
+                          onChange={(e) => setNewKeyAllowCloning(e.target.checked)}
+                          className="accent-[#16A36A]"
+                        />
+                        <span>Allow Voice Cloning on Shared Key</span>
+                      </label>
+                    )}
+                    {activeProvider.supportsNativeStt && (
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={newKeyAllowStt}
+                          onChange={(e) => setNewKeyAllowStt(e.target.checked)}
+                          className="accent-[#16A36A]"
+                        />
+                        <span>Allow Native STT</span>
+                      </label>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
-
-            {keyActionErr && (
-              <div className="rounded-xl bg-red-950/50 border border-red-700/50 px-3 py-2 text-xs text-red-200">
-                {keyActionErr}
-              </div>
-            )}
-            {keyActionMsg && (
-              <div className="rounded-xl bg-[#19352A] border border-[#16A36A]/50 px-3 py-2 text-xs text-[#42D9A0]">
-                {keyActionMsg}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={isSavingKey}
-              className="w-full py-2.5 px-4 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 disabled:opacity-50 text-xs font-semibold text-[#F4F8F5] flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {isSavingKey ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Encrypting &amp; Verifying...</span>
-                </>
-              ) : (
-                <>
-                  <KeyRound className="w-4 h-4" />
-                  <span>Save &amp; Test Connection</span>
-                </>
               )}
-            </button>
-          </form>
 
-          {/* Keys List */}
-          <div className="lg:col-span-7 bg-[#12231D] border border-[#19352A] rounded-2xl p-5 space-y-3">
-            <h3 className="text-sm font-bold text-[#F4F8F5]">
-              Configured {activeProvider.name} Keys ({providerKeys.length})
-            </h3>
-            {providerKeys.length === 0 ? (
-              <p className="text-xs text-[#A2B5AA] py-8 text-center">
-                No {activeProvider.name} keys configured for your account yet.
-              </p>
-            ) : (
-              <div className="space-y-2.5">
-                {providerKeys.map((k) => {
-                  const canManage = k.scope === 'personal' ? k.isCallerOwned : isOwner;
-                  return (
-                    <div
-                      key={k.keyId}
-                      className="rounded-xl bg-[#0B1512] border border-[#19352A] p-4 space-y-2.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-[#F4F8F5] flex items-center gap-2">
-                            <span>{k.label}</span>
-                            <span className="text-[10px] uppercase font-mono text-[#42D9A0]">
-                              {k.scope}
-                            </span>
-                            {k.isRevoked && (
-                              <span className="text-[10px] font-semibold text-red-400">REVOKED</span>
+              {keyActionErr && (
+                <div className="rounded-xl bg-red-950/50 border border-red-700/50 px-3 py-2 text-xs text-red-200">
+                  {keyActionErr}
+                </div>
+              )}
+              {keyActionMsg && (
+                <div className="rounded-xl bg-[#19352A] border border-[#16A36A]/50 px-3 py-2 text-xs text-[#42D9A0]">
+                  {keyActionMsg}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={isSavingKey}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 disabled:opacity-50 text-xs font-semibold text-[#F4F8F5] flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {isSavingKey ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Encrypting &amp; Verifying...</span>
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="w-4 h-4" />
+                    <span>Save &amp; Test Connection</span>
+                  </>
+                )}
+              </button>
+            </form>
+
+            {/* Provider Key Pool Dashboard */}
+            <div className="lg:col-span-7 bg-[#12231D] border border-[#19352A] rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#F4F8F5]">
+                  {activeProvider.name} Key Pool Dashboard ({providerKeys.length})
+                </h3>
+                <span className="text-[11px] font-mono text-[#A2B5AA]">
+                  {providerKeys.filter((k) => k.isActive && !k.isRevoked && k.healthState === 'healthy').length} healthy
+                </span>
+              </div>
+
+              {providerKeys.length === 0 ? (
+                <p className="text-xs text-[#A2B5AA] py-8 text-center">
+                  No {activeProvider.name} keys configured yet. Add API Key 01, 02, ... on the left to build a failover pool.
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {[...providerKeys]
+                    .sort((a, b) => (a.priority || 1) - (b.priority || 1))
+                    .map((k) => {
+                      const canManage = k.scope === 'personal' ? k.isCallerOwned : isOwner;
+                      const badge = getKeyHealthBadgeInfo(k);
+                      const isEditing = editingKeyId === k.keyId;
+                      const isErrOpen = expandedErrorKeyId === k.keyId;
+
+                      return (
+                        <div
+                          key={k.keyId}
+                          className="rounded-xl bg-[#0B1512] border border-[#19352A] p-4 space-y-3"
+                        >
+                          {/* Row Header: Name, Priority, Scope, Health Badge + Masked Key + Actions */}
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 space-y-1">
+                              <div className="text-xs font-semibold text-[#F4F8F5] flex items-center gap-2 flex-wrap">
+                                <span className="px-1.5 py-0.5 rounded bg-[#12231D] border border-[#19352A] font-mono text-[10px] text-[#42D9A0]">
+                                  #{k.priority || 1}
+                                </span>
+                                <span className="truncate">{k.label}</span>
+                                <span className="text-[10px] uppercase font-mono text-[#A2B5AA]">
+                                  {k.scope === 'shared' ? 'Shared Pool' : k.scope}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${badge.badgeClass}`}
+                                >
+                                  {badge.label}
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-mono text-[#A2B5AA]">
+                                {k.maskedHint}
+                                {k.remotePlanSummary ? ` · ${k.remotePlanSummary}` : ''}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {!k.isRevoked && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleTestKey(k.keyId)}
+                                  disabled={testingKeyId === k.keyId}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#19352A] text-[11px] text-[#F4F8F5] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                >
+                                  {testingKeyId === k.keyId ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <CheckCircle2 className="w-3 h-3 text-[#42D9A0]" />
+                                  )}
+                                  <span>Test</span>
+                                </button>
+                              )}
+
+                              {canManage && !k.isRevoked && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isEditing ? setEditingKeyId(null) : startEditingKey(k)
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#19352A] text-[11px] text-[#A2B5AA] hover:text-[#F4F8F5] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  <span>{isEditing ? 'Cancel' : 'Edit'}</span>
+                                </button>
+                              )}
+
+                              {canManage && !k.isRevoked && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleKeyActive(k)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] text-[11px] text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer whitespace-nowrap"
+                                >
+                                  {k.isActive ? 'Disable' : 'Enable'}
+                                </button>
+                              )}
+
+                              {canManage &&
+                                !k.isRevoked &&
+                                k.isActive &&
+                                k.healthState !== 'healthy' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleResetKeyHealth(k)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#19352A] border border-[#16A36A]/50 text-[11px] text-[#42D9A0] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                    title="Restore healthy pool status"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Reset</span>
+                                  </button>
+                                )}
+
+                              <button
+                                type="button"
+                                onClick={() => setActiveTab('usage')}
+                                className="px-2.5 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] text-[11px] text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer whitespace-nowrap"
+                              >
+                                Usage
+                              </button>
+
+                              {canManage && !k.isRevoked && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRevokeOrDeleteKey(k.keyId, false)}
+                                  className="px-2 py-1.5 rounded-lg bg-amber-950/40 border border-amber-700/40 text-[11px] text-amber-300 cursor-pointer whitespace-nowrap"
+                                >
+                                  Revoke
+                                </button>
+                              )}
+
+                              {canManage && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRevokeOrDeleteKey(k.keyId, true)}
+                                  title="Delete permanently"
+                                  className="p-1.5 rounded-lg bg-red-950/40 border border-red-800/40 text-red-300 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Isolated Key Metrics Grid */}
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                            <div className="bg-[#12231D] border border-[#19352A] rounded-lg px-2.5 py-2">
+                              <div className="text-[#A2B5AA] text-[10px]">Quota Status</div>
+                              <div className="font-mono tabular-nums text-[#F4F8F5] mt-0.5 truncate">
+                                {k.providerSupportsRemoteQuota &&
+                                typeof k.remoteQuotaRemaining === 'number'
+                                  ? `${k.remoteQuotaRemaining.toLocaleString()}${
+                                      typeof k.remoteQuotaLimit === 'number'
+                                        ? ` / ${k.remoteQuotaLimit.toLocaleString()}`
+                                        : ''
+                                    } left`
+                                  : 'Local Usage Only'}
+                              </div>
+                            </div>
+
+                            <div className="bg-[#12231D] border border-[#19352A] rounded-lg px-2.5 py-2">
+                              <div className="text-[#A2B5AA] text-[10px]">Today / Month Chars</div>
+                              <div className="font-mono tabular-nums text-[#42D9A0] mt-0.5 truncate">
+                                {k.keyUsageTodayChars.toLocaleString()} / {k.keyUsageMonthChars.toLocaleString()}
+                              </div>
+                            </div>
+
+                            <div className="bg-[#12231D] border border-[#19352A] rounded-lg px-2.5 py-2">
+                              <div className="text-[#A2B5AA] text-[10px]">Total Usage</div>
+                              <div className="font-mono tabular-nums text-[#F4F8F5] mt-0.5 truncate">
+                                {k.keyUsageTotalChars.toLocaleString()} ch · {k.keyUsageTotalRequests} req
+                              </div>
+                            </div>
+
+                            <div className="bg-[#12231D] border border-[#19352A] rounded-lg px-2.5 py-2">
+                              <div className="text-[#A2B5AA] text-[10px]">Last Used</div>
+                              <div className="text-[#F4F8F5] mt-0.5 truncate">
+                                {formatShortTimestamp(k.lastUsedAt)}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Inline Edit Priority & Custom Caps */}
+                          {isEditing && (
+                            <div className="rounded-lg bg-[#12231D] border border-[#16A36A]/40 p-3 space-y-2.5 text-xs">
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <label className="sm:col-span-2 space-y-1 block">
+                                  <span className="text-[10px] text-[#A2B5AA]">Key Label</span>
+                                  <input
+                                    type="text"
+                                    value={editKeyLabel}
+                                    onChange={(e) => setEditKeyLabel(e.target.value)}
+                                    className="w-full bg-[#0B1512] border border-[#19352A] rounded px-2.5 py-1.5 text-xs text-[#F4F8F5]"
+                                  />
+                                </label>
+                                <label className="space-y-1 block">
+                                  <span className="text-[10px] text-[#A2B5AA]">Priority</span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    value={editKeyPriority}
+                                    onChange={(e) => setEditKeyPriority(e.target.value)}
+                                    className="w-full bg-[#0B1512] border border-[#19352A] rounded px-2.5 py-1.5 text-xs text-[#F4F8F5] font-mono"
+                                  />
+                                </label>
+                              </div>
+                              <div className="grid grid-cols-3 gap-2">
+                                <label className="space-y-1 block">
+                                  <span className="text-[10px] text-[#A2B5AA]">Daily Char Cap</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={editKeyDailyChars}
+                                    onChange={(e) => setEditKeyDailyChars(e.target.value)}
+                                    className="w-full bg-[#0B1512] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-1 block">
+                                  <span className="text-[10px] text-[#A2B5AA]">Monthly Char Cap</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={editKeyMonthlyChars}
+                                    onChange={(e) => setEditKeyMonthlyChars(e.target.value)}
+                                    className="w-full bg-[#0B1512] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
+                                  />
+                                </label>
+                                <label className="space-y-1 block">
+                                  <span className="text-[10px] text-[#A2B5AA]">Daily Req Cap</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={editKeyDailyReqs}
+                                    onChange={(e) => setEditKeyDailyReqs(e.target.value)}
+                                    className="w-full bg-[#0B1512] border border-[#19352A] rounded px-2 py-1 text-xs text-[#F4F8F5] font-mono"
+                                  />
+                                </label>
+                              </div>
+                              <div className="flex justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSaveKeyEdits(k.keyId)}
+                                  className="px-3 py-1.5 rounded-lg bg-[#16A36A] text-xs font-semibold text-[#F4F8F5] cursor-pointer"
+                                >
+                                  Save Key Settings
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Connection Message, Last Error & Expandable Error History */}
+                          <div className="space-y-1.5">
+                            {k.lastTestMessage && (
+                              <div
+                                className={`text-[11px] ${
+                                  k.lastTestOk ? 'text-[#42D9A0]' : 'text-red-300'
+                                }`}
+                              >
+                                {k.lastTestMessage}
+                              </div>
+                            )}
+
+                            {k.lastErrorMessage && (
+                              <div className="rounded-lg bg-red-950/30 border border-red-800/40 px-2.5 py-2 text-[11px] text-red-200 space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="truncate">
+                                    Last Error ({formatShortTimestamp(k.lastErrorAt)}):{' '}
+                                    {k.lastErrorMessage}
+                                  </span>
+                                  {k.errorHistory && k.errorHistory.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedErrorKeyId(isErrOpen ? null : k.keyId)
+                                      }
+                                      className="text-[10px] text-red-300 hover:underline flex items-center gap-0.5 shrink-0 cursor-pointer"
+                                    >
+                                      <span>History ({k.errorHistory.length})</span>
+                                      {isErrOpen ? (
+                                        <ChevronUp className="w-3 h-3" />
+                                      ) : (
+                                        <ChevronDown className="w-3 h-3" />
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+
+                                {isErrOpen && k.errorHistory && (
+                                  <div className="border-t border-red-800/30 pt-1.5 space-y-1 max-h-36 overflow-y-auto">
+                                    {k.errorHistory.map((errItem, errIdx) => (
+                                      <div
+                                        key={`${errItem.timestamp}_${errItem.code}_${errIdx}`}
+                                        className="text-[10px] text-red-200/90 flex flex-wrap items-center justify-between gap-1"
+                                      >
+                                        <span>
+                                          [{errItem.operation} · {errItem.category}] {errItem.message}
+                                          {errItem.failoverTriggered ? ' (Failover triggered)' : ''}
+                                        </span>
+                                        <span className="font-mono text-red-300/70">
+                                          {formatShortTimestamp(errItem.timestamp)}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
-                          <div className="text-[11px] font-mono text-[#A2B5AA] mt-0.5">
-                            {k.maskedHint}
-                            {k.remotePlanSummary ? ` · Plan: ${k.remotePlanSummary}` : ''}
-                            {typeof k.remoteQuotaRemaining === 'number'
-                              ? ` · ${k.remoteQuotaRemaining.toLocaleString()} chars left`
-                              : ''}
-                          </div>
                         </div>
-
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {!k.isRevoked && (
-                            <button
-                              type="button"
-                              onClick={() => void handleTestKey(k.keyId)}
-                              disabled={testingKeyId === k.keyId}
-                              className="px-2.5 py-1.5 rounded-lg bg-[#12231D] hover:bg-[#19352A] border border-[#19352A] text-[11px] text-[#F4F8F5] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                            >
-                              {testingKeyId === k.keyId ? (
-                                <Loader2 className="w-3 h-3 animate-spin" />
-                              ) : (
-                                <CheckCircle2 className="w-3 h-3 text-[#42D9A0]" />
-                              )}
-                              <span>Test</span>
-                            </button>
-                          )}
-
-                          {canManage && !k.isRevoked && (
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleKeyActive(k)}
-                              className="px-2.5 py-1.5 rounded-lg bg-[#12231D] border border-[#19352A] text-[11px] text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer whitespace-nowrap"
-                            >
-                              {k.isActive ? 'Pause' : 'Resume'}
-                            </button>
-                          )}
-
-                          {canManage && !k.isRevoked && (
-                            <button
-                              type="button"
-                              onClick={() => void handleRevokeOrDeleteKey(k.keyId, false)}
-                              className="px-2.5 py-1.5 rounded-lg bg-amber-950/40 border border-amber-700/40 text-[11px] text-amber-300 cursor-pointer whitespace-nowrap"
-                            >
-                              Revoke
-                            </button>
-                          )}
-
-                          {canManage && (
-                            <button
-                              type="button"
-                              onClick={() => void handleRevokeOrDeleteKey(k.keyId, true)}
-                              title="Delete permanently"
-                              className="p-1.5 rounded-lg bg-red-950/40 border border-red-800/40 text-red-300 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {k.lastTestMessage && (
-                        <div
-                          className={`text-[11px] ${
-                            k.lastTestOk ? 'text-[#42D9A0]' : 'text-red-300'
-                          }`}
-                        >
-                          {k.lastTestMessage}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                      );
+                    })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

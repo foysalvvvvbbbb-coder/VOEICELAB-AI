@@ -7,9 +7,14 @@ import path from 'path';
 import { promisify } from 'util';
 import type {
   ExternalCredentialScope,
+  ExternalKeyHealthState,
+  ExternalKeySelectionStrategy,
+  ExternalPoolExecutionMeta,
+  ExternalPoolFailoverAttempt,
   ExternalProviderId,
   ExternalSrtGenerationResult,
-  ExternalTtsSynthesisParams
+  ExternalTtsSynthesisParams,
+  ExternalUsageLedgerEntry
 } from '../types/externalStudio.ts';
 import type { SrtSegment, SrtWordTimestamp } from '../types/voicelab.ts';
 import { executeMultilingualSrtPipeline } from './aiPipelines.ts';
@@ -18,35 +23,47 @@ import {
   formatSegmentsToSrt,
   msToSrtTimestamp
 } from './audioDsp.ts';
-import { ExternalProviderApiError } from './externalProviders/httpSafety.ts';
+import {
+  ExternalProviderApiError,
+  sanitizeProviderErrorText
+} from './externalProviders/httpSafety.ts';
 import {
   EXTERNAL_PROVIDER_CATALOG,
   getExternalModelDescriptor,
   getExternalProviderDescriptor
 } from './externalProviders/providerCatalog.ts';
 import { getExternalProviderAdapter } from './externalProviders/registry.ts';
+import type { DecryptedProviderCredentials } from './externalProviders/types.ts';
 import {
   attachSrtToExternalGeneration,
+  beginIdempotentGenerationRequest,
   type CallerActorContext,
-  convertAndPersistExternalAudio,
+  commitReservationAndRecordUsage,
   createExternalApiKey,
   deleteExternalGenerationForActor,
   getCachedVoicesForKey,
   getExternalAudioDir,
   getExternalGenerationIfOwned,
   getExternalUploadsDir,
+  getProviderPoolConfig,
   getUsageSummaryForActor,
   invalidateVoiceCacheForKey,
+  listAllProviderPoolConfigs,
   listExternalHistoryForActor,
   listKeysForActor,
+  recordExternalKeyFailure,
   recordExternalKeyTestResult,
-  recordExternalUsage,
+  releaseReservation,
+  reserveCandidateKeyForOperation,
   resolveAuthorizedKeyAndCredentials,
   resolveSafeExternalChild,
   revokeOrDeleteExternalKey,
   saveCachedVoicesForKey,
   saveExternalGenerationRecord,
-  updateExternalKeyConfig
+  type StoredApiKeyRecord,
+  updateExternalKeyConfig,
+  updateIdempotentGenerationLedger,
+  updateProviderPoolConfig
 } from './externalStudioStore.ts';
 
 const execFileAsync = promisify(execFile);
@@ -153,6 +170,271 @@ async function probeAudioDurationSeconds(filePath: string): Promise<number> {
   return 2.0;
 }
 
+async function convertAndPersistExternalAudio(params: {
+  generationId: string;
+  rawBuffer: Buffer;
+  sourceExt: 'mp3' | 'wav' | 'pcm';
+}): Promise<{ wavPath: string; mp3Path: string; durationSeconds: number; sampleRateHz: number }> {
+  const audioDir = getExternalAudioDir();
+  const wavPath = resolveSafeExternalChild(audioDir, `${params.generationId}.wav`);
+  const mp3Path = resolveSafeExternalChild(audioDir, `${params.generationId}.mp3`);
+  const srcPath = resolveSafeExternalChild(
+    audioDir,
+    `${params.generationId}_src.${params.sourceExt}`
+  );
+  if (!wavPath || !mp3Path || !srcPath) {
+    throw new Error('Invalid external audio generation ID.');
+  }
+
+  await fs.promises.writeFile(srcPath, params.rawBuffer);
+  const inputFlags =
+    params.sourceExt === 'pcm' ? ['-f', 's16le', '-ar', '24000', '-ac', '1'] : [];
+
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', ...inputFlags, '-i', srcPath, '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wavPath],
+      { timeout: 30_000 }
+    );
+    await execFileAsync(
+      'ffmpeg',
+      ['-y', ...inputFlags, '-i', srcPath, '-ac', '1', '-ar', '24000', '-b:a', '128k', mp3Path],
+      { timeout: 30_000 }
+    );
+  } finally {
+    await fs.promises.unlink(srcPath).catch(() => {});
+  }
+
+  let durationSeconds = 2.0;
+  let sampleRateHz = 24000;
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', wavPath],
+      { timeout: 10_000 }
+    );
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string };
+      streams?: Array<{ sample_rate?: string }>;
+    };
+    const dur = Number(parsed?.format?.duration || 0);
+    if (Number.isFinite(dur) && dur > 0) durationSeconds = dur;
+    const sr = Number(parsed?.streams?.[0]?.sample_rate || 0);
+    if (Number.isFinite(sr) && sr > 0) sampleRateHz = sr;
+  } catch {
+    // Keep probed fallback
+  }
+
+  return { wavPath, mp3Path, durationSeconds, sampleRateHz };
+}
+
+interface FailoverPoolError extends ExternalProviderApiError {
+  attempts?: ExternalPoolFailoverAttempt[];
+}
+
+async function executeWithKeyPoolFailover<T>(params: {
+  actor: CallerActorContext;
+  providerId: ExternalProviderId;
+  requestedKeyId?: string;
+  operation: ExternalUsageLedgerEntry['operation'];
+  plannedChars: number;
+  allowFailover?: boolean;
+  executeAttempt: (
+    keyRecord: StoredApiKeyRecord,
+    credentials: DecryptedProviderCredentials
+  ) => Promise<{
+    result: T;
+    charsUsed?: number;
+    audioSeconds?: number;
+    modelId?: string;
+  }>;
+}): Promise<{
+  result: T;
+  keyRecord: StoredApiKeyRecord;
+  poolExecution: ExternalPoolExecutionMeta;
+}> {
+  const poolConfig = getProviderPoolConfig(params.providerId);
+  const effectiveFailover = (params.allowFailover ?? true) && poolConfig.autoFailoverEnabled;
+  const excludeKeyIds = new Set<string>();
+  const attempts: ExternalPoolFailoverAttempt[] = [];
+  let lastProviderErr: ExternalProviderApiError | null = null;
+  let lastStrategyUsed: ExternalKeySelectionStrategy = poolConfig.strategy;
+
+  const MAX_FAILOVER_ATTEMPTS = 12;
+
+  for (let step = 0; step < MAX_FAILOVER_ATTEMPTS; step++) {
+    let reservation: ReturnType<typeof reserveCandidateKeyForOperation>;
+    try {
+      reservation = reserveCandidateKeyForOperation({
+        actor: params.actor,
+        providerId: params.providerId,
+        requestedKeyId: params.requestedKeyId,
+        operation: params.operation,
+        plannedChars: params.plannedChars,
+        excludeKeyIds,
+        allowFailover: effectiveFailover
+      });
+      lastStrategyUsed = reservation.strategyUsed;
+    } catch (reserveErr: any) {
+      if (lastProviderErr && attempts.length > 0) {
+        const exhaustedErr = new ExternalProviderApiError(
+          params.providerId,
+          lastProviderErr.statusCode,
+          lastProviderErr.code,
+          `${lastProviderErr.message} (Tried ${attempts.length} pool key${attempts.length > 1 ? 's' : ''}; no healthy fallback remaining.)`,
+          {
+            httpStatus: lastProviderErr.httpStatus,
+            providerCode: lastProviderErr.providerCode,
+            failureCategory: lastProviderErr.failureCategory,
+            isUncertainOutcome: lastProviderErr.isUncertainOutcome
+          }
+        ) as FailoverPoolError;
+        exhaustedErr.attempts = attempts;
+        throw exhaustedErr;
+      }
+      throw reserveErr;
+    }
+
+    const { reservationId, keyRecord, credentials } = reservation;
+
+    try {
+      const attemptOut = await params.executeAttempt(keyRecord, credentials);
+
+      await commitReservationAndRecordUsage({
+        reservationId,
+        actor: params.actor,
+        providerId: params.providerId,
+        keyId: keyRecord.keyId,
+        keyLabel: keyRecord.label,
+        keyScope: keyRecord.scope,
+        operation: params.operation,
+        charsUsed: attemptOut.charsUsed ?? 0,
+        audioSeconds: attemptOut.audioSeconds ?? 0,
+        modelId: attemptOut.modelId
+      });
+
+      attempts.push({
+        keyId: keyRecord.keyId,
+        keyLabel: keyRecord.label,
+        scope: keyRecord.scope,
+        priority: keyRecord.priority,
+        outcome: 'success'
+      });
+
+      return {
+        result: attemptOut.result,
+        keyRecord,
+        poolExecution: {
+          selectedKeyId: keyRecord.keyId,
+          selectedKeyLabel: keyRecord.label,
+          selectedKeyScope: keyRecord.scope,
+          strategyUsed: lastStrategyUsed,
+          failoverCount: Math.max(0, attempts.length - 1),
+          attempts
+        }
+      };
+    } catch (err: any) {
+      // Always release atomic quota reservation immediately before deciding next step!
+      releaseReservation(reservationId);
+
+      if (!(err instanceof ExternalProviderApiError)) {
+        // Non-provider local error (e.g. FFmpeg error after receiving audio): never duplicate-retry upstream
+        throw err;
+      }
+
+      lastProviderErr = err;
+
+      // Uncertain network timeout or upstream 5xx during POST: NEVER blindly failover to avoid duplicate audio & billing
+      if (err.isUncertainOutcome) {
+        await recordExternalKeyFailure({
+          keyId: keyRecord.keyId,
+          error: err,
+          operation: params.operation,
+          failoverTriggered: false
+        });
+        attempts.push({
+          keyId: keyRecord.keyId,
+          keyLabel: keyRecord.label,
+          scope: keyRecord.scope,
+          priority: keyRecord.priority,
+          outcome: 'aborted_uncertain',
+          failureCategory: err.failureCategory,
+          errorMessage: sanitizeProviderErrorText(err.message)
+        });
+        const uncertainErr = new ExternalProviderApiError(
+          params.providerId,
+          err.statusCode,
+          'GENERATION_OUTCOME_UNCERTAIN',
+          `${err.message} Automatic failover was stopped to prevent duplicate audio generation and duplicate billing.`,
+          {
+            httpStatus: err.httpStatus,
+            providerCode: err.providerCode,
+            failureCategory: err.failureCategory,
+            isUncertainOutcome: true
+          }
+        ) as FailoverPoolError;
+        uncertainErr.attempts = attempts;
+        throw uncertainErr;
+      }
+
+      // Bad request/content (400/404): switching keys won't fix invalid voice ID or malformed script
+      if (!err.isFailoverEligible) {
+        await recordExternalKeyFailure({
+          keyId: keyRecord.keyId,
+          error: err,
+          operation: params.operation,
+          failoverTriggered: false
+        });
+        attempts.push({
+          keyId: keyRecord.keyId,
+          keyLabel: keyRecord.label,
+          scope: keyRecord.scope,
+          priority: keyRecord.priority,
+          outcome: 'aborted_input_error',
+          failureCategory: err.failureCategory,
+          errorMessage: sanitizeProviderErrorText(err.message)
+        });
+        (err as FailoverPoolError).attempts = attempts;
+        throw err;
+      }
+
+      // Deterministic key/quota/rate failure -> mark key state & attempt failover to next eligible key
+      await recordExternalKeyFailure({
+        keyId: keyRecord.keyId,
+        error: err,
+        operation: params.operation,
+        failoverTriggered: effectiveFailover
+      });
+      attempts.push({
+        keyId: keyRecord.keyId,
+        keyLabel: keyRecord.label,
+        scope: keyRecord.scope,
+        priority: keyRecord.priority,
+        outcome: 'failover_skipped',
+        failureCategory: err.failureCategory,
+        errorMessage: sanitizeProviderErrorText(err.message)
+      });
+
+      if (!effectiveFailover) {
+        (err as FailoverPoolError).attempts = attempts;
+        throw err;
+      }
+
+      excludeKeyIds.add(keyRecord.keyId);
+    }
+  }
+
+  const fallbackErr = new ExternalProviderApiError(
+    params.providerId,
+    429,
+    'ALL_POOL_KEYS_EXHAUSTED',
+    lastProviderErr?.message || `All keys in ${params.providerId} pool failed.`,
+    { failureCategory: 'quota_exceeded' }
+  ) as FailoverPoolError;
+  fallbackErr.attempts = attempts;
+  throw fallbackErr;
+}
+
 export interface ExternalStudioMiddlewareDeps {
   requireAuthenticatedSession: express.RequestHandler;
   resolveCallerActor: (req: express.Request) => Promise<CallerActorContext>;
@@ -179,10 +461,14 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
 
   function sendRouterError(res: express.Response, err: unknown) {
     if (err instanceof ExternalProviderApiError) {
+      const poolErr = err as FailoverPoolError;
       res.status(err.statusCode).type('application/json').json({
         error: err.message,
         code: err.code,
-        providerId: err.providerId
+        providerId: err.providerId,
+        failureCategory: err.failureCategory,
+        isUncertainOutcome: err.isUncertainOutcome,
+        attempts: poolErr.attempts
       });
       return;
     }
@@ -193,15 +479,51 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
     });
   }
 
-  // 1. Catalog of all 10 providers + caller's available keys summary
+  // 1. Catalog of all 10 providers + caller's available keys summary + pool strategies
   router.get('/providers', async (req, res) => {
     try {
       const actor = await deps.resolveCallerActor(req);
       const keys = listKeysForActor(actor);
+      const poolConfigs = listAllProviderPoolConfigs();
       res.status(200).type('application/json').json({
         providers: EXTERNAL_PROVIDER_CATALOG,
-        keys
+        keys,
+        poolConfigs
       });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  // 1b. Provider Pool Strategy Configuration
+  router.get('/:providerId/pool-config', async (req, res) => {
+    try {
+      const providerId = String(req.params.providerId || '').trim() as ExternalProviderId;
+      if (!getExternalProviderDescriptor(providerId)) {
+        res.status(400).type('application/json').json({ error: 'Unknown provider.' });
+        return;
+      }
+      res.status(200).type('application/json').json({
+        poolConfig: getProviderPoolConfig(providerId)
+      });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.patch('/:providerId/pool-config', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const providerId = String(req.params.providerId || '').trim() as ExternalProviderId;
+      const body = req.body || {};
+      const updated = await updateProviderPoolConfig({
+        actor,
+        providerId,
+        strategy: body.strategy as ExternalKeySelectionStrategy | undefined,
+        autoFailoverEnabled:
+          typeof body.autoFailoverEnabled === 'boolean' ? body.autoFailoverEnabled : undefined
+      });
+      res.status(200).type('application/json').json({ poolConfig: updated });
     } catch (err) {
       sendRouterError(res, err);
     }
@@ -229,6 +551,7 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
       const providerId = String(body.providerId || '').trim() as ExternalProviderId;
       const scope = (String(body.scope || 'personal').trim() || 'personal') as ExternalCredentialScope;
       const label = String(body.label || '').trim();
+      const priority = typeof body.priority === 'number' ? body.priority : undefined;
       const credentials = body.credentials && typeof body.credentials === 'object' ? body.credentials : {};
 
       const created = await createExternalApiKey({
@@ -236,9 +559,11 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
         providerId,
         scope,
         label,
+        priority,
         credentials,
         permissions: body.permissions,
-        sharedLimits: body.sharedLimits
+        sharedLimits: body.sharedLimits,
+        customLimits: body.customLimits
       });
 
       res.status(201).type('application/json').json({ key: created });
@@ -268,10 +593,11 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
       const adapter = getExternalProviderAdapter(keyRecord.providerId);
       const testRes = await adapter.testCredentials(credentials);
       await recordExternalKeyTestResult(keyRecord.keyId, testRes);
-      await recordExternalUsage({
+      await commitReservationAndRecordUsage({
         actor,
         providerId: keyRecord.providerId,
         keyId: keyRecord.keyId,
+        keyLabel: keyRecord.label,
         keyScope: keyRecord.scope,
         operation: 'key_test',
         charsUsed: 0,
@@ -287,9 +613,12 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
       const actor = await deps.resolveCallerActor(req).catch(() => null);
       const keyId = String(req.params.keyId || '').trim();
       if (actor && keyId && err instanceof Error) {
+        const failureCategory =
+          err instanceof ExternalProviderApiError ? err.failureCategory : undefined;
         await recordExternalKeyTestResult(keyId, {
           ok: false,
-          message: err.message
+          message: err.message,
+          failureCategory
         }).catch(() => {});
       }
       sendRouterError(res, err);
@@ -303,10 +632,13 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
         actor,
         keyId: String(req.params.keyId || '').trim(),
         label: req.body?.label,
+        priority: typeof req.body?.priority === 'number' ? req.body.priority : undefined,
         isActive: req.body?.isActive,
         isRevoked: req.body?.isRevoked,
+        healthState: req.body?.healthState as ExternalKeyHealthState | undefined,
         permissions: req.body?.permissions,
-        sharedLimits: req.body?.sharedLimits
+        sharedLimits: req.body?.sharedLimits,
+        customLimits: req.body?.customLimits
       });
       res.status(200).type('application/json').json({ key: updated });
     } catch (err) {
@@ -402,7 +734,7 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
     }
   });
 
-  // 5. Provider Voice Library & Live Models
+  // 5. Provider Voice Library & Live Models (supports Key Pool + Failover)
   router.get('/:providerId/voices', async (req, res) => {
     try {
       const actor = await deps.resolveCallerActor(req);
@@ -416,46 +748,55 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
       const requestedKeyId = typeof req.query.keyId === 'string' ? req.query.keyId : undefined;
       const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
 
-      const { keyRecord, credentials } = resolveAuthorizedKeyAndCredentials({
-        actor,
-        providerId,
-        requestedKeyId,
-        operation: 'voice_list'
-      });
-
       if (!forceRefresh) {
-        const cached = getCachedVoicesForKey(actor, providerId, keyRecord.keyId);
-        if (cached) {
-          res.status(200).type('application/json').json({
+        try {
+          const probe = reserveCandidateKeyForOperation({
+            actor,
             providerId,
-            keyId: keyRecord.keyId,
-            voices: cached.voices,
-            models: cached.models && cached.models.length > 0 ? cached.models : descriptor.defaultModels,
-            cached: true
+            requestedKeyId,
+            operation: 'voice_list',
+            plannedChars: 0,
+            allowFailover: true
           });
-          return;
+          releaseReservation(probe.reservationId);
+          const cached = getCachedVoicesForKey(actor, providerId, probe.keyRecord.keyId);
+          if (cached) {
+            res.status(200).type('application/json').json({
+              providerId,
+              keyId: probe.keyRecord.keyId,
+              voices: cached.voices,
+              models: cached.models && cached.models.length > 0 ? cached.models : descriptor.defaultModels,
+              cached: true
+            });
+            return;
+          }
+        } catch {
+          // Proceed into failover executor to surface real error or pick fallback key
         }
       }
 
       const adapter = getExternalProviderAdapter(providerId);
-      const result = await adapter.listVoices(credentials, keyRecord.keyId);
-      await saveCachedVoicesForKey(actor, providerId, keyRecord.keyId, result.voices, result.models);
-      await recordExternalUsage({
+      const { result, keyRecord, poolExecution } = await executeWithKeyPoolFailover({
         actor,
         providerId,
-        keyId: keyRecord.keyId,
-        keyScope: keyRecord.scope,
+        requestedKeyId,
         operation: 'voice_list',
-        charsUsed: 0,
-        audioSeconds: 0
+        plannedChars: 0,
+        executeAttempt: async (keyRec, creds) => {
+          const fetched = await adapter.listVoices(creds, keyRec.keyId);
+          return { result: fetched, charsUsed: 0, audioSeconds: 0 };
+        }
       });
+
+      await saveCachedVoicesForKey(actor, providerId, keyRecord.keyId, result.voices, result.models);
 
       res.status(200).type('application/json').json({
         providerId,
         keyId: keyRecord.keyId,
         voices: result.voices,
         models: result.models && result.models.length > 0 ? result.models : descriptor.defaultModels,
-        cached: false
+        cached: false,
+        poolExecution
       });
     } catch (err) {
       sendRouterError(res, err);
@@ -468,61 +809,67 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
       const providerId = String(req.params.providerId || '').trim() as ExternalProviderId;
       const voiceId = String(req.params.voiceId || '').trim();
       const requestedKeyId = typeof req.query.keyId === 'string' ? req.query.keyId : undefined;
+      const descriptor = getExternalProviderDescriptor(providerId);
+      const adapter = getExternalProviderAdapter(providerId);
 
-      const { keyRecord, credentials } = resolveAuthorizedKeyAndCredentials({
+      const { result } = await executeWithKeyPoolFailover({
         actor,
         providerId,
         requestedKeyId,
-        operation: 'voice_list'
-      });
+        operation: 'voice_list',
+        plannedChars: 0,
+        executeAttempt: async (keyRec, creds) => {
+          const cached = getCachedVoicesForKey(actor, providerId, keyRec.keyId);
+          const cachedVoice = cached?.voices.find((v) => v.voiceId === voiceId);
 
-      const adapter = getExternalProviderAdapter(providerId);
-      const cached = getCachedVoicesForKey(actor, providerId, keyRecord.keyId);
-      const cachedVoice = cached?.voices.find((v) => v.voiceId === voiceId);
+          if (adapter.fetchPreviewAudio) {
+            const preview = await adapter.fetchPreviewAudio(creds, voiceId, cachedVoice?.previewUrl);
+            if (preview) {
+              return { result: preview, charsUsed: 0, audioSeconds: 0 };
+            }
+          }
 
-      if (adapter.fetchPreviewAudio) {
-        const preview = await adapter.fetchPreviewAudio(credentials, voiceId, cachedVoice?.previewUrl);
-        if (preview) {
-          res.setHeader('Content-Type', preview.mimeType || 'audio/mpeg');
-          res.setHeader('Content-Length', String(preview.buffer.length));
-          res.status(200).send(preview.buffer);
-          return;
+          const defaultModel = descriptor?.defaultModels[0]?.modelId || '';
+          const sampleText =
+            cachedVoice?.languageCode?.startsWith('bn')
+              ? 'নমস্কার, এটি একটি কণ্ঠস্বরের নমুনা।'
+              : 'Hello, this is a preview of this external studio voice.';
+          const synth = await adapter.synthesizeSpeech(creds, {
+            keyId: keyRec.keyId,
+            voiceId,
+            modelId: defaultModel,
+            text: sampleText
+          });
+          return {
+            result: { buffer: synth.audioBuffer, mimeType: synth.mimeType || 'audio/mpeg' },
+            charsUsed: sampleText.length,
+            audioSeconds: 2
+          };
         }
-      }
-
-      // Fallback: synthesize a short sample line using that voice if provider has no static preview URL
-      const descriptor = getExternalProviderDescriptor(providerId);
-      const defaultModel = descriptor?.defaultModels[0]?.modelId || '';
-      const sampleText =
-        cachedVoice?.languageCode?.startsWith('bn')
-          ? 'নমস্কার, এটি একটি কণ্ঠস্বরের নমুনা।'
-          : 'Hello, this is a preview of this external studio voice.';
-      const synth = await adapter.synthesizeSpeech(credentials, {
-        keyId: keyRecord.keyId,
-        voiceId,
-        modelId: defaultModel,
-        text: sampleText
       });
-      res.setHeader('Content-Type', synth.mimeType || 'audio/mpeg');
-      res.setHeader('Content-Length', String(synth.audioBuffer.length));
-      res.status(200).send(synth.audioBuffer);
+
+      res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
+      res.setHeader('Content-Length', String(result.buffer.length));
+      res.status(200).send(result.buffer);
     } catch (err) {
       sendRouterError(res, err);
     }
   });
 
-  // 6. External Text-to-Speech Generation
+  // 6. External Text-to-Speech Generation (Central Key Manager + Atomic Quota + Safe Failover + Duplicate Prevention)
   router.post('/:providerId/tts', deps.requireAuthenticatedSession, async (req, res) => {
+    const actor = await deps.resolveCallerActor(req);
+    const providerId = String(req.params.providerId || '').trim() as ExternalProviderId;
+    const body = (req.body || {}) as Partial<ExternalTtsSynthesisParams>;
+    let ledgerKey: string | null = null;
+
     try {
-      const actor = await deps.resolveCallerActor(req);
-      const providerId = String(req.params.providerId || '').trim() as ExternalProviderId;
       const descriptor = getExternalProviderDescriptor(providerId);
       if (!descriptor) {
         res.status(400).type('application/json').json({ error: 'Unknown provider.' });
         return;
       }
 
-      const body = (req.body || {}) as Partial<ExternalTtsSynthesisParams>;
       const text = String(body.text || '').trim();
       if (!text) {
         res.status(400).type('application/json').json({ error: 'Input text cannot be empty.' });
@@ -545,38 +892,73 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
         return;
       }
 
-      const { keyRecord, credentials } = resolveAuthorizedKeyAndCredentials({
+      // Check idempotency / uncertain outcome guard BEFORE reserving or invoking provider
+      const idempotency = await beginIdempotentGenerationRequest(actor, providerId, body.clientRequestId);
+      if (idempotency.action === 'replay_completed') {
+        res.status(200).type('application/json').json({
+          generation: idempotency.generation,
+          idempotentReplay: true
+        });
+        return;
+      }
+      if (idempotency.action === 'blocked_uncertain') {
+        res.status(409).type('application/json').json({
+          error: idempotency.message,
+          code: 'GENERATION_OUTCOME_UNCERTAIN',
+          isUncertainOutcome: true
+        });
+        return;
+      }
+      if (idempotency.action === 'blocked_in_progress') {
+        res.status(409).type('application/json').json({
+          error: idempotency.message,
+          code: 'REQUEST_IN_PROGRESS'
+        });
+        return;
+      }
+      ledgerKey = idempotency.ledgerKey;
+
+      const adapter = getExternalProviderAdapter(providerId);
+      const generationId = `eg_${providerId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+      const { result: synthAndPersisted, keyRecord, poolExecution } = await executeWithKeyPoolFailover({
         actor,
         providerId,
         requestedKeyId: body.keyId,
         operation: 'tts',
-        plannedChars: text.length
-      });
+        plannedChars: text.length,
+        executeAttempt: async (keyRec, creds) => {
+          const synth = await adapter.synthesizeSpeech(creds, {
+            keyId: keyRec.keyId,
+            voiceId,
+            voiceName: body.voiceName,
+            modelId,
+            text,
+            languageCode: body.languageCode,
+            stability: body.stability,
+            similarityBoost: body.similarityBoost,
+            style: body.style,
+            useSpeakerBoost: body.useSpeakerBoost,
+            speed: body.speed,
+            pitch: body.pitch,
+            instructions: body.instructions,
+            voiceStyleTag: body.voiceStyleTag,
+            emotion: body.emotion
+          });
 
-      const adapter = getExternalProviderAdapter(providerId);
-      const synth = await adapter.synthesizeSpeech(credentials, {
-        keyId: keyRecord.keyId,
-        voiceId,
-        voiceName: body.voiceName,
-        modelId,
-        text,
-        languageCode: body.languageCode,
-        stability: body.stability,
-        similarityBoost: body.similarityBoost,
-        style: body.style,
-        useSpeakerBoost: body.useSpeakerBoost,
-        speed: body.speed,
-        pitch: body.pitch,
-        instructions: body.instructions,
-        voiceStyleTag: body.voiceStyleTag,
-        emotion: body.emotion
-      });
+          const persisted = await convertAndPersistExternalAudio({
+            generationId,
+            rawBuffer: synth.audioBuffer,
+            sourceExt: synth.sourceExt
+          });
 
-      const generationId = `eg_${providerId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-      const persisted = await convertAndPersistExternalAudio({
-        generationId,
-        rawBuffer: synth.audioBuffer,
-        sourceExt: synth.sourceExt
+          return {
+            result: { synth, persisted },
+            charsUsed: text.length,
+            audioSeconds: persisted.durationSeconds,
+            modelId: synth.remoteModelUsed || modelId
+          };
+        }
       });
 
       const nowMs = Date.now();
@@ -595,17 +977,21 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
         providerId,
         providerName: descriptor.name,
         keyId: keyRecord.keyId,
+        keyLabel: keyRecord.label,
         keyScope: keyRecord.scope,
+        failoverCount: poolExecution.failoverCount,
+        poolStrategyUsed: poolExecution.strategyUsed,
+        clientRequestId: body.clientRequestId,
         ownerUid: actor.uid,
         voiceId,
         voiceName: String(body.voiceName || voiceId).trim(),
-        modelId: synth.remoteModelUsed || modelId,
+        modelId: synthAndPersisted.synth.remoteModelUsed || modelId,
         languageCode: String(body.languageCode || 'auto'),
         text,
         textPreview: text.slice(0, 120),
         charCount: text.length,
-        durationSeconds: persisted.durationSeconds,
-        sampleRateHz: persisted.sampleRateHz,
+        durationSeconds: synthAndPersisted.persisted.durationSeconds,
+        sampleRateHz: synthAndPersisted.persisted.sampleRateHz,
         wavUrl: `/api/external-studio/audio/${generationId}/wav`,
         mp3Url: `/api/external-studio/audio/${generationId}/mp3`,
         parametersUsed,
@@ -614,24 +1000,29 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
       };
 
       await saveExternalGenerationRecord(actor, record);
-      await recordExternalUsage({
-        actor,
-        providerId,
-        keyId: keyRecord.keyId,
-        keyScope: keyRecord.scope,
-        operation: 'tts',
-        charsUsed: text.length,
-        audioSeconds: persisted.durationSeconds,
-        modelId: record.modelId
+      await updateIdempotentGenerationLedger(ledgerKey, {
+        status: 'completed',
+        generationId
       });
 
-      res.status(200).type('application/json').json({ generation: record });
-    } catch (err) {
+      res.status(200).type('application/json').json({
+        generation: record,
+        poolExecution
+      });
+    } catch (err: any) {
+      if (err instanceof ExternalProviderApiError && err.isUncertainOutcome) {
+        await updateIdempotentGenerationLedger(ledgerKey, {
+          status: 'uncertain',
+          errorMessage: err.message
+        }).catch(() => {});
+      } else {
+        await updateIdempotentGenerationLedger(ledgerKey, { status: 'failed_safe' }).catch(() => {});
+      }
       sendRouterError(res, err);
     }
   });
 
-  // 7. External Voice Cloning (Strictly guarded to capable providers & permitted keys)
+  // 7. External Voice Cloning (Strictly guarded to capable providers & permitted keys + safe failover)
   router.post(
     '/:providerId/clone',
     deps.requireAuthenticatedSession,
@@ -674,13 +1065,6 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
           return;
         }
 
-        const { keyRecord, credentials } = resolveAuthorizedKeyAndCredentials({
-          actor,
-          providerId,
-          requestedKeyId: typeof req.body?.keyId === 'string' ? req.body.keyId : undefined,
-          operation: 'voice_clone'
-        });
-
         const adapter = getExternalProviderAdapter(providerId);
         if (!adapter.cloneVoice) {
           res.status(400).type('application/json').json({
@@ -689,27 +1073,29 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
           return;
         }
 
-        const clonedVoice = await adapter.cloneVoice(credentials, keyRecord.keyId, {
-          name,
-          description: String(req.body?.description || '').trim(),
-          languageCode: String(req.body?.languageCode || 'auto').trim(),
-          referenceFilePath: uploadedFile.path,
-          referenceFileName: uploadedFile.originalname || 'reference.wav',
-          mimeType: uploadedFile.mimetype || 'audio/wav'
+        const requestedKeyId = typeof req.body?.keyId === 'string' ? req.body.keyId : undefined;
+        const { result: clonedVoice, keyRecord, poolExecution } = await executeWithKeyPoolFailover({
+          actor,
+          providerId,
+          requestedKeyId,
+          operation: 'voice_clone',
+          plannedChars: 0,
+          executeAttempt: async (keyRec, creds) => {
+            const voice = await adapter.cloneVoice!(creds, keyRec.keyId, {
+              name,
+              description: String(req.body?.description || '').trim(),
+              languageCode: String(req.body?.languageCode || 'auto').trim(),
+              referenceFilePath: uploadedFile.path,
+              referenceFileName: uploadedFile.originalname || 'reference.wav',
+              mimeType: uploadedFile.mimetype || 'audio/wav'
+            });
+            return { result: voice, charsUsed: 0, audioSeconds: 0 };
+          }
         });
 
         await invalidateVoiceCacheForKey(keyRecord.keyId);
-        await recordExternalUsage({
-          actor,
-          providerId,
-          keyId: keyRecord.keyId,
-          keyScope: keyRecord.scope,
-          operation: 'voice_clone',
-          charsUsed: 0,
-          audioSeconds: 0
-        });
 
-        res.status(201).type('application/json').json({ voice: clonedVoice });
+        res.status(201).type('application/json').json({ voice: clonedVoice, poolExecution });
       } catch (err) {
         sendRouterError(res, err);
       } finally {
@@ -749,10 +1135,11 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
 
       await adapter.deleteClonedVoice(credentials, voiceId);
       await invalidateVoiceCacheForKey(keyRecord.keyId);
-      await recordExternalUsage({
+      await commitReservationAndRecordUsage({
         actor,
         providerId,
         keyId: keyRecord.keyId,
+        keyLabel: keyRecord.label,
         keyScope: keyRecord.scope,
         operation: 'voice_delete',
         charsUsed: 0,
@@ -828,17 +1215,26 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
 
         if (canTryNative && adapter.transcribeAudio) {
           try {
-            const { keyRecord, credentials } = resolveAuthorizedKeyAndCredentials({
+            const { result: sttOut } = await executeWithKeyPoolFailover({
               actor,
               providerId,
               requestedKeyId,
-              operation: 'stt'
+              operation: 'stt',
+              plannedChars: 0,
+              executeAttempt: async (_keyRec, creds) => {
+                const out = await adapter.transcribeAudio!(
+                  creds,
+                  targetAudioPath,
+                  requestedLanguage
+                );
+                return {
+                  result: out,
+                  charsUsed: out.transcript.length,
+                  audioSeconds: durationSeconds,
+                  modelId: out.modelUsed
+                };
+              }
             });
-            const sttOut = await adapter.transcribeAudio(
-              credentials,
-              targetAudioPath,
-              requestedLanguage
-            );
 
             let finalSegments: SrtSegment[] = [];
             if (sttOut.words.length > 0) {
@@ -883,16 +1279,6 @@ export function createExternalStudioRouter(deps: ExternalStudioMiddlewareDeps): 
 
             if (finalSegments.length > 0) {
               const rawSrtContent = formatSegmentsToSrt(finalSegments);
-              await recordExternalUsage({
-                actor,
-                providerId,
-                keyId: keyRecord.keyId,
-                keyScope: keyRecord.scope,
-                operation: 'stt',
-                charsUsed: sttOut.transcript.length,
-                audioSeconds: durationSeconds,
-                modelId: sttOut.modelUsed
-              });
               srtResult = {
                 generationId: generationId || undefined,
                 providerId,

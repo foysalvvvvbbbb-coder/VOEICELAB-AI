@@ -153,6 +153,9 @@ export const elevenLabsAdapter: ExternalProviderAdapter = {
     const used = Number(data?.character_count ?? 0);
     const limit = Number(data?.character_limit ?? 0);
     const remaining = limit > 0 ? Math.max(0, limit - used) : null;
+    const resetUnix = Number(data?.next_character_count_reset_unix ?? 0);
+    const resetAt =
+      Number.isFinite(resetUnix) && resetUnix > 0 ? new Date(resetUnix * 1000).toISOString() : null;
 
     return {
       ok: true,
@@ -161,7 +164,8 @@ export const elevenLabsAdapter: ExternalProviderAdapter = {
       }).`,
       remotePlanSummary: tier,
       remoteQuotaRemaining: remaining,
-      remoteQuotaLimit: limit > 0 ? limit : null
+      remoteQuotaLimit: limit > 0 ? limit : null,
+      remoteQuotaResetAt: resetAt
     };
   },
 

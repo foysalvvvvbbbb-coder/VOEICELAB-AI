@@ -6,9 +6,15 @@ import { promisify } from 'util';
 import type {
   ExternalApiKeySummary,
   ExternalCredentialScope,
+  ExternalKeyCustomLimits,
+  ExternalKeyErrorEntry,
+  ExternalKeyHealthState,
   ExternalKeyPermissions,
+  ExternalKeySelectionStrategy,
+  ExternalProviderFailureCategory,
   ExternalProviderId,
   ExternalProviderModelDescriptor,
+  ExternalProviderPoolConfig,
   ExternalSharedKeyLimits,
   ExternalTtsGenerationRecord,
   ExternalUsageLedgerEntry,
@@ -16,14 +22,21 @@ import type {
   ExternalVoiceItem
 } from '../types/externalStudio.ts';
 import type { SrtSegment } from '../types/voicelab.ts';
-import { ExternalProviderApiError } from './externalProviders/httpSafety.ts';
-import { getExternalProviderDescriptor } from './externalProviders/providerCatalog.ts';
+import {
+  ExternalProviderApiError,
+  sanitizeProviderErrorText
+} from './externalProviders/httpSafety.ts';
+import {
+  EXTERNAL_PROVIDER_IDS,
+  getExternalProviderDescriptor
+} from './externalProviders/providerCatalog.ts';
 import type { DecryptedProviderCredentials } from './externalProviders/types.ts';
 import { resolveVoiceLabStoragePaths } from './storagePaths.ts';
 
 const execFileAsync = promisify(execFile);
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9._-]+$/;
+const RESERVATION_TTL_MS = 5 * 60 * 1000;
 
 export interface CallerActorContext {
   uid: string | null;
@@ -38,7 +51,7 @@ interface EncryptedCredentialEnvelope {
   ciphertextHex: string;
 }
 
-interface StoredApiKeyRecord {
+export interface StoredApiKeyRecord {
   keyId: string;
   providerId: ExternalProviderId;
   scope: ExternalCredentialScope;
@@ -48,10 +61,14 @@ interface StoredApiKeyRecord {
   ownerUid: string | null;
   ownerSessionId: string | null;
   ownerEmail: string | null;
+  priority: number;
   isActive: boolean;
   isRevoked: boolean;
+  healthState: ExternalKeyHealthState;
+  cooldownUntilMs: number | null;
   permissions: ExternalKeyPermissions;
   sharedLimits: ExternalSharedKeyLimits;
+  customLimits: ExternalKeyCustomLimits;
   encryptedPayload: EncryptedCredentialEnvelope;
   lastTestedAt: string | null;
   lastTestOk: boolean | null;
@@ -59,6 +76,12 @@ interface StoredApiKeyRecord {
   remotePlanSummary: string | null;
   remoteQuotaRemaining: number | null;
   remoteQuotaLimit: number | null;
+  remoteQuotaResetAt: string | null;
+  lastUsedAt: string | null;
+  lastErrorAt: string | null;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  errorHistory: ExternalKeyErrorEntry[];
   createdAt: string;
   updatedAt: string;
 }
@@ -76,6 +99,33 @@ interface StoredVoiceCacheEntry {
   cachedAtMs: number;
 }
 
+type StoredUsageLog = ExternalUsageLedgerEntry & { actorSessionId: string | null };
+
+interface StoredPoolConfigEntry extends ExternalProviderPoolConfig {
+  roundRobinCursor: number;
+}
+
+interface StoredRequestLedgerEntry {
+  ledgerKey: string; // `${actorKey}::${providerId}::${clientRequestId}`
+  providerId: ExternalProviderId;
+  clientRequestId: string;
+  status: 'in_progress' | 'completed' | 'uncertain';
+  generationId?: string;
+  errorMessage?: string;
+  updatedAtMs: number;
+}
+
+interface InFlightReservation {
+  reservationId: string;
+  keyId: string;
+  providerId: ExternalProviderId;
+  actorKey: string;
+  charsReserved: number;
+  requestsReserved: number;
+  operation: ExternalUsageLedgerEntry['operation'];
+  createdAtMs: number;
+}
+
 interface ExternalStudioPaths {
   rootDir: string;
   audioDir: string;
@@ -85,7 +135,12 @@ interface ExternalStudioPaths {
   historyFile: string;
   usageFile: string;
   voiceCacheFile: string;
+  poolConfigFile: string;
+  requestLedgerFile: string;
 }
+
+const inFlightReservations = new Map<string, InFlightReservation>();
+const inMemoryRoundRobinCursors = new Map<string, number>();
 
 function getExternalStudioPaths(): ExternalStudioPaths {
   const baseRoot = resolveVoiceLabStoragePaths().rootDir;
@@ -103,7 +158,9 @@ function getExternalStudioPaths(): ExternalStudioPaths {
     keysFile: path.join(rootDir, 'keys.enc.json'),
     historyFile: path.join(rootDir, 'history.json'),
     usageFile: path.join(rootDir, 'usage.json'),
-    voiceCacheFile: path.join(rootDir, 'voices_cache.json')
+    voiceCacheFile: path.join(rootDir, 'voices_cache.json'),
+    poolConfigFile: path.join(rootDir, 'pool_policies.json'),
+    requestLedgerFile: path.join(rootDir, 'request_ledger.json')
   };
 }
 
@@ -128,7 +185,7 @@ function resolveEncryptionMasterKey(): Buffer {
       }
     }
   } catch {
-    // Fall through to generate a durable key
+    // Fall through to generate durable local key
   }
 
   const fresh = crypto.randomBytes(32);
@@ -216,6 +273,31 @@ function enqueueAtomicWrite(filePath: string, data: unknown): Promise<void> {
   return writeQueue;
 }
 
+function normalizeKeyRecord(raw: StoredApiKeyRecord): StoredApiKeyRecord {
+  const fallbackHealth: ExternalKeyHealthState = raw.isRevoked
+    ? 'revoked'
+    : !raw.isActive
+    ? 'disabled'
+    : raw.healthState || 'healthy';
+  return {
+    ...raw,
+    priority: Number.isFinite(Number(raw.priority)) && Number(raw.priority) >= 1 ? Math.round(Number(raw.priority)) : 1,
+    healthState: fallbackHealth,
+    cooldownUntilMs: typeof raw.cooldownUntilMs === 'number' ? raw.cooldownUntilMs : null,
+    customLimits: {
+      dailyCharLimit: Math.max(0, Math.round(Number(raw.customLimits?.dailyCharLimit || 0))),
+      monthlyCharLimit: Math.max(0, Math.round(Number(raw.customLimits?.monthlyCharLimit || 0))),
+      dailyRequestLimit: Math.max(0, Math.round(Number(raw.customLimits?.dailyRequestLimit || 0)))
+    },
+    remoteQuotaResetAt: raw.remoteQuotaResetAt ?? null,
+    lastUsedAt: raw.lastUsedAt ?? null,
+    lastErrorAt: raw.lastErrorAt ?? null,
+    lastErrorCode: raw.lastErrorCode ?? null,
+    lastErrorMessage: raw.lastErrorMessage ?? null,
+    errorHistory: Array.isArray(raw.errorHistory) ? raw.errorHistory : []
+  };
+}
+
 export function getExternalUploadsDir(): string {
   return getExternalStudioPaths().uploadsDir;
 }
@@ -238,10 +320,18 @@ export function isOwnedByActor(
   return false;
 }
 
-function getActorKey(actor: CallerActorContext): string {
+export function getActorKey(actor: CallerActorContext): string {
   if (actor.uid) return `uid:${actor.uid}`;
   if (actor.sessionId) return `sid:${actor.sessionId}`;
   return 'anon';
+}
+
+function sweepStaleReservations(nowMs: number): void {
+  for (const [id, r] of inFlightReservations.entries()) {
+    if (nowMs - r.createdAtMs > RESERVATION_TTL_MS) {
+      inFlightReservations.delete(id);
+    }
+  }
 }
 
 function computeCallerUsageCounters(
@@ -275,7 +365,58 @@ function computeCallerUsageCounters(
   return { todayChars, monthChars, todayRequests };
 }
 
-type StoredUsageLog = ExternalUsageLedgerEntry & { actorSessionId: string | null };
+function computeKeyTotalUsageCounters(
+  usageLogs: StoredUsageLog[],
+  keyId: string
+): {
+  todayChars: number;
+  monthChars: number;
+  totalChars: number;
+  todayRequests: number;
+  totalRequests: number;
+} {
+  const now = new Date();
+  const startOfDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const startOfMonthMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+
+  let todayChars = 0;
+  let monthChars = 0;
+  let totalChars = 0;
+  let todayRequests = 0;
+  let totalRequests = 0;
+
+  for (const log of usageLogs) {
+    if (log.keyId !== keyId) continue;
+    const chars = log.charsUsed || 0;
+    const reqs = log.requestsCount || 0;
+    totalChars += chars;
+    totalRequests += reqs;
+    if (log.createdAtMs >= startOfMonthMs) {
+      monthChars += chars;
+    }
+    if (log.createdAtMs >= startOfDayMs) {
+      todayChars += chars;
+      todayRequests += reqs;
+    }
+  }
+
+  return { todayChars, monthChars, totalChars, todayRequests, totalRequests };
+}
+
+function computeInFlightReserved(
+  keyId: string,
+  actorKey?: string
+): { charsReserved: number; requestsReserved: number } {
+  let charsReserved = 0;
+  let requestsReserved = 0;
+  for (const r of inFlightReservations.values()) {
+    if (r.keyId !== keyId) continue;
+    if (actorKey && r.actorKey !== actorKey) continue;
+    charsReserved += r.charsReserved;
+    requestsReserved += r.requestsReserved;
+  }
+  return { charsReserved, requestsReserved };
+}
 
 function canActorAccessKey(record: StoredApiKeyRecord, actor: CallerActorContext): boolean {
   if (record.scope === 'admin') {
@@ -298,37 +439,58 @@ function canActorAccessKey(record: StoredApiKeyRecord, actor: CallerActorContext
 }
 
 function toSafeKeySummary(
-  record: StoredApiKeyRecord,
+  rawRecord: StoredApiKeyRecord,
   usageLogs: StoredUsageLog[],
   actor: CallerActorContext
 ): ExternalApiKeySummary {
-  const counters = computeCallerUsageCounters(usageLogs, record.keyId, actor);
+  const record = normalizeKeyRecord(rawRecord);
+  const callerCounters = computeCallerUsageCounters(usageLogs, record.keyId, actor);
+  const keyCounters = computeKeyTotalUsageCounters(usageLogs, record.keyId);
   const isMine = isOwnedByActor(record.ownerUid, record.ownerSessionId, actor);
+  const descriptor = getExternalProviderDescriptor(record.providerId);
+
   return {
     keyId: record.keyId,
     providerId: record.providerId,
     scope: record.scope,
     label: record.label,
-    maskedHint: record.scope === 'shared' && !actor.isOwner ? 'admin-shared-key' : record.maskedHint,
+    maskedHint: record.scope === 'shared' && !actor.isOwner ? 'admin-shared-pool-key' : record.maskedHint,
     hasSecondaryFields: record.hasSecondaryFields,
     ownerUid: actor.isOwner || isMine ? record.ownerUid : null,
     ownerEmail: actor.isOwner || isMine ? record.ownerEmail : null,
     isCallerOwned: isMine,
+    priority: record.priority,
     isActive: record.isActive,
     isRevoked: record.isRevoked,
+    healthState: record.isRevoked ? 'revoked' : !record.isActive ? 'disabled' : record.healthState,
+    cooldownUntilMs: record.cooldownUntilMs,
     permissions: record.permissions,
     sharedLimits: record.sharedLimits,
+    customLimits: record.customLimits,
     lastTestedAt: record.lastTestedAt,
     lastTestOk: record.lastTestOk,
     lastTestMessage: record.lastTestMessage,
+    providerSupportsRemoteQuota: Boolean(descriptor?.supportsRemoteQuota),
     remotePlanSummary: record.remotePlanSummary,
     remoteQuotaRemaining: record.remoteQuotaRemaining,
     remoteQuotaLimit: record.remoteQuotaLimit,
+    remoteQuotaResetAt: record.remoteQuotaResetAt,
+    lastUsedAt: record.lastUsedAt,
+    lastErrorAt: record.lastErrorAt,
+    lastErrorCode: record.lastErrorCode,
+    lastErrorMessage: record.lastErrorMessage,
+    errorHistory:
+      actor.isOwner || isMine ? record.errorHistory : record.errorHistory.slice(0, 3),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
-    callerUsageTodayChars: counters.todayChars,
-    callerUsageMonthChars: counters.monthChars,
-    callerUsageTodayRequests: counters.todayRequests
+    callerUsageTodayChars: callerCounters.todayChars,
+    callerUsageMonthChars: callerCounters.monthChars,
+    callerUsageTodayRequests: callerCounters.todayRequests,
+    keyUsageTodayChars: keyCounters.todayChars,
+    keyUsageMonthChars: keyCounters.monthChars,
+    keyUsageTotalChars: keyCounters.totalChars,
+    keyUsageTodayRequests: keyCounters.todayRequests,
+    keyUsageTotalRequests: keyCounters.totalRequests
   };
 }
 
@@ -337,13 +499,100 @@ export function listKeysForActor(
   providerId?: ExternalProviderId
 ): ExternalApiKeySummary[] {
   const paths = getExternalStudioPaths();
-  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile);
+  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
   const usageLogs = readJsonArraySync<StoredUsageLog>(paths.usageFile);
 
   return keys
     .filter((k) => (!providerId || k.providerId === providerId) && canActorAccessKey(k, actor))
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+    })
     .map((k) => toSafeKeySummary(k, usageLogs, actor));
+}
+
+export function getProviderPoolConfig(providerId: ExternalProviderId): ExternalProviderPoolConfig {
+  const paths = getExternalStudioPaths();
+  const list = readJsonArraySync<StoredPoolConfigEntry>(paths.poolConfigFile);
+  const found = list.find((c) => c.providerId === providerId);
+  if (found) {
+    return {
+      providerId,
+      strategy: found.strategy || 'priority',
+      autoFailoverEnabled: found.autoFailoverEnabled !== false,
+      updatedAt: found.updatedAt || new Date().toISOString()
+    };
+  }
+  return {
+    providerId,
+    strategy: 'priority',
+    autoFailoverEnabled: true,
+    updatedAt: new Date(0).toISOString()
+  };
+}
+
+export function listAllProviderPoolConfigs(): Record<ExternalProviderId, ExternalProviderPoolConfig> {
+  const out = {} as Record<ExternalProviderId, ExternalProviderPoolConfig>;
+  for (const pid of EXTERNAL_PROVIDER_IDS) {
+    out[pid] = getProviderPoolConfig(pid);
+  }
+  return out;
+}
+
+export async function updateProviderPoolConfig(params: {
+  actor: CallerActorContext;
+  providerId: ExternalProviderId;
+  strategy?: ExternalKeySelectionStrategy;
+  autoFailoverEnabled?: boolean;
+}): Promise<ExternalProviderPoolConfig> {
+  const { actor, providerId, strategy, autoFailoverEnabled } = params;
+  const descriptor = getExternalProviderDescriptor(providerId);
+  if (!descriptor) {
+    throw new ExternalProviderApiError(providerId, 400, 'UNKNOWN_PROVIDER', 'Unsupported provider.');
+  }
+
+  // Only Admin/Owner or users with their own keys on that provider may adjust strategy (Shared pool governance stays Owner-restricted if shared keys exist)
+  const paths = getExternalStudioPaths();
+  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
+  const hasSharedKeys = keys.some((k) => k.providerId === providerId && k.scope === 'shared');
+  if (hasSharedKeys && !actor.isOwner) {
+    throw new ExternalProviderApiError(
+      providerId,
+      403,
+      'OWNER_REQUIRED',
+      'Only the workspace Admin can change pool selection strategy when Shared Pool keys are active.'
+    );
+  }
+
+  const list = readJsonArraySync<StoredPoolConfigEntry>(paths.poolConfigFile);
+  let target = list.find((c) => c.providerId === providerId);
+  const nowIso = new Date().toISOString();
+  if (!target) {
+    target = {
+      providerId,
+      strategy: 'priority',
+      autoFailoverEnabled: true,
+      roundRobinCursor: 0,
+      updatedAt: nowIso
+    };
+    list.push(target);
+  }
+
+  if (strategy === 'priority' || strategy === 'round_robin' || strategy === 'least_used') {
+    target.strategy = strategy;
+  }
+  if (typeof autoFailoverEnabled === 'boolean') {
+    target.autoFailoverEnabled = autoFailoverEnabled;
+  }
+  target.updatedAt = nowIso;
+
+  await enqueueAtomicWrite(paths.poolConfigFile, list);
+  return {
+    providerId: target.providerId,
+    strategy: target.strategy,
+    autoFailoverEnabled: target.autoFailoverEnabled,
+    updatedAt: target.updatedAt
+  };
 }
 
 export async function createExternalApiKey(params: {
@@ -351,9 +600,11 @@ export async function createExternalApiKey(params: {
   providerId: ExternalProviderId;
   scope: ExternalCredentialScope;
   label: string;
+  priority?: number;
   credentials: DecryptedProviderCredentials;
   permissions?: Partial<ExternalKeyPermissions>;
   sharedLimits?: Partial<ExternalSharedKeyLimits>;
+  customLimits?: Partial<ExternalKeyCustomLimits>;
 }): Promise<ExternalApiKeySummary> {
   const { actor, providerId, scope, label, credentials } = params;
   const descriptor = getExternalProviderDescriptor(providerId);
@@ -390,6 +641,14 @@ export async function createExternalApiKey(params: {
     }
   }
 
+  const paths = getExternalStudioPaths();
+  const existing = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
+  const sameProviderKeys = existing.filter((k) => k.providerId === providerId && canActorAccessKey(k, actor));
+  const nextPriority =
+    typeof params.priority === 'number' && Number.isFinite(params.priority) && params.priority >= 1
+      ? Math.round(params.priority)
+      : sameProviderKeys.reduce((max, k) => Math.max(max, k.priority || 0), 0) + 1;
+
   const keyId = `ek_${providerId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const aad = `${keyId}:${providerId}:${scope}`;
   const encryptedPayload = encryptCredentials(sanitizedCreds, aad);
@@ -400,7 +659,7 @@ export async function createExternalApiKey(params: {
     keyId,
     providerId,
     scope,
-    label: (label || `${descriptor.name} Key`).trim().slice(0, 80),
+    label: (label || `${descriptor.name} Key #${nextPriority}`).trim().slice(0, 80),
     maskedHint: maskSecretValue(primarySecret),
     hasSecondaryFields: Boolean(
       sanitizedCreds.userId || sanitizedCreds.region || sanitizedCreds.secretAccessKey
@@ -408,8 +667,11 @@ export async function createExternalApiKey(params: {
     ownerUid: actor.uid,
     ownerSessionId: actor.uid ? null : actor.sessionId,
     ownerEmail: actor.email,
+    priority: nextPriority,
     isActive: true,
     isRevoked: false,
+    healthState: 'healthy',
+    cooldownUntilMs: null,
     permissions: {
       allowTts: params.permissions?.allowTts ?? true,
       allowVoiceList: params.permissions?.allowVoiceList ?? true,
@@ -428,6 +690,11 @@ export async function createExternalApiKey(params: {
         ? params.sharedLimits.allowedUserEmails.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
         : []
     },
+    customLimits: {
+      dailyCharLimit: Math.max(0, Math.round(Number(params.customLimits?.dailyCharLimit || 0))),
+      monthlyCharLimit: Math.max(0, Math.round(Number(params.customLimits?.monthlyCharLimit || 0))),
+      dailyRequestLimit: Math.max(0, Math.round(Number(params.customLimits?.dailyRequestLimit || 0)))
+    },
     encryptedPayload,
     lastTestedAt: null,
     lastTestOk: null,
@@ -435,12 +702,16 @@ export async function createExternalApiKey(params: {
     remotePlanSummary: null,
     remoteQuotaRemaining: null,
     remoteQuotaLimit: null,
+    remoteQuotaResetAt: null,
+    lastUsedAt: null,
+    lastErrorAt: null,
+    lastErrorCode: null,
+    lastErrorMessage: null,
+    errorHistory: [],
     createdAt: nowIso,
     updatedAt: nowIso
   };
 
-  const paths = getExternalStudioPaths();
-  const existing = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile);
   existing.unshift(record);
   await enqueueAtomicWrite(paths.keysFile, existing);
 
@@ -452,13 +723,16 @@ export async function updateExternalKeyConfig(params: {
   actor: CallerActorContext;
   keyId: string;
   label?: string;
+  priority?: number;
   isActive?: boolean;
   isRevoked?: boolean;
+  healthState?: ExternalKeyHealthState;
   permissions?: Partial<ExternalKeyPermissions>;
   sharedLimits?: Partial<ExternalSharedKeyLimits>;
+  customLimits?: Partial<ExternalKeyCustomLimits>;
 }): Promise<ExternalApiKeySummary> {
   const paths = getExternalStudioPaths();
-  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile);
+  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
   const target = keys.find((k) => k.keyId === params.keyId);
   if (!target) {
     throw new ExternalProviderApiError('external', 404, 'KEY_NOT_FOUND', 'API Key record not found.');
@@ -480,13 +754,31 @@ export async function updateExternalKeyConfig(params: {
   if (typeof params.label === 'string' && params.label.trim()) {
     target.label = params.label.trim().slice(0, 80);
   }
+  if (typeof params.priority === 'number' && Number.isFinite(params.priority) && params.priority >= 1) {
+    target.priority = Math.round(params.priority);
+  }
   if (typeof params.isActive === 'boolean') {
     target.isActive = params.isActive;
+    if (params.isActive && !target.isRevoked && target.healthState === 'disabled') {
+      target.healthState = 'healthy';
+    } else if (!params.isActive && !target.isRevoked) {
+      target.healthState = 'disabled';
+    }
   }
   if (typeof params.isRevoked === 'boolean') {
     target.isRevoked = params.isRevoked;
     if (params.isRevoked) {
       target.isActive = false;
+      target.healthState = 'revoked';
+    } else if (target.isActive && target.healthState === 'revoked') {
+      target.healthState = 'healthy';
+    }
+  }
+  if (params.healthState === 'healthy' && target.isActive && !target.isRevoked) {
+    target.healthState = 'healthy';
+    target.cooldownUntilMs = null;
+    if (target.remoteQuotaRemaining !== null && target.remoteQuotaRemaining <= 0) {
+      target.remoteQuotaRemaining = null;
     }
   }
   if (params.permissions) {
@@ -514,6 +806,22 @@ export async function updateExternalKeyConfig(params: {
         : target.sharedLimits.allowedUserEmails
     };
   }
+  if (params.customLimits && (target.scope === 'personal' || params.actor.isOwner)) {
+    target.customLimits = {
+      dailyCharLimit:
+        typeof params.customLimits.dailyCharLimit === 'number'
+          ? Math.max(0, Math.round(params.customLimits.dailyCharLimit))
+          : target.customLimits.dailyCharLimit,
+      monthlyCharLimit:
+        typeof params.customLimits.monthlyCharLimit === 'number'
+          ? Math.max(0, Math.round(params.customLimits.monthlyCharLimit))
+          : target.customLimits.monthlyCharLimit,
+      dailyRequestLimit:
+        typeof params.customLimits.dailyRequestLimit === 'number'
+          ? Math.max(0, Math.round(params.customLimits.dailyRequestLimit))
+          : target.customLimits.dailyRequestLimit
+    };
+  }
   target.updatedAt = new Date().toISOString();
 
   await enqueueAtomicWrite(paths.keysFile, keys);
@@ -529,19 +837,118 @@ export async function recordExternalKeyTestResult(
     remotePlanSummary?: string | null;
     remoteQuotaRemaining?: number | null;
     remoteQuotaLimit?: number | null;
+    remoteQuotaResetAt?: string | null;
+    failureCategory?: ExternalProviderFailureCategory;
   }
 ): Promise<void> {
   const paths = getExternalStudioPaths();
-  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile);
+  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
   const target = keys.find((k) => k.keyId === keyId);
   if (!target) return;
-  target.lastTestedAt = new Date().toISOString();
+
+  const nowIso = new Date().toISOString();
+  target.lastTestedAt = nowIso;
   target.lastTestOk = result.ok;
-  target.lastTestMessage = result.message.slice(0, 280);
+  target.lastTestMessage = sanitizeProviderErrorText(result.message).slice(0, 280);
   if (result.remotePlanSummary !== undefined) target.remotePlanSummary = result.remotePlanSummary;
   if (result.remoteQuotaRemaining !== undefined) target.remoteQuotaRemaining = result.remoteQuotaRemaining;
   if (result.remoteQuotaLimit !== undefined) target.remoteQuotaLimit = result.remoteQuotaLimit;
-  target.updatedAt = target.lastTestedAt;
+  if (result.remoteQuotaResetAt !== undefined) target.remoteQuotaResetAt = result.remoteQuotaResetAt;
+
+  if (result.ok) {
+    if (typeof result.remoteQuotaRemaining === 'number' && result.remoteQuotaRemaining <= 0) {
+      target.healthState = 'quota_exhausted';
+    } else if (!target.isRevoked && target.isActive) {
+      target.healthState = 'healthy';
+      target.cooldownUntilMs = null;
+    }
+  } else {
+    target.lastErrorAt = nowIso;
+    target.lastErrorMessage = target.lastTestMessage;
+    target.lastErrorCode = result.failureCategory || 'TEST_FAILED';
+    if (result.failureCategory === 'invalid_credential') target.healthState = 'invalid';
+    else if (result.failureCategory === 'quota_exceeded') target.healthState = 'quota_exhausted';
+    else if (result.failureCategory === 'account_restricted') target.healthState = 'restricted';
+    else if (result.failureCategory === 'rate_limit') {
+      target.healthState = 'rate_limited';
+      target.cooldownUntilMs = Date.now() + 60_000;
+    }
+    const entryCategory: ExternalProviderFailureCategory | 'internal' =
+      result.failureCategory || 'internal';
+    target.errorHistory = [
+      {
+        timestamp: nowIso,
+        code: target.lastErrorCode,
+        category: entryCategory,
+        message: target.lastTestMessage,
+        operation: 'key_test',
+        failoverTriggered: false
+      },
+      ...target.errorHistory
+    ].slice(0, 15);
+  }
+
+  target.updatedAt = nowIso;
+  await enqueueAtomicWrite(paths.keysFile, keys);
+}
+
+export async function recordExternalKeyFailure(params: {
+  keyId: string;
+  error: ExternalProviderApiError;
+  operation: string;
+  failoverTriggered: boolean;
+}): Promise<void> {
+  const paths = getExternalStudioPaths();
+  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
+  const target = keys.find((k) => k.keyId === params.keyId);
+  if (!target) return;
+
+  const nowIso = new Date().toISOString();
+  const cleanMsg = sanitizeProviderErrorText(params.error.message);
+  target.lastErrorAt = nowIso;
+  target.lastErrorCode = params.error.providerCode || params.error.code;
+  target.lastErrorMessage = cleanMsg;
+  target.updatedAt = nowIso;
+
+  switch (params.error.failureCategory) {
+    case 'quota_exceeded':
+      target.healthState = 'quota_exhausted';
+      target.cooldownUntilMs = target.remoteQuotaResetAt
+        ? Date.parse(target.remoteQuotaResetAt)
+        : Date.now() + 15 * 60 * 1000;
+      if (target.remoteQuotaRemaining !== null && target.remoteQuotaRemaining !== undefined) {
+        target.remoteQuotaRemaining = 0;
+      }
+      break;
+    case 'rate_limit':
+      target.healthState = 'rate_limited';
+      target.cooldownUntilMs = Date.now() + (params.error.retryAfterSec ? params.error.retryAfterSec * 1000 : 60_000);
+      break;
+    case 'invalid_credential':
+      target.healthState = 'invalid';
+      target.cooldownUntilMs = null;
+      break;
+    case 'account_restricted':
+      target.healthState = 'restricted';
+      target.cooldownUntilMs = null;
+      break;
+    default:
+      break;
+  }
+
+  target.errorHistory = [
+    {
+      timestamp: nowIso,
+      code: target.lastErrorCode,
+      category: params.error.failureCategory,
+      message: cleanMsg,
+      operation: params.operation,
+      httpStatus: params.error.httpStatus,
+      failoverTriggered: params.failoverTriggered
+    },
+    ...target.errorHistory
+  ].slice(0, 15);
+
   await enqueueAtomicWrite(paths.keysFile, keys);
 }
 
@@ -551,7 +958,7 @@ export async function revokeOrDeleteExternalKey(
   hardDelete = false
 ): Promise<void> {
   const paths = getExternalStudioPaths();
-  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile);
+  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
   const idx = keys.findIndex((k) => k.keyId === keyId);
   if (idx === -1) {
     throw new ExternalProviderApiError('external', 404, 'KEY_NOT_FOUND', 'API Key not found.');
@@ -570,16 +977,521 @@ export async function revokeOrDeleteExternalKey(
     );
   }
 
+  for (const [resId, resEntry] of inFlightReservations.entries()) {
+    if (resEntry.keyId === keyId) {
+      inFlightReservations.delete(resId);
+    }
+  }
+
   if (hardDelete) {
     keys.splice(idx, 1);
+    await invalidateVoiceCacheForKey(keyId);
   } else {
     target.isRevoked = true;
     target.isActive = false;
+    target.healthState = 'revoked';
     target.updatedAt = new Date().toISOString();
   }
   await enqueueAtomicWrite(paths.keysFile, keys);
 }
 
+function checkCandidateKeyEligibility(params: {
+  record: StoredApiKeyRecord;
+  actor: CallerActorContext;
+  operation: ExternalUsageLedgerEntry['operation'];
+  plannedChars: number;
+  usageLogs: StoredUsageLog[];
+  nowMs: number;
+}): { ok: true; keyMonthChars: number } | { ok: false; error: ExternalProviderApiError } {
+  const { record, actor, operation, plannedChars, usageLogs, nowMs } = params;
+  const providerId = record.providerId;
+
+  if (record.isRevoked || !record.isActive) {
+    return {
+      ok: false,
+      error: new ExternalProviderApiError(
+        providerId,
+        403,
+        'KEY_REVOKED',
+        'This API key has been revoked or disabled.'
+      )
+    };
+  }
+
+  if (operation !== 'key_test') {
+    if (record.healthState === 'invalid') {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          401,
+          'KEY_MARKED_INVALID',
+          `Key "${record.label}" is marked invalid after credential rejection.`
+        )
+      };
+    }
+    if (record.healthState === 'restricted') {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          403,
+          'KEY_MARKED_RESTRICTED',
+          `Key "${record.label}" is marked restricted by provider.`
+        )
+      };
+    }
+    if (record.healthState === 'quota_exhausted') {
+      const resetMs = record.remoteQuotaResetAt
+        ? Date.parse(record.remoteQuotaResetAt)
+        : record.cooldownUntilMs || Infinity;
+      if (!Number.isFinite(resetMs) || nowMs < resetMs) {
+        return {
+          ok: false,
+          error: new ExternalProviderApiError(
+            providerId,
+            429,
+            'KEY_QUOTA_EXHAUSTED',
+            `Key "${record.label}" quota is exhausted.`
+          )
+        };
+      }
+    }
+    if (record.healthState === 'rate_limited' && record.cooldownUntilMs && nowMs < record.cooldownUntilMs) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          429,
+          'KEY_RATE_LIMITED_COOLDOWN',
+          `Key "${record.label}" is in rate-limit cooldown.`
+        )
+      };
+    }
+
+    const descriptor = getExternalProviderDescriptor(providerId);
+    if (
+      descriptor?.supportsRemoteQuota &&
+      typeof record.remoteQuotaRemaining === 'number' &&
+      record.remoteQuotaRemaining <= 0
+    ) {
+      const resetMs = record.remoteQuotaResetAt ? Date.parse(record.remoteQuotaResetAt) : Infinity;
+      if (!Number.isFinite(resetMs) || nowMs < resetMs) {
+        return {
+          ok: false,
+          error: new ExternalProviderApiError(
+            providerId,
+            429,
+            'REMOTE_QUOTA_EXHAUSTED',
+            `Provider reports 0 remaining quota on "${record.label}".`
+          )
+        };
+      }
+    }
+
+    if (operation === 'tts' && !record.permissions.allowTts) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(providerId, 403, 'PERMISSION_DENIED', 'TTS is disabled on this API key.')
+      };
+    }
+    if (operation === 'voice_list' && !record.permissions.allowVoiceList) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          403,
+          'PERMISSION_DENIED',
+          'Voice library access is disabled on this API key.'
+        )
+      };
+    }
+    if ((operation === 'voice_clone' || operation === 'voice_delete') && !record.permissions.allowVoiceCloning) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          403,
+          'PERMISSION_DENIED',
+          'Voice cloning is not permitted on this API key.'
+        )
+      };
+    }
+    if (operation === 'stt' && !record.permissions.allowNativeStt) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          403,
+          'PERMISSION_DENIED',
+          'Native STT is not permitted on this API key (use VoiceLab ASR fallback).'
+        )
+      };
+    }
+  }
+
+  // Per-Key Custom Limits (Admin/Owner hard cap per key) + In-Flight Reservations
+  const keyCounters = computeKeyTotalUsageCounters(usageLogs, record.keyId);
+  const keyReserved = computeInFlightReserved(record.keyId);
+
+  if (operation !== 'key_test') {
+    const kDailyReq = record.customLimits.dailyRequestLimit;
+    const kDailyChar = record.customLimits.dailyCharLimit;
+    const kMonthChar = record.customLimits.monthlyCharLimit;
+
+    if (operation !== 'voice_list' && kDailyReq > 0 && keyCounters.todayRequests + keyReserved.requestsReserved + 1 > kDailyReq) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          429,
+          'KEY_CUSTOM_QUOTA_EXCEEDED',
+          `Key "${record.label}" daily request limit (${kDailyReq}) reached.`
+        )
+      };
+    }
+    if (plannedChars > 0 && kDailyChar > 0 && keyCounters.todayChars + keyReserved.charsReserved + plannedChars > kDailyChar) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          429,
+          'KEY_CUSTOM_QUOTA_EXCEEDED',
+          `Key "${record.label}" daily character limit (${kDailyChar.toLocaleString()}) reached.`
+        )
+      };
+    }
+    if (plannedChars > 0 && kMonthChar > 0 && keyCounters.monthChars + keyReserved.charsReserved + plannedChars > kMonthChar) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          429,
+          'KEY_CUSTOM_QUOTA_EXCEEDED',
+          `Key "${record.label}" monthly character limit (${kMonthChar.toLocaleString()}) reached.`
+        )
+      };
+    }
+  }
+
+  // Shared Key Per-User Quotas (with In-Flight Atomic Reservation sum)
+  if (record.scope === 'shared' && !actor.isOwner && operation !== 'key_test') {
+    const actorCounters = computeCallerUsageCounters(usageLogs, record.keyId, actor);
+    const actorReserved = computeInFlightReserved(record.keyId, getActorKey(actor));
+    const dailyReqLimit = record.sharedLimits.perUserDailyRequestLimit;
+    const dailyCharLimit = record.sharedLimits.perUserDailyCharLimit;
+    const monthlyCharLimit = record.sharedLimits.perUserMonthlyCharLimit;
+
+    if (
+      operation !== 'voice_list' &&
+      dailyReqLimit > 0 &&
+      actorCounters.todayRequests + actorReserved.requestsReserved + 1 > dailyReqLimit
+    ) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          429,
+          'SHARED_KEY_QUOTA_EXCEEDED',
+          `Daily shared-key request limit (${dailyReqLimit}) reached (${actorCounters.todayRequests + actorReserved.requestsReserved} used/reserved today).`
+        )
+      };
+    }
+    if (
+      plannedChars > 0 &&
+      dailyCharLimit > 0 &&
+      actorCounters.todayChars + actorReserved.charsReserved + plannedChars > dailyCharLimit
+    ) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          429,
+          'SHARED_KEY_QUOTA_EXCEEDED',
+          `Daily shared-key character quota (${dailyCharLimit.toLocaleString()}) exceeded (${(
+            actorCounters.todayChars + actorReserved.charsReserved
+          ).toLocaleString()} used/reserved today, requested ${plannedChars}).`
+        )
+      };
+    }
+    if (
+      plannedChars > 0 &&
+      monthlyCharLimit > 0 &&
+      actorCounters.monthChars + actorReserved.charsReserved + plannedChars > monthlyCharLimit
+    ) {
+      return {
+        ok: false,
+        error: new ExternalProviderApiError(
+          providerId,
+          429,
+          'SHARED_KEY_QUOTA_EXCEEDED',
+          `Monthly shared-key character quota (${monthlyCharLimit.toLocaleString()}) exceeded.`
+        )
+      };
+    }
+  }
+
+  return { ok: true, keyMonthChars: keyCounters.monthChars + keyReserved.charsReserved };
+}
+
+export function reserveCandidateKeyForOperation(params: {
+  actor: CallerActorContext;
+  providerId: ExternalProviderId;
+  requestedKeyId?: string;
+  operation: ExternalUsageLedgerEntry['operation'];
+  plannedChars?: number;
+  excludeKeyIds?: Set<string>;
+  allowFailover?: boolean;
+}): {
+  reservationId: string;
+  keyRecord: StoredApiKeyRecord;
+  credentials: DecryptedProviderCredentials;
+  strategyUsed: ExternalKeySelectionStrategy;
+} {
+  const {
+    actor,
+    providerId,
+    requestedKeyId,
+    operation,
+    plannedChars = 0,
+    excludeKeyIds,
+    allowFailover = true
+  } = params;
+
+  const nowMs = Date.now();
+  sweepStaleReservations(nowMs);
+
+  const paths = getExternalStudioPaths();
+  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
+  const usageLogs = readJsonArraySync<StoredUsageLog>(paths.usageFile);
+  const poolConfig = getProviderPoolConfig(providerId);
+  const explicitKeyId =
+    requestedKeyId && requestedKeyId.trim() && requestedKeyId.trim() !== 'auto'
+      ? requestedKeyId.trim()
+      : '';
+
+  // Strict single-key validation if explicitly requested and failover disabled OR forbidden ownership check
+  if (explicitKeyId) {
+    const target = keys.find((k) => k.keyId === explicitKeyId);
+    if (!target || target.providerId !== providerId) {
+      throw new ExternalProviderApiError(
+        providerId,
+        404,
+        'KEY_NOT_FOUND',
+        `Selected ${providerId} API key was not found.`
+      );
+    }
+    if (target.scope === 'personal' && !isOwnedByActor(target.ownerUid, target.ownerSessionId, actor)) {
+      throw new ExternalProviderApiError(
+        providerId,
+        403,
+        'FORBIDDEN_KEY_ACCESS',
+        'Access denied: you cannot use another user’s personal API key.'
+      );
+    }
+    if (target.scope === 'admin' && !actor.isOwner) {
+      throw new ExternalProviderApiError(
+        providerId,
+        403,
+        'FORBIDDEN_ADMIN_KEY',
+        'Access denied: admin keys are restricted to workspace administrators.'
+      );
+    }
+    if (target.scope === 'shared' && !canActorAccessKey(target, actor)) {
+      throw new ExternalProviderApiError(
+        providerId,
+        403,
+        target.isRevoked ? 'KEY_REVOKED' : 'FORBIDDEN_SHARED_KEY',
+        target.isRevoked
+          ? 'This API key has been revoked and can no longer be used.'
+          : 'You do not have access permission for this shared API key.'
+      );
+    }
+
+    if (!excludeKeyIds?.has(target.keyId)) {
+      const check = checkCandidateKeyEligibility({
+        record: target,
+        actor,
+        operation,
+        plannedChars,
+        usageLogs,
+        nowMs
+      });
+      if (check.ok) {
+        const reservationId = `res_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        inFlightReservations.set(reservationId, {
+          reservationId,
+          keyId: target.keyId,
+          providerId,
+          actorKey: getActorKey(actor),
+          charsReserved: Math.max(0, Math.round(plannedChars)),
+          requestsReserved: operation === 'voice_list' ? 0 : 1,
+          operation,
+          createdAtMs: nowMs
+        });
+        const aad = `${target.keyId}:${target.providerId}:${target.scope}`;
+        return {
+          reservationId,
+          keyRecord: target,
+          credentials: decryptCredentials(target.encryptedPayload, aad),
+          strategyUsed: poolConfig.strategy
+        };
+      }
+      if (!allowFailover || !poolConfig.autoFailoverEnabled) {
+        throw check.error;
+      }
+      // If pinned key is exhausted/invalid and failover is enabled, fall through to pool candidates!
+    } else if (!allowFailover || !poolConfig.autoFailoverEnabled) {
+      throw new ExternalProviderApiError(
+        providerId,
+        429,
+        'FAILOVER_DISABLED',
+        `Pinned key "${target.label}" failed and automatic failover is disabled.`
+      );
+    }
+  }
+
+  // Gather all accessible keys in this caller's pool (never crossing private boundaries!)
+  const accessible = keys.filter(
+    (k) =>
+      k.providerId === providerId &&
+      canActorAccessKey(k, actor) &&
+      !excludeKeyIds?.has(k.keyId)
+  );
+
+  if (accessible.length === 0) {
+    if (excludeKeyIds && excludeKeyIds.size > 0) {
+      throw new ExternalProviderApiError(
+        providerId,
+        429,
+        'ALL_POOL_KEYS_EXHAUSTED',
+        `All configured ${providerId} API keys in your pool have failed or exhausted their quota.`
+      );
+    }
+    throw new ExternalProviderApiError(
+      providerId,
+      400,
+      'NO_ACTIVE_API_KEY',
+      `No active API key configured for ${providerId}. Add your personal API key or ask an admin to assign a shared key.`
+    );
+  }
+
+  const eligibleWithMetrics: Array<{ record: StoredApiKeyRecord; keyMonthChars: number }> = [];
+  let lastRejection: ExternalProviderApiError | null = null;
+
+  for (const candidate of accessible) {
+    const check = checkCandidateKeyEligibility({
+      record: candidate,
+      actor,
+      operation,
+      plannedChars,
+      usageLogs,
+      nowMs
+    });
+    if (check.ok) {
+      eligibleWithMetrics.push({ record: candidate, keyMonthChars: check.keyMonthChars });
+    } else {
+      lastRejection = check.error;
+    }
+  }
+
+  if (eligibleWithMetrics.length === 0) {
+    throw (
+      lastRejection ||
+      new ExternalProviderApiError(
+        providerId,
+        429,
+        'NO_ELIGIBLE_POOL_KEY',
+        `No eligible ${providerId} API key available right now.`
+      )
+    );
+  }
+
+  // Order eligible candidates by active strategy
+  let ordered = [...eligibleWithMetrics];
+  if (poolConfig.strategy === 'least_used') {
+    ordered.sort((a, b) => {
+      if (a.keyMonthChars !== b.keyMonthChars) return a.keyMonthChars - b.keyMonthChars;
+      if (a.record.priority !== b.record.priority) return a.record.priority - b.record.priority;
+      return a.record.keyId.localeCompare(b.record.keyId);
+    });
+  } else if (poolConfig.strategy === 'round_robin') {
+    ordered.sort((a, b) => {
+      if (a.record.priority !== b.record.priority) return a.record.priority - b.record.priority;
+      return a.record.keyId.localeCompare(b.record.keyId);
+    });
+    const cursorKey = `${providerId}::${getActorKey(actor)}`;
+    const cursor = inMemoryRoundRobinCursors.get(cursorKey) || 0;
+    const idx = cursor % ordered.length;
+    inMemoryRoundRobinCursors.set(cursorKey, cursor + 1);
+    ordered = [...ordered.slice(idx), ...ordered.slice(0, idx)];
+  } else {
+    // Priority Based (Default): lowest priority number wins; personal preferred on exact tie
+    const scopeRank = (s: ExternalCredentialScope) => (s === 'personal' ? 0 : s === 'shared' ? 1 : 2);
+    ordered.sort((a, b) => {
+      if (a.record.priority !== b.record.priority) return a.record.priority - b.record.priority;
+      const sr = scopeRank(a.record.scope) - scopeRank(b.record.scope);
+      if (sr !== 0) return sr;
+      return Date.parse(a.record.createdAt) - Date.parse(b.record.createdAt);
+    });
+  }
+
+  const chosen = ordered[0].record;
+  const reservationId = `res_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  inFlightReservations.set(reservationId, {
+    reservationId,
+    keyId: chosen.keyId,
+    providerId,
+    actorKey: getActorKey(actor),
+    charsReserved: Math.max(0, Math.round(plannedChars)),
+    requestsReserved: operation === 'voice_list' ? 0 : 1,
+    operation,
+    createdAtMs: nowMs
+  });
+
+  const aad = `${chosen.keyId}:${chosen.providerId}:${chosen.scope}`;
+  return {
+    reservationId,
+    keyRecord: chosen,
+    credentials: decryptCredentials(chosen.encryptedPayload, aad),
+    strategyUsed: poolConfig.strategy
+  };
+}
+
+export function releaseReservation(reservationId: string | undefined): void {
+  if (!reservationId) return;
+  inFlightReservations.delete(reservationId);
+}
+
+export async function commitReservationAndRecordUsage(params: {
+  reservationId?: string;
+  actor: CallerActorContext;
+  providerId: ExternalProviderId;
+  keyId: string;
+  keyLabel?: string;
+  keyScope: ExternalCredentialScope;
+  operation: ExternalUsageLedgerEntry['operation'];
+  charsUsed: number;
+  audioSeconds: number;
+  modelId?: string;
+}): Promise<void> {
+  if (params.reservationId) {
+    inFlightReservations.delete(params.reservationId);
+  }
+  await recordExternalUsage({
+    actor: params.actor,
+    providerId: params.providerId,
+    keyId: params.keyId,
+    keyLabel: params.keyLabel,
+    keyScope: params.keyScope,
+    operation: params.operation,
+    charsUsed: params.charsUsed,
+    audioSeconds: params.audioSeconds,
+    modelId: params.modelId
+  });
+}
+
+// Legacy synchronous resolver for key_test & non-failover lookups (keeps backward compatibility)
 export function resolveAuthorizedKeyAndCredentials(params: {
   actor: CallerActorContext;
   providerId: ExternalProviderId;
@@ -590,156 +1502,98 @@ export function resolveAuthorizedKeyAndCredentials(params: {
   keyRecord: StoredApiKeyRecord;
   credentials: DecryptedProviderCredentials;
 } {
-  const { actor, providerId, requestedKeyId, operation, plannedChars = 0 } = params;
+  const res = reserveCandidateKeyForOperation({
+    actor: params.actor,
+    providerId: params.providerId,
+    requestedKeyId: params.requestedKeyId,
+    operation: params.operation,
+    plannedChars: params.plannedChars || 0,
+    allowFailover: false
+  });
+  releaseReservation(res.reservationId);
+  return { keyRecord: res.keyRecord, credentials: res.credentials };
+}
+
+export async function beginIdempotentGenerationRequest(
+  actor: CallerActorContext,
+  providerId: ExternalProviderId,
+  clientRequestId?: string
+): Promise<
+  | { action: 'proceed'; ledgerKey: string | null }
+  | { action: 'replay_completed'; generation: ExternalTtsGenerationRecord }
+  | { action: 'blocked_uncertain'; message: string }
+  | { action: 'blocked_in_progress'; message: string }
+> {
+  const cleanId = String(clientRequestId || '').trim();
+  if (!cleanId) {
+    return { action: 'proceed', ledgerKey: null };
+  }
+
   const paths = getExternalStudioPaths();
-  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile);
-  const usageLogs = readJsonArraySync<StoredUsageLog>(paths.usageFile);
+  const ledgerKey = `${getActorKey(actor)}::${providerId}::${cleanId}`;
+  const entries = readJsonArraySync<StoredRequestLedgerEntry>(paths.requestLedgerFile);
+  const existing = entries.find((e) => e.ledgerKey === ledgerKey);
 
-  let selected: StoredApiKeyRecord | undefined;
-
-  if (requestedKeyId && requestedKeyId.trim()) {
-    selected = keys.find((k) => k.keyId === requestedKeyId.trim());
-    if (!selected || selected.providerId !== providerId) {
-      throw new ExternalProviderApiError(
-        providerId,
-        404,
-        'KEY_NOT_FOUND',
-        `Selected ${providerId} API key was not found.`
-      );
+  if (existing) {
+    if (existing.status === 'completed' && existing.generationId) {
+      const gen = getExternalGenerationIfOwned(actor, existing.generationId);
+      if (gen) {
+        return { action: 'replay_completed', generation: gen };
+      }
     }
-    if (selected.scope === 'personal' && !isOwnedByActor(selected.ownerUid, selected.ownerSessionId, actor)) {
-      throw new ExternalProviderApiError(
-        providerId,
-        403,
-        'FORBIDDEN_KEY_ACCESS',
-        'Access denied: you cannot use another user’s personal API key.'
-      );
+    if (existing.status === 'uncertain') {
+      return {
+        action: 'blocked_uncertain',
+        message:
+          existing.errorMessage ||
+          'Previous attempt for this request ended with an uncertain network/server timeout. Retry automatically blocked to prevent duplicate audio generation and duplicate billing.'
+      };
     }
-    if (selected.scope === 'admin' && !actor.isOwner) {
-      throw new ExternalProviderApiError(
-        providerId,
-        403,
-        'FORBIDDEN_ADMIN_KEY',
-        'Access denied: admin keys are restricted to workspace administrators.'
-      );
-    }
-    if (selected.scope === 'shared' && !canActorAccessKey(selected, actor)) {
-      throw new ExternalProviderApiError(
-        providerId,
-        selected.isRevoked ? 403 : 403,
-        selected.isRevoked ? 'KEY_REVOKED' : 'FORBIDDEN_SHARED_KEY',
-        selected.isRevoked
-          ? 'This API key has been revoked and can no longer be used.'
-          : 'You do not have access permission for this shared API key.'
-      );
-    }
-  } else {
-    const personal = keys.find(
-      (k) =>
-        k.providerId === providerId &&
-        k.scope === 'personal' &&
-        !k.isRevoked &&
-        k.isActive &&
-        isOwnedByActor(k.ownerUid, k.ownerSessionId, actor)
-    );
-    const shared = keys.find(
-      (k) =>
-        k.providerId === providerId &&
-        k.scope === 'shared' &&
-        !k.isRevoked &&
-        k.isActive &&
-        canActorAccessKey(k, actor)
-    );
-    const admin = actor.isOwner
-      ? keys.find((k) => k.providerId === providerId && k.scope === 'admin' && !k.isRevoked && k.isActive)
-      : undefined;
-    selected = personal || shared || admin;
-  }
-
-  if (!selected) {
-    throw new ExternalProviderApiError(
-      providerId,
-      400,
-      'NO_ACTIVE_API_KEY',
-      `No active API key configured for ${providerId}. Add your personal API key or ask an admin to assign a shared key.`
-    );
-  }
-
-  if (selected.isRevoked || !selected.isActive) {
-    throw new ExternalProviderApiError(
-      providerId,
-      403,
-      'KEY_REVOKED',
-      'This API key has been revoked or disabled.'
-    );
-  }
-
-  if (operation !== 'key_test') {
-    if (operation === 'tts' && !selected.permissions.allowTts) {
-      throw new ExternalProviderApiError(providerId, 403, 'PERMISSION_DENIED', 'TTS is disabled on this API key.');
-    }
-    if (operation === 'voice_list' && !selected.permissions.allowVoiceList) {
-      throw new ExternalProviderApiError(
-        providerId,
-        403,
-        'PERMISSION_DENIED',
-        'Voice library access is disabled on this API key.'
-      );
-    }
-    if ((operation === 'voice_clone' || operation === 'voice_delete') && !selected.permissions.allowVoiceCloning) {
-      throw new ExternalProviderApiError(
-        providerId,
-        403,
-        'PERMISSION_DENIED',
-        'Voice cloning is not permitted on this shared API key.'
-      );
-    }
-    if (operation === 'stt' && !selected.permissions.allowNativeStt) {
-      throw new ExternalProviderApiError(
-        providerId,
-        403,
-        'PERMISSION_DENIED',
-        'Native STT is not permitted on this API key (use VoiceLab ASR fallback).'
-      );
+    if (existing.status === 'in_progress' && Date.now() - existing.updatedAtMs < 120_000) {
+      return {
+        action: 'blocked_in_progress',
+        message: 'A generation for this exact request is already in progress.'
+      };
     }
   }
 
-  // Enforce Shared Key Per-User Quotas (admins bypass user caps if desired, ordinary users strictly enforced)
-  if (selected.scope === 'shared' && !actor.isOwner && operation !== 'key_test') {
-    const counters = computeCallerUsageCounters(usageLogs, selected.keyId, actor);
-    const dailyReqLimit = selected.sharedLimits.perUserDailyRequestLimit;
-    const dailyCharLimit = selected.sharedLimits.perUserDailyCharLimit;
-    const monthlyCharLimit = selected.sharedLimits.perUserMonthlyCharLimit;
+  const filtered = entries
+    .filter((e) => e.ledgerKey !== ledgerKey && Date.now() - e.updatedAtMs < 24 * 60 * 60 * 1000)
+    .slice(0, 299);
+  filtered.unshift({
+    ledgerKey,
+    providerId,
+    clientRequestId: cleanId,
+    status: 'in_progress',
+    updatedAtMs: Date.now()
+  });
+  await enqueueAtomicWrite(paths.requestLedgerFile, filtered);
+  return { action: 'proceed', ledgerKey };
+}
 
-    if (operation !== 'voice_list' && dailyReqLimit > 0 && counters.todayRequests + 1 > dailyReqLimit) {
-      throw new ExternalProviderApiError(
-        providerId,
-        429,
-        'SHARED_KEY_QUOTA_EXCEEDED',
-        `Daily shared-key request limit (${dailyReqLimit}) reached (${counters.todayRequests} used today).`
-      );
-    }
-    if (plannedChars > 0 && dailyCharLimit > 0 && counters.todayChars + plannedChars > dailyCharLimit) {
-      throw new ExternalProviderApiError(
-        providerId,
-        429,
-        'SHARED_KEY_QUOTA_EXCEEDED',
-        `Daily shared-key character quota (${dailyCharLimit.toLocaleString()}) exceeded (${counters.todayChars.toLocaleString()} used today, requested ${plannedChars}).`
-      );
-    }
-    if (plannedChars > 0 && monthlyCharLimit > 0 && counters.monthChars + plannedChars > monthlyCharLimit) {
-      throw new ExternalProviderApiError(
-        providerId,
-        429,
-        'SHARED_KEY_QUOTA_EXCEEDED',
-        `Monthly shared-key character quota (${monthlyCharLimit.toLocaleString()}) exceeded.`
-      );
-    }
+export async function updateIdempotentGenerationLedger(
+  ledgerKey: string | null,
+  update: {
+    status: 'completed' | 'uncertain' | 'failed_safe';
+    generationId?: string;
+    errorMessage?: string;
   }
-
-  const aad = `${selected.keyId}:${selected.providerId}:${selected.scope}`;
-  const credentials = decryptCredentials(selected.encryptedPayload, aad);
-  return { keyRecord: selected, credentials };
+): Promise<void> {
+  if (!ledgerKey) return;
+  const paths = getExternalStudioPaths();
+  const entries = readJsonArraySync<StoredRequestLedgerEntry>(paths.requestLedgerFile);
+  if (update.status === 'failed_safe') {
+    const cleaned = entries.filter((e) => e.ledgerKey !== ledgerKey);
+    await enqueueAtomicWrite(paths.requestLedgerFile, cleaned);
+    return;
+  }
+  const target = entries.find((e) => e.ledgerKey === ledgerKey);
+  if (!target) return;
+  target.status = update.status;
+  if (update.generationId) target.generationId = update.generationId;
+  if (update.errorMessage) target.errorMessage = sanitizeProviderErrorText(update.errorMessage);
+  target.updatedAtMs = Date.now();
+  await enqueueAtomicWrite(paths.requestLedgerFile, entries);
 }
 
 export function getCachedVoicesForKey(
@@ -944,6 +1798,7 @@ export async function recordExternalUsage(params: {
   actor: CallerActorContext;
   providerId: ExternalProviderId;
   keyId: string;
+  keyLabel?: string;
   keyScope: ExternalCredentialScope;
   operation: ExternalUsageLedgerEntry['operation'];
   charsUsed: number;
@@ -953,6 +1808,7 @@ export async function recordExternalUsage(params: {
   const paths = getExternalStudioPaths();
   const logs = readJsonArraySync<StoredUsageLog>(paths.usageFile);
   const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   logs.unshift({
     usageId: `eu_${nowMs}_${crypto.randomBytes(3).toString('hex')}`,
     actorUid: params.actor.uid,
@@ -960,22 +1816,44 @@ export async function recordExternalUsage(params: {
     actorEmail: params.actor.email,
     providerId: params.providerId,
     keyId: params.keyId,
+    keyLabel: params.keyLabel,
     keyScope: params.keyScope,
     operation: params.operation,
     charsUsed: Math.max(0, Math.round(params.charsUsed)),
     audioSeconds: Math.max(0, Math.round(params.audioSeconds * 100) / 100),
     requestsCount: 1,
     modelId: params.modelId,
-    createdAt: new Date(nowMs).toISOString(),
+    createdAt: nowIso,
     createdAtMs: nowMs
   });
   await enqueueAtomicWrite(paths.usageFile, logs.slice(0, 2000));
+
+  // Update key lastUsedAt and healthy status on successful non-test operation
+  if (params.operation !== 'key_test') {
+    const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
+    const target = keys.find((k) => k.keyId === params.keyId);
+    if (target) {
+      target.lastUsedAt = nowIso;
+      if (target.isActive && !target.isRevoked) {
+        target.healthState = 'healthy';
+        target.cooldownUntilMs = null;
+      }
+      if (
+        typeof target.remoteQuotaRemaining === 'number' &&
+        params.charsUsed > 0
+      ) {
+        target.remoteQuotaRemaining = Math.max(0, target.remoteQuotaRemaining - Math.round(params.charsUsed));
+      }
+      target.updatedAt = nowIso;
+      await enqueueAtomicWrite(paths.keysFile, keys);
+    }
+  }
 }
 
 export function getUsageSummaryForActor(actor: CallerActorContext): ExternalUsageSummaryPayload {
   const paths = getExternalStudioPaths();
   const logs = readJsonArraySync<StoredUsageLog>(paths.usageFile);
-  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile);
+  const keys = readJsonArraySync<StoredApiKeyRecord>(paths.keysFile).map(normalizeKeyRecord);
 
   const visibleLogs = actor.isOwner
     ? logs

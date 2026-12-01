@@ -1,4 +1,5 @@
 import type {
+  ExternalProviderFailureCategory,
   ExternalProviderId,
   ExternalProviderModelDescriptor,
   ExternalTtsSynthesisParams,
@@ -21,6 +22,8 @@ export interface ProviderTestResult {
   remotePlanSummary?: string | null;
   remoteQuotaRemaining?: number | null;
   remoteQuotaLimit?: number | null;
+  remoteQuotaResetAt?: string | null;
+  failureCategory?: ExternalProviderFailureCategory;
 }
 
 export interface ProviderSynthesisOutput {

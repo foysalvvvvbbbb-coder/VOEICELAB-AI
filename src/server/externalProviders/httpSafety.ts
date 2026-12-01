@@ -1,20 +1,69 @@
+import type { ExternalProviderFailureCategory } from '../../types/externalStudio.ts';
+
+export interface ExternalProviderErrorMeta {
+  httpStatus?: number;
+  providerCode?: string;
+  failureCategory?: ExternalProviderFailureCategory;
+  retryAfterSec?: number;
+  isUncertainOutcome?: boolean;
+}
+
+export function isCategoryFailoverEligible(category: ExternalProviderFailureCategory): boolean {
+  return (
+    category === 'quota_exceeded' ||
+    category === 'rate_limit' ||
+    category === 'invalid_credential' ||
+    category === 'account_restricted'
+  );
+}
+
 export class ExternalProviderApiError extends Error {
   public readonly statusCode: number;
   public readonly code: string;
   public readonly providerId: string;
+  public readonly httpStatus?: number;
+  public readonly providerCode?: string;
+  public readonly failureCategory: ExternalProviderFailureCategory;
+  public readonly retryAfterSec?: number;
+  public readonly isFailoverEligible: boolean;
+  public readonly isUncertainOutcome: boolean;
 
-  constructor(providerId: string, statusCode: number, code: string, message: string) {
+  constructor(
+    providerId: string,
+    statusCode: number,
+    code: string,
+    message: string,
+    meta?: ExternalProviderErrorMeta
+  ) {
     super(message);
     this.name = 'ExternalProviderApiError';
     this.providerId = providerId;
     this.statusCode = statusCode;
     this.code = code;
+    this.httpStatus = meta?.httpStatus;
+    this.providerCode = meta?.providerCode;
+    this.failureCategory =
+      meta?.failureCategory ||
+      (code === 'PROVIDER_RATE_OR_QUOTA_LIMIT' || statusCode === 429
+        ? 'rate_limit'
+        : code === 'INVALID_PROVIDER_CREDENTIALS' || statusCode === 401
+        ? 'invalid_credential'
+        : code === 'PROVIDER_TIMEOUT' || code === 'PROVIDER_NETWORK_ERROR'
+        ? 'network_or_timeout'
+        : statusCode >= 500
+        ? 'server_error'
+        : 'bad_request_content');
+    this.retryAfterSec = meta?.retryAfterSec;
+    this.isUncertainOutcome = Boolean(meta?.isUncertainOutcome);
+    this.isFailoverEligible =
+      !this.isUncertainOutcome && isCategoryFailoverEligible(this.failureCategory);
   }
 }
 
 export function sanitizeProviderErrorText(raw: string): string {
   return String(raw || '')
     .replace(/sk-[a-zA-Z0-9_-]{8,}/g, 'sk-[REDACTED]')
+    .replace(/xi-api-key['":\s=]+[a-zA-Z0-9_-]{6,}/gi, 'xi-api-key:[REDACTED]')
     .replace(/Bearer\s+[a-zA-Z0-9._-]{8,}/gi, 'Bearer [REDACTED]')
     .replace(/\s+/g, ' ')
     .trim()
@@ -28,7 +77,8 @@ export function assertValidAwsRegion(region: string, providerId: string): string
       providerId,
       400,
       'INVALID_REGION',
-      'Invalid AWS region format. Example: us-east-1 or ap-south-1.'
+      'Invalid AWS region format. Example: us-east-1 or ap-south-1.',
+      { failureCategory: 'invalid_credential' }
     );
   }
   return clean;
@@ -41,7 +91,8 @@ export function assertValidAzureRegion(region: string, providerId: string): stri
       providerId,
       400,
       'INVALID_REGION',
-      'Invalid Azure region format. Example: southeastasia or eastus.'
+      'Invalid Azure region format. Example: southeastasia or eastus.',
+      { failureCategory: 'invalid_credential' }
     );
   }
   return clean;
@@ -91,6 +142,8 @@ export async function providerFetch(
   const timeoutMs = init.timeoutMs ?? 60_000;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const method = String(init.method || 'GET').toUpperCase();
+  const isMutatingCall = method === 'POST' || method === 'PUT' || method === 'PATCH';
 
   try {
     const { timeoutMs: _ignored, ...fetchInit } = init;
@@ -106,18 +159,118 @@ export async function providerFetch(
         providerId,
         504,
         'PROVIDER_TIMEOUT',
-        `${providerId} request timed out after ${Math.round(timeoutMs / 1000)}s.`
+        `${providerId} request timed out after ${Math.round(timeoutMs / 1000)}s.`,
+        {
+          failureCategory: 'network_or_timeout',
+          isUncertainOutcome: isMutatingCall
+        }
       );
     }
     throw new ExternalProviderApiError(
       providerId,
       502,
       'PROVIDER_NETWORK_ERROR',
-      sanitizeProviderErrorText(err?.message || `Network error connecting to ${providerId}.`)
+      sanitizeProviderErrorText(err?.message || `Network error connecting to ${providerId}.`),
+      {
+        failureCategory: 'network_or_timeout',
+        isUncertainOutcome: isMutatingCall
+      }
     );
   } finally {
     clearTimeout(timer);
   }
+}
+
+function classifyProviderStatusAndBody(
+  status: number,
+  providerCodeRaw: string,
+  detailMsgRaw: string
+): {
+  code: string;
+  statusCode: number;
+  category: ExternalProviderFailureCategory;
+} {
+  const combined = `${providerCodeRaw} ${detailMsgRaw}`.toLowerCase();
+
+  // 1. Account / Plan Quota & Credit Exhaustion (across ElevenLabs, OpenAI, Fish Audio, Azure, Polly, Google, etc.)
+  if (
+    status === 402 ||
+    /quota_exceeded|insufficient_quota|billing_hard_limit|character_limit|exceeded.*quota|credit.*limit|out_of_credits|insufficient_credits|insufficient_balance|wallet.*empty|free_users_not_allowed|payment_required/.test(
+      combined
+    )
+  ) {
+    return {
+      code: 'PROVIDER_QUOTA_EXHAUSTED',
+      statusCode: 429,
+      category: 'quota_exceeded'
+    };
+  }
+
+  // 2. Rate Limit / Throttling (HTTP 429 or AWS ThrottlingException / LimitExceededException / RESOURCE_EXHAUSTED)
+  if (
+    status === 429 ||
+    /rate_limit|too_many_requests|too_many_concurrent_requests|throttling|limitexceeded|resource_exhausted/.test(
+      combined
+    )
+  ) {
+    return {
+      code: 'PROVIDER_RATE_OR_QUOTA_LIMIT',
+      statusCode: 429,
+      category: 'rate_limit'
+    };
+  }
+
+  // 3. Invalid / Expired / Revoked Credentials (401 or AWS InvalidSignature/UnrecognizedClient/API_KEY_INVALID)
+  if (
+    status === 401 ||
+    /invalid_api_key|api_key_invalid|unrecognizedclient|invalidsignature|expiredtoken|unauthorized|authentication_failed|invalid.*token|invalid.*key|revoked/.test(
+      combined
+    )
+  ) {
+    return {
+      code: 'INVALID_PROVIDER_CREDENTIALS',
+      statusCode: 401,
+      category: 'invalid_credential'
+    };
+  }
+
+  // 4. Account Restriction / Permission Denied (403)
+  if (
+    status === 403 ||
+    /account_suspended|account_disabled|detected_unusual_activity|accessdenied|permission_denied|forbidden/.test(
+      combined
+    )
+  ) {
+    return {
+      code: 'PROVIDER_ACCOUNT_RESTRICTED',
+      statusCode: 403,
+      category: 'account_restricted'
+    };
+  }
+
+  // 5. Upstream Server Errors (5xx -> NEVER blindly failover on synthesis!)
+  if (status >= 500) {
+    return {
+      code: 'PROVIDER_UPSTREAM_SERVER_ERROR',
+      statusCode: 502,
+      category: 'server_error'
+    };
+  }
+
+  // 6. Resource Not Found or Content Validation Error (e.g., invalid voice_id or bad text -> do NOT failover)
+  if (status === 404) {
+    return {
+      code: 'PROVIDER_RESOURCE_NOT_FOUND',
+      statusCode: 404,
+      category: 'bad_request_content'
+    };
+  }
+
+  return {
+    code: 'PROVIDER_API_ERROR',
+    statusCode: status >= 400 && status < 500 ? 400 : 502,
+    category: 'bad_request_content'
+  };
 }
 
 export async function extractProviderHttpError(
@@ -127,8 +280,17 @@ export async function extractProviderHttpError(
 ): Promise<ExternalProviderApiError> {
   const rawBody = await res.text().catch(() => '');
   let detailMsg = '';
+  let providerCode = '';
   try {
     const parsed = JSON.parse(rawBody);
+    providerCode = String(
+      parsed?.detail?.status ||
+        parsed?.error?.code ||
+        parsed?.error?.status ||
+        parsed?.code ||
+        parsed?.__type ||
+        ''
+    ).trim();
     detailMsg =
       parsed?.detail?.message ||
       parsed?.detail?.status ||
@@ -139,37 +301,46 @@ export async function extractProviderHttpError(
   } catch {
     detailMsg = rawBody;
   }
-  const cleanDetail = sanitizeProviderErrorText(detailMsg);
 
-  if (res.status === 401 || res.status === 403) {
-    return new ExternalProviderApiError(
-      providerId,
-      401,
-      'INVALID_PROVIDER_CREDENTIALS',
-      cleanDetail || `${providerId} rejected the API credentials (HTTP ${res.status}).`
-    );
+  const headerType = res.headers.get('x-amzn-errortype') || '';
+  if (!providerCode && headerType) {
+    providerCode = headerType.split(':')[0].trim();
   }
-  if (res.status === 429) {
-    return new ExternalProviderApiError(
-      providerId,
-      429,
-      'PROVIDER_RATE_OR_QUOTA_LIMIT',
-      cleanDetail || `${providerId} quota or rate limit exceeded (HTTP 429).`
-    );
-  }
-  if (res.status === 404) {
-    return new ExternalProviderApiError(
-      providerId,
-      404,
-      'PROVIDER_RESOURCE_NOT_FOUND',
-      cleanDetail || `${providerId} resource not found during ${fallbackAction}.`
-    );
-  }
-  const mappedStatus = res.status >= 400 && res.status < 500 ? 400 : 502;
+
+  const retryAfterHeader = res.headers.get('retry-after');
+  const retryAfterParsed = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+  const retryAfterSec =
+    Number.isFinite(retryAfterParsed) && retryAfterParsed > 0
+      ? Math.min(3600, Math.round(retryAfterParsed))
+      : undefined;
+
+  const cleanDetail = sanitizeProviderErrorText(detailMsg);
+  const classified = classifyProviderStatusAndBody(res.status, providerCode, cleanDetail);
+
+  const fallbackMessage =
+    classified.category === 'quota_exceeded'
+      ? `${providerId} quota or credits exhausted (HTTP ${res.status}).`
+      : classified.category === 'rate_limit'
+      ? `${providerId} rate limit exceeded (HTTP ${res.status}).`
+      : classified.category === 'invalid_credential'
+      ? `${providerId} rejected the API credentials (HTTP ${res.status}).`
+      : classified.category === 'account_restricted'
+      ? `${providerId} account or key permission restricted (HTTP ${res.status}).`
+      : classified.category === 'server_error'
+      ? `${providerId} upstream server error (HTTP ${res.status}).`
+      : `${providerId} failed during ${fallbackAction} (HTTP ${res.status}).`;
+
   return new ExternalProviderApiError(
     providerId,
-    mappedStatus,
-    'PROVIDER_API_ERROR',
-    cleanDetail || `${providerId} failed during ${fallbackAction} (HTTP ${res.status}).`
+    classified.statusCode,
+    classified.code,
+    cleanDetail || fallbackMessage,
+    {
+      httpStatus: res.status,
+      providerCode: providerCode || undefined,
+      failureCategory: classified.category,
+      retryAfterSec,
+      isUncertainOutcome: classified.category === 'server_error'
+    }
   );
 }
