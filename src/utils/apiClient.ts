@@ -125,7 +125,8 @@ export function buildAuthenticatedMediaUrl(rawUrl: string | undefined | null, do
       tok &&
       (parsed.pathname.startsWith('/api/audio/') ||
         parsed.pathname.startsWith('/api/voices/') ||
-        parsed.pathname.startsWith('/api/tts/'))
+        parsed.pathname.startsWith('/api/tts/') ||
+        parsed.pathname.startsWith('/api/external-studio/'))
     ) {
       parsed.searchParams.set('st', tok);
     }

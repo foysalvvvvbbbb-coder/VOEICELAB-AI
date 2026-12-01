@@ -66,6 +66,7 @@ import {
   loadOrInitPronunciationKnowledgeBase,
   runBengaliPronunciationBenchmarkEvaluation
 } from './src/server/bengaliPronunciationQa.ts';
+import { createExternalStudioRouter } from './src/server/externalStudioRoutes.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -8347,6 +8348,24 @@ async function startServer() {
       });
     }
   });
+
+  // Isolated External Voice Studio module routes (strictly separate from built-in VoiceLab pipelines)
+  app.use(
+    '/api/external-studio',
+    createExternalStudioRouter({
+      requireAuthenticatedSession,
+      resolveCallerActor: async (req) => {
+        const fbIdentity = await extractVerifiedFirebaseIdentity(req);
+        const sess = (req as any).voicelabSession as VerifiedSessionState | undefined;
+        return {
+          uid: fbIdentity?.uid || null,
+          email: fbIdentity?.email || null,
+          isOwner: fbIdentity?.role === 'owner',
+          sessionId: sess?.valid && sess.sessionId ? sess.sessionId : null
+        };
+      }
+    })
+  );
 
   // Strict JSON 404 barrier for any unmatched /api/* route so Vite/SPA fallback never returns index.html
   app.all('/api/*', (req, res) => {

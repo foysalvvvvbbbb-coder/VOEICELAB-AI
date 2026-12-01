@@ -19,7 +19,8 @@ import {
   LogOut,
   Coins,
   Loader2,
-  Volume2
+  Volume2,
+  Layers
 } from 'lucide-react';
 import {
   VoiceCloningWorkspace,
@@ -29,6 +30,7 @@ import { TextToSpeechWorkspace } from './components/TextToSpeechWorkspace';
 import { SrtGeneratorWorkspace } from './components/SrtGeneratorWorkspace';
 import { ArchitectureAndQaView } from './components/ArchitectureAndQaView';
 import { AdminOwnershipPanel } from './components/AdminOwnershipPanel';
+import { ExternalVoiceStudioWorkspace } from './components/ExternalVoiceStudioWorkspace';
 import { UpgradeAccessModal } from './components/UpgradeAccessModal';
 import { FloatingActivityBar } from './components/FloatingActivityBar';
 import {
@@ -54,6 +56,7 @@ export type ActiveScreen =
   | 'text-to-speech'
   | 'voice-cloning'
   | 'srt-generator'
+  | 'external-voice-studio'
   | 'architecture-qa'
   | 'admin-panel';
 
@@ -79,6 +82,7 @@ const RESTORABLE_SCREENS: ActiveScreen[] = [
   'text-to-speech',
   'voice-cloning',
   'srt-generator',
+  'external-voice-studio',
   'architecture-qa'
 ];
 
@@ -513,6 +517,19 @@ function AppContent() {
               <span>Audio to SRT</span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => setActiveScreen('external-voice-studio')}
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                activeScreen === 'external-voice-studio'
+                  ? 'bg-[#19352A] text-[#F4F8F5] border border-[#16A36A]/50 shadow-sm'
+                  : 'text-[#A2B5AA] hover:bg-[#12231D] hover:text-[#F4F8F5]'
+              }`}
+            >
+              <Layers className="w-4 h-4 text-[#42D9A0] shrink-0" />
+              <span>External Voice Studio</span>
+            </button>
+
             {/* Secondary Technical & Governance Section */}
             <div className="pt-3 mt-3 border-t border-[#19352A]/80 space-y-1">
               <button
@@ -681,6 +698,17 @@ function AppContent() {
               </button>
               <button
                 type="button"
+                onClick={() => setActiveScreen('external-voice-studio')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  activeScreen === 'external-voice-studio'
+                    ? 'bg-[#19352A] text-[#42D9A0]'
+                    : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
+                }`}
+              >
+                External Studio
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveScreen('architecture-qa')}
                 className={`px-2 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   activeScreen === 'architecture-qa'
@@ -718,6 +746,8 @@ function AppContent() {
                   ? 'Voice Cloning Studio'
                   : activeScreen === 'srt-generator'
                   ? 'Universal Audio to SRT'
+                  : activeScreen === 'external-voice-studio'
+                  ? 'External Voice Studio'
                   : activeScreen === 'admin-panel' && isOwner
                   ? 'Admin Panel'
                   : 'Architecture & QA'}
@@ -1329,6 +1359,8 @@ function AppContent() {
                 }
               />
             ))}
+
+          {activeScreen === 'external-voice-studio' && <ExternalVoiceStudioWorkspace />}
 
           {activeScreen === 'architecture-qa' && <ArchitectureAndQaView />}
 
