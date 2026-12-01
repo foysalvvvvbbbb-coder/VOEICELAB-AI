@@ -47,7 +47,8 @@ import type {
   ProductionScene,
   ProductionStudioUserSettings,
   ProductionSubtitleConfig,
-  ProductionTimeline
+  ProductionTimeline,
+  ProductionVersionComparisonReport
 } from '../types/productionStudio';
 import {
   ensureSessionInitialized,
@@ -59,6 +60,7 @@ import { ProductionAiBridge } from './ProductionAiBridge';
 import { DeveloperModeWorkspace } from './devMode/DeveloperModeWorkspace';
 import { ProductionAssetManager } from './ProductionAssetManager';
 import { ProductionCodeEditor } from './ProductionCodeEditor';
+import { ProductionLiveWorkspace, abbreviateProjectId } from './ProductionLiveWorkspace';
 import { ProductionPreviewPlayer } from './ProductionPreviewPlayer';
 import { ProductionVisualEditor } from './ProductionVisualEditor';
 import { RenderCenterPanel } from './phase6/RenderCenterPanel';
@@ -73,6 +75,7 @@ const MODULE_NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Dashboard', phase: 'Phase 1', icon: LayoutDashboard },
   { id: 'my-projects', label: 'My Projects', phase: 'Phase 1', icon: FolderKanban },
+  { id: 'live-production', label: 'Live AI Production', phase: '12-Stage', icon: Activity },
   { id: 'video-studio', label: 'Video Studio', phase: 'Phase 1-2', icon: Clapperboard },
   { id: 'code-editor', label: 'Code Editor', phase: 'Phase 1-5', icon: Code2 },
   { id: 'visual-editor', label: 'Visual Editor', phase: 'Phase 3', icon: Paintbrush },
@@ -181,6 +184,10 @@ export const ProductionStudioWorkspace: React.FC = () => {
   const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [copiedProjectId, setCopiedProjectId] = useState<string | null>(null);
+  const [comparisonReport, setComparisonReport] =
+    useState<ProductionVersionComparisonReport | null>(null);
+  const [loadingComparisonId, setLoadingComparisonId] = useState<string | null>(null);
 
   // Create Project Form
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -235,6 +242,42 @@ export const ProductionStudioWorkspace: React.FC = () => {
   const showToast = useCallback((type: 'ok' | 'error', text: string) => {
     setStatusNotice({ type, text });
   }, []);
+
+  const handleCopyProjectId = useCallback(
+    async (projectId: string) => {
+      try {
+        await navigator.clipboard.writeText(projectId);
+        setCopiedProjectId(projectId);
+        window.setTimeout(() => {
+          setCopiedProjectId((prev) => (prev === projectId ? null : prev));
+        }, 1800);
+        showToast('ok', `Copied full Project ID: ${projectId}`);
+      } catch {
+        showToast('error', 'Failed to copy Project ID to clipboard.');
+      }
+    },
+    [showToast]
+  );
+
+  const handleCompareVersion = useCallback(
+    async (versionId: string) => {
+      if (!activeProject) return;
+      setLoadingComparisonId(versionId);
+      try {
+        const res = await fetchApiJson<{ comparison: ProductionVersionComparisonReport }>(
+          `/api/production-studio/projects/${encodeURIComponent(
+            activeProject.projectId
+          )}/versions/${encodeURIComponent(versionId)}/compare`
+        );
+        setComparisonReport(res.comparison);
+      } catch (err: any) {
+        showToast('error', err?.message || 'Version comparison failed.');
+      } finally {
+        setLoadingComparisonId(null);
+      }
+    },
+    [activeProject, showToast]
+  );
 
   const syncDraftFromProject = useCallback((proj: ProductionProject | null) => {
     if (!proj) {
@@ -1161,6 +1204,32 @@ export const ProductionStudioWorkspace: React.FC = () => {
                 Free Code-to-Video Preview, Visual Canvas, Asset Library &amp; VoiceLab Integration
                 {activeProject ? ` · Active: ${activeProject.name} (v${activeProject.currentVersionNumber})` : ''}
               </p>
+              {activeProject && (
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#A2B5AA]">
+                  <span>Project ID:</span>
+                  <code className="rounded bg-[#0B1512] px-2 py-0.5 font-mono text-emerald-300 border border-[#19352A] select-all">
+                    {activeProject.projectId}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyProjectId(activeProject.projectId)}
+                    className="inline-flex items-center gap-1 rounded bg-[#19352A] hover:bg-[#16A36A]/40 px-2 py-0.5 text-[11px] font-semibold text-[#42D9A0] border border-[#16A36A]/40 cursor-pointer"
+                    title="Copy Full Project ID"
+                  >
+                    {copiedProjectId === activeProject.projectId ? (
+                      <>
+                        <Check className="w-3 h-3" />
+                        <span>Copied!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>Copy ID</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1449,22 +1518,57 @@ export const ProductionStudioWorkspace: React.FC = () => {
                     {projects.slice(0, 5).map((p) => (
                       <div
                         key={p.projectId}
-                        className="py-2.5 flex items-center justify-between gap-3 text-xs"
+                        className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
                       >
                         <div className="min-w-0">
-                          <div className="font-semibold text-[#F4F8F5] truncate">{p.name}</div>
+                          <div className="font-semibold text-[#F4F8F5] truncate flex items-center gap-2">
+                            <span>{p.name}</span>
+                            <code
+                              className="rounded bg-[#0B1512] px-1.5 py-0.5 font-mono text-[10px] text-[#42D9A0] border border-[#19352A]"
+                              title={p.projectId}
+                            >
+                              {abbreviateProjectId(p.projectId)}
+                            </code>
+                          </div>
                           <div className="text-[11px] text-[#A2B5AA] font-mono tabular-nums truncate">
                             {p.aspectRatio} · {p.fps}fps · {p.sceneCount} scenes · v{p.currentVersionNumber} ·{' '}
                             {formatDateTime(p.updatedAt)}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenProject(p.projectId, 'video-studio')}
-                          className="px-3 py-1.5 rounded-lg bg-[#19352A] hover:bg-[#16A36A] text-xs font-semibold text-[#F4F8F5] whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Open
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyProjectId(p.projectId)}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-[11px] font-medium text-[#42D9A0] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                            title={`Copy full Project ID (${p.projectId})`}
+                          >
+                            {copiedProjectId === p.projectId ? (
+                              <>
+                                <Check className="w-3 h-3" />
+                                <span>Copied!</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Copy ID</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenProject(p.projectId, 'live-production')}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#19352A] hover:bg-[#16A36A] text-xs font-semibold text-[#42D9A0] hover:text-[#F4F8F5] whitespace-nowrap cursor-pointer"
+                          >
+                            Live AI
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenProject(p.projectId, 'video-studio')}
+                            className="px-3 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] whitespace-nowrap cursor-pointer"
+                          >
+                            Open Project
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -1744,6 +1848,12 @@ export const ProductionStudioWorkspace: React.FC = () => {
                               <span className="text-[11px] font-mono tabular-nums text-[#42D9A0]">
                                 v{proj.currentVersionNumber}
                               </span>
+                              <code
+                                className="rounded bg-[#0B1512] px-2 py-0.5 font-mono text-[11px] text-emerald-300 border border-[#19352A]"
+                                title={`Full Project ID: ${proj.projectId}`}
+                              >
+                                ID: {abbreviateProjectId(proj.projectId)}
+                              </code>
                               {isActive && (
                                 <span className="text-[10px] font-semibold uppercase text-[#42D9A0]">
                                   Open
@@ -1769,14 +1879,32 @@ export const ProductionStudioWorkspace: React.FC = () => {
                             onClick={() => void handleOpenProject(proj.projectId, 'video-studio')}
                             className="px-3 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] whitespace-nowrap cursor-pointer"
                           >
-                            Open
+                            Open Project
                           </button>
                           <button
                             type="button"
-                            onClick={() => void handleOpenProject(proj.projectId, 'code-editor')}
-                            className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-medium text-[#F4F8F5] whitespace-nowrap cursor-pointer"
+                            onClick={() => void handleOpenProject(proj.projectId, 'live-production')}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#19352A] hover:bg-[#16A36A]/40 border border-[#16A36A]/40 text-xs font-semibold text-[#42D9A0] whitespace-nowrap cursor-pointer"
                           >
-                            Edit Code
+                            Live Production
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyProjectId(proj.projectId)}
+                            title={`Copy Full Project ID (${proj.projectId})`}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-medium text-[#42D9A0] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          >
+                            {copiedProjectId === proj.projectId ? (
+                              <>
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Copied!</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Copy Project ID</span>
+                              </>
+                            )}
                           </button>
                           <button
                             type="button"
@@ -1785,17 +1913,19 @@ export const ProductionStudioWorkspace: React.FC = () => {
                               setRenameDraft(proj.name);
                             }}
                             title="Rename project"
-                            className="p-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer"
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs text-[#A2B5AA] hover:text-[#F4F8F5] inline-flex items-center gap-1 cursor-pointer"
                           >
                             <Pencil className="w-3.5 h-3.5" />
+                            <span>Rename</span>
                           </button>
                           <button
                             type="button"
                             onClick={() => void handleDuplicateProject(proj.projectId)}
                             title="Duplicate project"
-                            className="p-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-[#A2B5AA] hover:text-[#F4F8F5] cursor-pointer"
+                            className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs text-[#A2B5AA] hover:text-[#F4F8F5] inline-flex items-center gap-1 cursor-pointer"
                           >
                             <Copy className="w-3.5 h-3.5" />
+                            <span>Duplicate</span>
                           </button>
                           <button
                             type="button"
@@ -1848,6 +1978,32 @@ export const ProductionStudioWorkspace: React.FC = () => {
                 )}
               </div>
             </div>
+          )}
+
+          {/* 2B. LIVE AI PRODUCTION WORKSPACE (12-STAGE AUTONOMOUS PIPELINE & SELECTIVE REVISION) */}
+          {activeSection === 'live-production' && (
+            <ActiveProjectGate
+              activeProject={activeProject}
+              loading={loadingProject}
+              onGoToProjects={() => setActiveSection('my-projects')}
+            >
+              {activeProject && (
+                <ProductionLiveWorkspace
+                  project={activeProject}
+                  projectsList={projects}
+                  onProjectUpdated={(nextProj) => {
+                    setActiveProject(nextProj);
+                    syncDraftFromProject(nextProj);
+                    void loadWorkspaceData();
+                  }}
+                  onSelectProjectById={async (pid) => {
+                    await handleOpenProject(pid, 'live-production');
+                  }}
+                  onOpenVisualEditor={() => setActiveSection('visual-editor')}
+                  onNotify={(msg, isErr) => showToast(isErr ? 'error' : 'ok', msg)}
+                />
+              )}
+            </ActiveProjectGate>
           )}
 
           {/* 3. VIDEO STUDIO (PHASE 2 REAL-TIME SANDBOXED PREVIEW & TIMELINE PLAYER) */}
@@ -2119,46 +2275,194 @@ export const ProductionStudioWorkspace: React.FC = () => {
               onGoToProjects={() => setActiveSection('my-projects')}
             >
               {activeProject && (
-                <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h2 className="text-sm font-bold text-[#F4F8F5]">
-                        Version Snapshots ({activeProject.versions.length})
-                      </h2>
-                      <p className="text-xs text-[#A2B5AA]">
-                        Restore any previous saved project state. Rendered video downloads will also appear here in Phase 5–6.
-                      </p>
-                    </div>
-                  </div>
+                <div className="space-y-4">
+                  {/* Exported Final Videos Catalog */}
+                  {Array.isArray(activeProject.exportedVideos) &&
+                    activeProject.exportedVideos.length > 0 && (
+                      <div className="bg-[#12231D] border border-emerald-500/30 rounded-2xl p-4 sm:p-5 space-y-3">
+                        <div>
+                          <h2 className="text-sm font-bold text-[#F4F8F5]">
+                            Exported Final Videos ({activeProject.exportedVideos.length})
+                          </h2>
+                          <p className="text-xs text-[#A2B5AA]">
+                            Final MP4/WebM renders linked permanently to Project ID{' '}
+                            <code className="font-mono text-emerald-300">
+                              {activeProject.projectId}
+                            </code>
+                          </p>
+                        </div>
+                        <div className="divide-y divide-[#19352A]">
+                          {activeProject.exportedVideos.map((exp) => (
+                            <div
+                              key={exp.exportId}
+                              className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                            >
+                              <div>
+                                <div className="font-semibold text-[#F4F8F5]">
+                                  {exp.format.toUpperCase()} · {exp.width}×{exp.height} @ {exp.fps}fps
+                                  (v{exp.versionNumber})
+                                </div>
+                                <div className="text-[11px] text-[#A2B5AA] font-mono">
+                                  Job: {exp.jobId} · {formatDurationMs(exp.durationMs)} ·{' '}
+                                  {Math.round((exp.sizeBytes || 0) / 1024)} KB ·{' '}
+                                  {formatDateTime(exp.createdAt)}
+                                </div>
+                              </div>
+                              <a
+                                href={exp.downloadUrl}
+                                download
+                                className="px-3 py-1.5 rounded-lg bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] inline-flex items-center gap-1.5"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>Download Video</span>
+                              </a>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
-                  <div className="divide-y divide-[#19352A]">
-                    {activeProject.versions.map((ver) => (
-                      <div
-                        key={ver.versionId}
-                        className="py-2.5 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-semibold text-[#F4F8F5] flex items-center gap-2">
-                            <span className="font-mono tabular-nums text-[#42D9A0]">
-                              v{ver.versionNumber}
-                            </span>
-                            <span className="truncate">{ver.message}</span>
-                          </div>
-                          <div className="text-[11px] text-[#A2B5AA] font-mono tabular-nums">
-                            {formatDateTime(ver.createdAt)}
-                          </div>
+                  {/* Version Comparison Report Panel */}
+                  {comparisonReport && (
+                    <div className="bg-[#12231D] border border-[#16A36A]/50 rounded-2xl p-4 sm:p-5 space-y-3 text-xs">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <h3 className="text-sm font-bold text-[#42D9A0]">
+                            Version Comparison: v{comparisonReport.fromVersionNumber} vs Current v
+                            {comparisonReport.toVersionNumber}
+                          </h3>
+                          <p className="text-[11px] text-[#A2B5AA]">
+                            Comparing &ldquo;{comparisonReport.fromMessage}&rdquo; against active
+                            workspace
+                          </p>
                         </div>
                         <button
                           type="button"
-                          disabled={savingProject}
-                          onClick={() => void handleRestoreVersion(ver.versionId)}
-                          className="px-3 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-medium text-[#F4F8F5] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                          onClick={() => setComparisonReport(null)}
+                          className="p-1 rounded bg-[#0B1512] text-[#A2B5AA] hover:text-[#F4F8F5]"
                         >
-                          <RotateCcw className="w-3.5 h-3.5 text-[#42D9A0]" />
-                          <span>Restore</span>
+                          <X className="w-4 h-4" />
                         </button>
                       </div>
-                    ))}
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        <div className="rounded-lg bg-[#0B1512] p-2.5 border border-[#19352A]">
+                          <div className="text-[10px] text-[#A2B5AA]">Modified Scenes</div>
+                          <div className="text-sm font-bold text-amber-300">
+                            {comparisonReport.modifiedScenes.length}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#0B1512] p-2.5 border border-[#19352A]">
+                          <div className="text-[10px] text-[#A2B5AA]">Preserved Unchanged</div>
+                          <div className="text-sm font-bold text-emerald-300">
+                            {comparisonReport.preservedScenes.length}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#0B1512] p-2.5 border border-[#19352A]">
+                          <div className="text-[10px] text-[#A2B5AA]">Duration Delta</div>
+                          <div className="text-sm font-bold text-[#F4F8F5]">
+                            {comparisonReport.totalDurationDeltaMs >= 0 ? '+' : ''}
+                            {comparisonReport.totalDurationDeltaMs}ms
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#0B1512] p-2.5 border border-[#19352A]">
+                          <div className="text-[10px] text-[#A2B5AA]">Added / Removed</div>
+                          <div className="text-sm font-bold text-[#F4F8F5]">
+                            +{comparisonReport.addedScenes.length} / -
+                            {comparisonReport.removedScenes.length}
+                          </div>
+                        </div>
+                      </div>
+
+                      {comparisonReport.modifiedScenes.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="font-semibold text-[#F4F8F5]">Modified Scenes Detail:</div>
+                          {comparisonReport.modifiedScenes.map((ms) => (
+                            <div
+                              key={ms.sceneId}
+                              className="rounded bg-[#0B1512] p-2 border border-amber-500/30"
+                            >
+                              <span className="font-bold text-amber-300">{ms.title}</span> (
+                              {ms.sceneId}): {ms.changes.join(' · ')}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {comparisonReport.preservedScenes.length > 0 && (
+                        <div className="text-[#A2B5AA]">
+                          Preserved Unchanged Scenes:{' '}
+                          <span className="text-emerald-300">
+                            {comparisonReport.preservedScenes.map((s) => s.title).join(', ')}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Version Snapshots List */}
+                  <div className="bg-[#12231D] border border-[#19352A] rounded-2xl p-4 sm:p-5 space-y-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-sm font-bold text-[#F4F8F5]">
+                          Version Snapshots ({activeProject.versions.length})
+                        </h2>
+                        <p className="text-xs text-[#A2B5AA]">
+                          Compare any snapshot with the current workspace or restore a previous
+                          version cleanly.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="divide-y divide-[#19352A]">
+                      {activeProject.versions.map((ver) => (
+                        <div
+                          key={ver.versionId}
+                          className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[#F4F8F5] flex items-center gap-2">
+                              <span className="font-mono tabular-nums text-[#42D9A0]">
+                                v{ver.versionNumber}
+                              </span>
+                              {ver.category && (
+                                <span className="rounded bg-[#19352A] px-1.5 py-0.5 text-[10px] font-mono text-emerald-300">
+                                  {ver.category}
+                                </span>
+                              )}
+                              <span className="truncate">{ver.message}</span>
+                            </div>
+                            <div className="text-[11px] text-[#A2B5AA] font-mono tabular-nums">
+                              {formatDateTime(ver.createdAt)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={loadingComparisonId === ver.versionId}
+                              onClick={() => void handleCompareVersion(ver.versionId)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-medium text-[#42D9A0] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              {loadingComparisonId === ver.versionId ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Layers className="w-3.5 h-3.5" />
+                              )}
+                              <span>Compare</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingProject}
+                              onClick={() => void handleRestoreVersion(ver.versionId)}
+                              className="px-3 py-1.5 rounded-lg bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-medium text-[#F4F8F5] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 text-[#42D9A0]" />
+                              <span>Restore</span>
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 </div>
               )}

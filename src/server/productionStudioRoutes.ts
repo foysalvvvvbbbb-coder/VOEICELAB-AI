@@ -18,6 +18,7 @@ import { createProductionPhase6Router } from './phase6/phase6Routes.ts';
 import {
   acceptProjectRevisionForActor,
   buildProductionManifest,
+  compareProjectVersionForActor,
   createProductionProject,
   createProjectRevisionProposalForActor,
   deleteProductionProject,
@@ -50,6 +51,18 @@ import {
   updateProductionStudioSettings,
   validateProjectCodeForActor
 } from './productionStudioStore.ts';
+import {
+  applyInstructionToProductionRunForActor,
+  applySelectiveAiRevisionForActor,
+  cancelProductionRunForActor,
+  getProductionRunForActor,
+  listProductionRunsForProjectForActor,
+  pauseProductionRunForActor,
+  PRODUCTION_PIPELINE_STAGE_DEFS,
+  resumeProductionRunForActor,
+  retryFailedProductionStageForActor,
+  startProductionRunForActor
+} from './productionPipelineEngine.ts';
 import { validateProductionCodeBundle } from '../utils/productionAiInterpreter.ts';
 
 export interface ProductionStudioMiddlewareDeps {
@@ -320,6 +333,24 @@ export function createProductionStudioRouter(
           String(req.params.versionId || '').trim()
         );
         res.status(200).type('application/json').json({ project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get(
+    '/projects/:projectId/versions/:versionId/compare',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const comparison = compareProjectVersionForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          String(req.params.versionId || '').trim()
+        );
+        res.status(200).type('application/json').json({ comparison });
       } catch (err) {
         sendRouterError(res, err);
       }
@@ -875,6 +906,182 @@ export function createProductionStudioRouter(
           actor,
           String(req.params.projectId || '').trim(),
           String(req.params.revisionId || '').trim()
+        );
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 9. Autonomous AI Production Pipeline (12-Stage Live Workspace) & Selective Scene Revision
+  router.get('/production-stages', deps.requireAuthenticatedSession, (_req, res) => {
+    res.status(200).type('application/json').json({
+      stages: PRODUCTION_PIPELINE_STAGE_DEFS
+    });
+  });
+
+  router.get(
+    '/projects/:projectId/production-runs',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const runs = listProductionRunsForProjectForActor(
+          actor,
+          String(req.params.projectId || '').trim()
+        );
+        res.status(200).type('application/json').json({ runs });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/production-runs',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const body = req.body || {};
+        const result = await startProductionRunForActor({
+          actor,
+          projectId: String(req.params.projectId || '').trim(),
+          prompt: String(body.prompt || '').trim(),
+          targetSceneIds: Array.isArray(body.targetSceneIds) ? body.targetSceneIds : undefined,
+          preserveSceneIds: Array.isArray(body.preserveSceneIds) ? body.preserveSceneIds : undefined,
+          awaitCompletion: Boolean(body.awaitCompletion),
+          simulateFailStageId: body.simulateFailStageId
+        });
+        res.status(201).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get(
+    '/production-runs/:runId',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const run = getProductionRunForActor(actor, String(req.params.runId || '').trim());
+        const project = getProductionProjectForActor(actor, run.projectId);
+        res.status(200).type('application/json').json({ run, project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/production-runs/:runId/pause',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const run = await pauseProductionRunForActor(actor, String(req.params.runId || '').trim());
+        const project = getProductionProjectForActor(actor, run.projectId);
+        res.status(200).type('application/json').json({ run, project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/production-runs/:runId/resume',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const run = await resumeProductionRunForActor(
+          actor,
+          String(req.params.runId || '').trim(),
+          Boolean(req.body?.awaitCompletion)
+        );
+        const project = getProductionProjectForActor(actor, run.projectId);
+        res.status(200).type('application/json').json({ run, project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/production-runs/:runId/cancel',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const run = await cancelProductionRunForActor(actor, String(req.params.runId || '').trim());
+        const project = getProductionProjectForActor(actor, run.projectId);
+        res.status(200).type('application/json').json({ run, project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/production-runs/:runId/retry',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const run = await retryFailedProductionStageForActor(
+          actor,
+          String(req.params.runId || '').trim(),
+          Boolean(req.body?.awaitCompletion)
+        );
+        const project = getProductionProjectForActor(actor, run.projectId);
+        res.status(200).type('application/json').json({ run, project });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/production-runs/:runId/instruct',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const body = req.body || {};
+        const result = await applyInstructionToProductionRunForActor({
+          actor,
+          runId: String(req.params.runId || '').trim(),
+          instruction: String(body.instruction || '').trim(),
+          targetSceneIds: Array.isArray(body.targetSceneIds) ? body.targetSceneIds : undefined,
+          preserveSceneIds: Array.isArray(body.preserveSceneIds) ? body.preserveSceneIds : undefined,
+          awaitCompletion: Boolean(body.awaitCompletion)
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/ai-revise',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const body = req.body || {};
+        const result = await applySelectiveAiRevisionForActor(
+          actor,
+          String(req.params.projectId || '').trim(),
+          {
+            instruction: String(body.instruction || '').trim(),
+            targetSceneIds: Array.isArray(body.targetSceneIds) ? body.targetSceneIds : undefined,
+            preserveSceneIds: Array.isArray(body.preserveSceneIds) ? body.preserveSceneIds : undefined,
+            reRenderVideo: Boolean(body.reRenderVideo)
+          }
         );
         res.status(200).type('application/json').json(result);
       } catch (err) {

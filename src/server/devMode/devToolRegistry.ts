@@ -25,12 +25,24 @@ import { listWorkersForActor } from '../phase6/workerSecurityManager.ts';
 import {
   acceptProjectRevisionForActor,
   buildProductionManifest,
+  compareProjectVersionForActor,
   createProjectRevisionProposalForActor,
   getProductionProjectForActor,
   importVoiceLabTtsAudioIntoProject,
   listProjectAssetsForActor,
   updateProductionProject
 } from '../productionStudioStore.ts';
+import {
+  applyInstructionToProductionRunForActor,
+  applySelectiveAiRevisionForActor,
+  cancelProductionRunForActor,
+  getProductionRunForActor,
+  listProductionRunsForProjectForActor,
+  pauseProductionRunForActor,
+  resumeProductionRunForActor,
+  retryFailedProductionStageForActor,
+  startProductionRunForActor
+} from '../productionPipelineEngine.ts';
 import { listImportableVoiceLabAudioForActor } from '../productionVoiceLabAdapter.ts';
 import { invokeMcpServerTool } from './devMcpManager.ts';
 import {
@@ -1878,6 +1890,327 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
           scenesCount: manifest.project.scenes.length
         }
       };
+    }
+  },
+  // =========================================================================
+  // Project ID Binding, 12-Stage Autonomous Production Pipeline & Selective Revision Tools
+  // =========================================================================
+  {
+    name: 'studio_select_project_by_id',
+    canonicalName: 'project.select_by_id',
+    aliases: ['project.select_by_id'],
+    permissionTool: 'read_project',
+    requiresProject: false,
+    definition: {
+      name: 'studio_select_project_by_id',
+      description:
+        '[Capability: project.select_by_id] Verify a permanent Project ID and caller ownership, load the project metadata, scenes, script, timeline, and exported videos, and bind the Production Agent session to that exact projectId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: {
+            type: 'string',
+            description: 'Permanent Project ID (e.g. "ps_..."). If omitted, uses the active context projectId.'
+          }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      const targetId = String(args.projectId || ctx.projectId || '').trim();
+      if (!targetId) {
+        throw new Error('A valid permanent projectId is required.');
+      }
+      const p = getProductionProjectForActor(ctx.actor, targetId);
+      ctx.projectId = p.projectId;
+      const runs = listProductionRunsForProjectForActor(ctx.actor, p.projectId).slice(0, 5);
+      return {
+        result: {
+          boundProjectId: p.projectId,
+          name: p.name,
+          description: p.description,
+          currentVersionNumber: p.currentVersionNumber,
+          scenesCount: p.scenes.length,
+          scenes: p.scenes.map((s) => ({
+            sceneId: s.sceneId,
+            title: s.title,
+            order: s.order,
+            durationMs: s.durationMs,
+            backgroundColor: s.backgroundColor,
+            layerCount: s.layers.length
+          })),
+          totalDurationMs: p.timeline.totalDurationMs,
+          scriptSegmentsCount: p.script?.length || 0,
+          storyboardFramesCount: p.storyboard?.length || 0,
+          exportedVideosCount: p.exportedVideos?.length || 0,
+          recentProductionRuns: runs.map((r) => ({
+            runId: r.runId,
+            status: r.status,
+            overallProgressPercent: r.overallProgressPercent,
+            currentStageId: r.currentStageId,
+            exportedVideoUrl: r.exportedVideoUrl
+          }))
+        }
+      };
+    }
+  },
+  {
+    name: 'studio_start_production_pipeline',
+    canonicalName: 'production.start_pipeline',
+    aliases: ['production.start_pipeline'],
+    permissionTool: 'edit_scene',
+    requiresProject: false,
+    definition: {
+      name: 'studio_start_production_pipeline',
+      description:
+        '[Capability: production.start_pipeline] Start the 12-stage Autonomous AI Video Production Pipeline under a verified permanent Project ID (Project Initialization -> Creative Planning -> Script -> Storyboard -> Scenes -> Voice -> Visual Assets -> Animation -> Subtitles -> Timeline Assembly -> FFmpeg Rendering -> Final Export).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: {
+            type: 'string',
+            description: 'Target permanent Project ID (defaults to active context projectId).'
+          },
+          prompt: {
+            type: 'string',
+            description: 'Natural-language video production instruction in Bengali or English.'
+          },
+          targetSceneIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional specific sceneIds to generate/modify.'
+          },
+          preserveSceneIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional sceneIds that must remain 100% untouched.'
+          },
+          awaitCompletion: {
+            type: 'boolean',
+            description: 'If true, wait for all 12 stages including FFmpeg render to complete.'
+          }
+        },
+        required: ['prompt']
+      }
+    },
+    buildApprovalPreview: (args, ctx) => ({
+      summary: `Start 12-stage AI video production pipeline on project "${String(args.projectId || ctx.projectId || '')}"`
+    }),
+    handler: async (args, ctx) => {
+      const targetId = String(args.projectId || ctx.projectId || '').trim();
+      if (!targetId) {
+        throw new Error('A valid permanent projectId is required to start video production.');
+      }
+      const started = await startProductionRunForActor({
+        actor: ctx.actor,
+        projectId: targetId,
+        prompt: String(args.prompt || ''),
+        targetSceneIds: Array.isArray(args.targetSceneIds)
+          ? args.targetSceneIds.map((x) => String(x))
+          : undefined,
+        preserveSceneIds: Array.isArray(args.preserveSceneIds)
+          ? args.preserveSceneIds.map((x) => String(x))
+          : undefined,
+        awaitCompletion: Boolean(args.awaitCompletion)
+      });
+      return {
+        result: {
+          runId: started.run.runId,
+          projectId: started.project.projectId,
+          status: started.run.status,
+          overallProgressPercent: started.run.overallProgressPercent,
+          currentStageId: started.run.currentStageId,
+          currentTaskSummary: started.run.currentTaskSummary,
+          completedStages: started.run.completedStages,
+          pendingStages: started.run.pendingStages,
+          exportedVideoUrl: started.run.exportedVideoUrl
+        }
+      };
+    }
+  },
+  {
+    name: 'studio_control_production_pipeline',
+    canonicalName: 'production.control_pipeline',
+    aliases: ['production.control_pipeline'],
+    permissionTool: 'edit_scene',
+    requiresProject: false,
+    definition: {
+      name: 'studio_control_production_pipeline',
+      description:
+        '[Capability: production.control_pipeline] Inspect or control a live 12-stage video production run (status, pause, resume, cancel, retry-failed-stage, or send additional mid-run instruction).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          runId: {
+            type: 'string',
+            description: 'The production runId (e.g. "prun_...").'
+          },
+          action: {
+            type: 'string',
+            enum: ['status', 'pause', 'resume', 'cancel', 'retry', 'instruct'],
+            description: 'Control action to perform.'
+          },
+          instruction: {
+            type: 'string',
+            description: 'Required when action="instruct": additional natural-language instruction.'
+          },
+          awaitCompletion: {
+            type: 'boolean',
+            description: 'Optional flag to wait for completion when resuming or retrying.'
+          }
+        },
+        required: ['runId', 'action']
+      }
+    },
+    handler: async (args, ctx) => {
+      const runId = String(args.runId || '').trim();
+      const action = String(args.action || 'status').trim();
+      if (action === 'pause') {
+        const run = await pauseProductionRunForActor(ctx.actor, runId);
+        return { result: { run } };
+      }
+      if (action === 'resume') {
+        const run = await resumeProductionRunForActor(ctx.actor, runId, Boolean(args.awaitCompletion));
+        return { result: { run } };
+      }
+      if (action === 'cancel') {
+        const run = await cancelProductionRunForActor(ctx.actor, runId);
+        return { result: { run } };
+      }
+      if (action === 'retry') {
+        const run = await retryFailedProductionStageForActor(
+          ctx.actor,
+          runId,
+          Boolean(args.awaitCompletion)
+        );
+        return { result: { run } };
+      }
+      if (action === 'instruct') {
+        const out = await applyInstructionToProductionRunForActor({
+          actor: ctx.actor,
+          runId,
+          instruction: String(args.instruction || ''),
+          awaitCompletion: Boolean(args.awaitCompletion)
+        });
+        return {
+          result: {
+            run: out.run,
+            modifiedSceneIds: out.revisionResult.modifiedSceneIds,
+            preservedSceneIds: out.revisionResult.preservedSceneIds,
+            changesApplied: out.revisionResult.changesApplied,
+            summary: out.revisionResult.summary
+          }
+        };
+      }
+      const run = getProductionRunForActor(ctx.actor, runId);
+      return { result: { run } };
+    }
+  },
+  {
+    name: 'studio_selective_ai_revise',
+    canonicalName: 'project.selective_revise',
+    aliases: ['project.selective_revise'],
+    permissionTool: 'edit_scene',
+    requiresProject: false,
+    definition: {
+      name: 'studio_selective_ai_revise',
+      description:
+        '[Capability: project.selective_revise] Apply a natural-language selective AI revision (Bengali or English) to a project under its permanent Project ID. Modifies ONLY targeted scenes/subtitles/durations/animations while strictly preserving all other scenes and synchronizing the timeline & version history.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: {
+            type: 'string',
+            description: 'Target permanent Project ID (defaults to active context projectId).'
+          },
+          instruction: {
+            type: 'string',
+            description: 'Natural-language revision instruction (e.g. "প্রথম Scene পরিবর্তন করো, দ্বিতীয় Scene অপরিবর্তিত রাখো").'
+          },
+          targetSceneIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional explicit sceneIds to modify.'
+          },
+          preserveSceneIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional explicit sceneIds to keep untouched.'
+          },
+          reRenderVideo: {
+            type: 'boolean',
+            description: 'If true, trigger a fresh FFmpeg video render after applying the revision.'
+          }
+        },
+        required: ['instruction']
+      }
+    },
+    buildApprovalPreview: (args, ctx) => ({
+      summary: `Apply selective AI revision on project "${String(args.projectId || ctx.projectId || '')}": ${String(args.instruction || '').slice(0, 100)}`
+    }),
+    handler: async (args, ctx) => {
+      const targetId = String(args.projectId || ctx.projectId || '').trim();
+      if (!targetId) {
+        throw new Error('A valid permanent projectId is required for selective AI revision.');
+      }
+      const res = await applySelectiveAiRevisionForActor(ctx.actor, targetId, {
+        instruction: String(args.instruction || ''),
+        targetSceneIds: Array.isArray(args.targetSceneIds)
+          ? args.targetSceneIds.map((x) => String(x))
+          : undefined,
+        preserveSceneIds: Array.isArray(args.preserveSceneIds)
+          ? args.preserveSceneIds.map((x) => String(x))
+          : undefined,
+        reRenderVideo: Boolean(args.reRenderVideo)
+      });
+      return {
+        result: {
+          projectId: res.project.projectId,
+          versionNumber: res.versionNumber,
+          modifiedSceneIds: res.modifiedSceneIds,
+          preservedSceneIds: res.preservedSceneIds,
+          changesApplied: res.changesApplied,
+          renderJobId: res.renderJobId,
+          summary: res.summary
+        }
+      };
+    }
+  },
+  {
+    name: 'studio_compare_project_versions',
+    canonicalName: 'project.compare_versions',
+    aliases: ['project.compare_versions'],
+    permissionTool: 'read_project',
+    requiresProject: false,
+    definition: {
+      name: 'studio_compare_project_versions',
+      description:
+        '[Capability: project.compare_versions] Compare a saved project version snapshot against the current active project state (added, removed, modified, and preserved scenes, duration delta, subtitle cue delta).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: {
+            type: 'string',
+            description: 'Target permanent Project ID (defaults to active context projectId).'
+          },
+          versionId: {
+            type: 'string',
+            description: 'The versionId to compare against current workspace state.'
+          }
+        },
+        required: ['versionId']
+      }
+    },
+    handler: async (args, ctx) => {
+      const targetId = String(args.projectId || ctx.projectId || '').trim();
+      if (!targetId) {
+        throw new Error('A valid permanent projectId is required.');
+      }
+      const report = compareProjectVersionForActor(
+        ctx.actor,
+        targetId,
+        String(args.versionId || '').trim()
+      );
+      return { result: { comparison: report } };
     }
   }
 ];

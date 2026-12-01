@@ -31,8 +31,13 @@ import type {
   ProductionSvgGraphic,
   ProductionTimeline,
   ProductionTransition,
+  ProductionVersionComparisonReport,
   ProductionVersionSnapshot,
-  ProductionVersionSummary
+  ProductionVersionSummary,
+  ProductionScriptSegment,
+  ProductionStoryboardFrame,
+  ProductionPromptHistoryEntry,
+  ProductionExportedVideoRecord
 } from '../types/productionStudio.ts';
 import {
   applyRevisionPatchToProject,
@@ -220,6 +225,142 @@ export function isActorAuthorizedForProject(
     return project.ownerSessionId === actor.sessionId;
   }
   return false;
+}
+
+export function generateUniquePermanentProjectId(): string {
+  const paths = getProductionStudioPaths();
+  const indexList = readJsonSafe<Array<Record<string, unknown>>>(paths.indexFile, []);
+  const indexedIds = new Set(indexList.map((i) => String(i?.projectId || '')));
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const candidate = `ps_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const candidatePath = resolveSafeChild(paths.projectsDir, `${candidate}.json`);
+    if (candidatePath && !fs.existsSync(candidatePath) && !indexedIds.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `ps_${Date.now()}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+export function synchronizeProjectTimelineWithScenes(
+  scenes: ProductionScene[],
+  existingTimeline: ProductionTimeline,
+  dims?: { width: number; height: number; fps?: 24 | 30 | 60 }
+): ProductionTimeline {
+  const ordered = [...scenes].sort((a, b) => a.order - b.order);
+  let cursorMs = 0;
+  const videoClips = ordered.map((sc, idx) => {
+    const dur = Math.max(500, Math.round(sc.durationMs || 4000));
+    const clip = {
+      clipId: `clip_${sc.sceneId || idx}`,
+      sceneId: sc.sceneId,
+      label: sc.title || `Scene ${idx + 1}`,
+      startMs: cursorMs,
+      durationMs: dur
+    };
+    cursorMs += dur;
+    return clip;
+  });
+  const totalDurationMs = Math.max(1000, cursorMs);
+  const existingTracks = Array.isArray(existingTimeline?.tracks) ? existingTimeline.tracks : [];
+  const hasVideoTrack = existingTracks.some((tr) => tr.kind === 'video');
+  const nextTracks = hasVideoTrack
+    ? existingTracks.map((tr, idx) =>
+        tr.kind === 'video' && idx === existingTracks.findIndex((t) => t.kind === 'video')
+          ? { ...tr, clips: videoClips }
+          : tr
+      )
+    : [
+        {
+          trackId: 'track_video_main',
+          name: 'Video Scenes',
+          kind: 'video' as const,
+          muted: false,
+          locked: false,
+          clips: videoClips
+        },
+        ...existingTracks
+      ];
+
+  return {
+    fps: dims?.fps || existingTimeline?.fps || 30,
+    width: dims?.width || existingTimeline?.width || 1920,
+    height: dims?.height || existingTimeline?.height || 1080,
+    totalDurationMs,
+    tracks: nextTracks
+  };
+}
+
+export function ensureMigratedProjectSchema(
+  rawProject: ProductionProject,
+  fallbackIdFromFilename?: string
+): { project: ProductionProject; migrated: boolean } {
+  let migrated = false;
+  const project = { ...rawProject };
+
+  if (!project.projectId || !SAFE_ID_REGEX.test(project.projectId)) {
+    project.projectId =
+      fallbackIdFromFilename && SAFE_ID_REGEX.test(fallbackIdFromFilename)
+        ? fallbackIdFromFilename
+        : generateUniquePermanentProjectId();
+    migrated = true;
+  }
+  if (!Array.isArray(project.script)) {
+    let cursor = 0;
+    project.script = (Array.isArray(project.scenes) ? project.scenes : []).map((sc, idx) => {
+      const dur = Math.max(1000, sc.durationMs || 4000);
+      const textLayer = sc.layers?.find((l) => l.type === 'text' && l.props?.text);
+      const seg: ProductionScriptSegment = {
+        segmentId: `seg_${sc.sceneId || idx + 1}`,
+        sceneId: sc.sceneId,
+        order: idx,
+        title: sc.title || `Scene ${idx + 1}`,
+        narrationText: String(textLayer?.props?.text || sc.notes || sc.title || ''),
+        visualDirection: sc.notes || `Visual composition for ${sc.title}`,
+        startMs: cursor,
+        durationMs: dur,
+        language: /[\u0980-\u09FF]/.test(String(textLayer?.props?.text || sc.title || '')) ? 'bn' : 'en'
+      };
+      cursor += dur;
+      return seg;
+    });
+    migrated = true;
+  }
+  if (!Array.isArray(project.storyboard)) {
+    project.storyboard = (Array.isArray(project.scenes) ? project.scenes : []).map((sc, idx) => {
+      const textLayer = sc.layers?.find((l) => l.type === 'text' && l.props?.text);
+      return {
+        frameId: `sb_${sc.sceneId || idx + 1}`,
+        sceneId: sc.sceneId,
+        order: idx,
+        title: sc.title || `Scene ${idx + 1}`,
+        visualDescription: sc.notes || `Scene ${idx + 1} visual layout`,
+        headlineText: String(textLayer?.props?.text || sc.title || ''),
+        backgroundStyle: sc.backgroundColor || '#0B1512',
+        cameraMotion: 'smooth-drift',
+        durationMs: Math.max(1000, sc.durationMs || 4000)
+      };
+    });
+    migrated = true;
+  }
+  if (!Array.isArray(project.aiPrompts)) {
+    project.aiPrompts = project.aiMetadata?.promptSummary
+      ? [
+          {
+            promptId: `prm_init_${Date.now()}`,
+            prompt: project.aiMetadata.promptSummary,
+            kind: 'initial-production',
+            createdAt: project.createdAt || new Date().toISOString(),
+            summary: 'Initial project creation prompt'
+          }
+        ]
+      : [];
+    migrated = true;
+  }
+  if (!Array.isArray(project.exportedVideos)) {
+    project.exportedVideos = [];
+    migrated = true;
+  }
+  return { project, migrated };
 }
 
 function getActorSettingsKey(actor: CallerActorContext): string {
@@ -871,7 +1012,8 @@ async function saveVersionSnapshotFile(
   project: ProductionProject,
   versionNumber: number,
   message: string,
-  actorEmail: string | null
+  actorEmail: string | null,
+  category?: ProductionVersionSummary['category']
 ): Promise<ProductionVersionSummary> {
   const verDir = getProjectVersionsDir(project.projectId);
   if (!verDir) {
@@ -886,6 +1028,7 @@ async function saveVersionSnapshotFile(
     projectId: project.projectId,
     versionNumber,
     message: message.trim().slice(0, 160) || `Snapshot v${versionNumber}`,
+    category: category || 'manual-edit',
     createdAt,
     createdByEmail: actorEmail,
     snapshot: {
@@ -902,6 +1045,7 @@ async function saveVersionSnapshotFile(
     versionId,
     versionNumber,
     message: snapshotRecord.message,
+    category: snapshotRecord.category,
     createdAt,
     createdByEmail: actorEmail
   };
@@ -934,8 +1078,18 @@ export function listProductionProjectsForActor(actor: CallerActorContext): Produ
     if (!file.endsWith('.json') || file.endsWith('.tmp')) continue;
     const full = resolveSafeChild(paths.projectsDir, file);
     if (!full) continue;
-    const proj = readJsonSafe<ProductionProject | null>(full, null);
-    if (!proj || !proj.projectId) continue;
+    const rawProj = readJsonSafe<ProductionProject | null>(full, null);
+    if (!rawProj) continue;
+    const fallbackId = file.replace(/\.json$/i, '');
+    const { project: proj, migrated } = ensureMigratedProjectSchema(rawProj, fallbackId);
+    if (!proj.projectId) continue;
+    if (migrated) {
+      try {
+        fs.writeFileSync(full, JSON.stringify(proj, null, 2), 'utf8');
+      } catch {
+        // non-fatal
+      }
+    }
     if (!isActorAuthorizedForProject(proj, actor)) continue;
     summaries.push(summarizeProject(proj));
   }
@@ -955,8 +1109,12 @@ export function getProductionProjectForActor(
   if (!filePath || !fs.existsSync(filePath)) {
     throw new ProductionStudioError(404, 'PROJECT_NOT_FOUND', 'Production project not found.');
   }
-  const project = readJsonSafe<ProductionProject | null>(filePath, null);
-  if (!project || !project.projectId) {
+  const rawProject = readJsonSafe<ProductionProject | null>(filePath, null);
+  if (!rawProject) {
+    throw new ProductionStudioError(404, 'PROJECT_NOT_FOUND', 'Production project not found.');
+  }
+  const { project, migrated } = ensureMigratedProjectSchema(rawProject, projectId);
+  if (!project.projectId) {
     throw new ProductionStudioError(404, 'PROJECT_NOT_FOUND', 'Production project not found.');
   }
   if (!isActorAuthorizedForProject(project, actor)) {
@@ -965,6 +1123,13 @@ export function getProductionProjectForActor(
       'PROJECT_FORBIDDEN',
       'Access denied: This project belongs to another user workspace.'
     );
+  }
+  if (migrated) {
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(project, null, 2), 'utf8');
+    } catch {
+      // non-fatal
+    }
   }
   return project;
 }
@@ -988,7 +1153,7 @@ export async function createProductionProject(params: {
 
   return enqueueStoreMutation(async () => {
     const nowIso = new Date().toISOString();
-    const projectId = `ps_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const projectId = generateUniquePermanentProjectId();
     const starter = buildStarterProjectPayload({
       templateId: params.templateId,
       name: cleanName,
@@ -997,7 +1162,7 @@ export async function createProductionProject(params: {
       aspectRatio: params.aspectRatio
     });
 
-    const project: ProductionProject = {
+    const baseProject: ProductionProject = {
       projectId,
       ...starter,
       name: cleanName,
@@ -1011,12 +1176,14 @@ export async function createProductionProject(params: {
       createdAt: nowIso,
       updatedAt: nowIso
     };
+    const { project } = ensureMigratedProjectSchema(baseProject, projectId);
 
     const initialVer = await saveVersionSnapshotFile(
       project,
       1,
       `Initial project created (${params.templateId || 'blank'})`,
-      params.actor.email
+      params.actor.email,
+      'initial'
     );
     project.versions = [initialVer];
 
@@ -1041,6 +1208,8 @@ export interface UpdateProductionProjectPayload {
   subtitleAssets?: ProductionAssetRef[];
   fonts?: ProductionFontSpec[];
   preferredStorageProvider?: ProductionStorageProviderId;
+  script?: ProductionScriptSegment[];
+  storyboard?: ProductionStoryboardFrame[];
   scenes?: ProductionScene[];
   timeline?: ProductionTimeline;
   transitions?: ProductionTransition[];
@@ -1048,8 +1217,11 @@ export interface UpdateProductionProjectPayload {
   animationSettings?: ProductionAnimationSettings;
   renderConfig?: Partial<ProductionRenderConfig>;
   aiMetadata?: Partial<ProductionAiMetadata>;
+  aiPrompts?: ProductionPromptHistoryEntry[];
+  exportedVideos?: ProductionExportedVideoRecord[];
   createVersionSnapshot?: boolean;
   versionMessage?: string;
+  versionCategory?: ProductionVersionSummary['category'];
 }
 
 export async function updateProductionProject(
@@ -1080,8 +1252,27 @@ export async function updateProductionProject(
       throw new ProductionStudioError(400, 'INVALID_PROJECT_NAME', 'Project name cannot be empty.');
     }
 
+    const nextRenderConfig = patch.renderConfig
+      ? sanitizeRenderConfig(patch.renderConfig, existing.renderConfig)
+      : existing.renderConfig;
+
+    const nextScenes = Array.isArray(patch.scenes) ? patch.scenes.slice(0, 200) : existing.scenes;
+    const baseTimeline =
+      patch.timeline && typeof patch.timeline === 'object' ? patch.timeline : existing.timeline;
+
+    // Ensure timeline stays synchronized whenever scenes are modified (whether by AI or manual Visual Editor)
+    const synchronizedTimeline =
+      Array.isArray(patch.scenes) && !patch.timeline
+        ? synchronizeProjectTimelineWithScenes(nextScenes, baseTimeline, {
+            width: nextRenderConfig.width,
+            height: nextRenderConfig.height,
+            fps: nextRenderConfig.fps
+          })
+        : baseTimeline;
+
     const nextProject: ProductionProject = {
       ...existing,
+      projectId: existing.projectId, // strictly immutable
       name: nextName,
       description:
         typeof patch.description === 'string'
@@ -1113,9 +1304,14 @@ export async function updateProductionProject(
       fonts: Array.isArray(patch.fonts) ? patch.fonts.slice(0, 40) : existing.fonts,
       preferredStorageProvider:
         patch.preferredStorageProvider || existing.preferredStorageProvider || 'local-fs',
-      scenes: Array.isArray(patch.scenes) ? patch.scenes.slice(0, 200) : existing.scenes,
-      timeline:
-        patch.timeline && typeof patch.timeline === 'object' ? patch.timeline : existing.timeline,
+      script: Array.isArray(patch.script)
+        ? patch.script.slice(0, 200)
+        : existing.script || [],
+      storyboard: Array.isArray(patch.storyboard)
+        ? patch.storyboard.slice(0, 200)
+        : existing.storyboard || [],
+      scenes: nextScenes,
+      timeline: synchronizedTimeline,
       transitions: Array.isArray(patch.transitions)
         ? patch.transitions.slice(0, 200)
         : existing.transitions,
@@ -1127,13 +1323,17 @@ export async function updateProductionProject(
         patch.animationSettings && typeof patch.animationSettings === 'object'
           ? patch.animationSettings
           : existing.animationSettings,
-      renderConfig: patch.renderConfig
-        ? sanitizeRenderConfig(patch.renderConfig, existing.renderConfig)
-        : existing.renderConfig,
+      renderConfig: nextRenderConfig,
       aiMetadata:
         patch.aiMetadata && typeof patch.aiMetadata === 'object'
           ? { ...existing.aiMetadata, ...patch.aiMetadata }
           : existing.aiMetadata,
+      aiPrompts: Array.isArray(patch.aiPrompts)
+        ? patch.aiPrompts.slice(0, 150)
+        : existing.aiPrompts || [],
+      exportedVideos: Array.isArray(patch.exportedVideos)
+        ? patch.exportedVideos.slice(0, 80)
+        : existing.exportedVideos || [],
       updatedAt: nowIso
     };
 
@@ -1143,7 +1343,8 @@ export async function updateProductionProject(
         nextProject,
         nextVerNum,
         String(patch.versionMessage || `Saved v${nextVerNum}`),
-        actor.email
+        actor.email,
+        patch.versionCategory || 'manual-edit'
       );
       const nextVersions = [snapSummary, ...existing.versions];
       // Bound retained versions cleanly on disk
@@ -1178,7 +1379,7 @@ export async function duplicateProductionProject(
   return enqueueStoreMutation(async () => {
     const source = getProductionProjectForActor(actor, sourceProjectId);
     const nowIso = new Date().toISOString();
-    const copyId = `ps_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const copyId = generateUniquePermanentProjectId();
     const finalName = (String(newName || '').trim() || `${source.name} (Copy)`).slice(0, 120);
 
     const cloned: ProductionProject = {
@@ -1198,7 +1399,8 @@ export async function duplicateProductionProject(
       cloned,
       1,
       `Duplicated from "${source.name}"`,
-      actor.email
+      actor.email,
+      'initial'
     );
     cloned.versions = [initSnap];
 
@@ -1312,13 +1514,17 @@ export function buildProductionManifest(project: ProductionProject): ProductionM
       subtitleAssets: stripAssetPrivateFields(project.subtitleAssets || []),
       fonts: project.fonts,
       preferredStorageProvider: project.preferredStorageProvider || 'local-fs',
+      script: project.script || [],
+      storyboard: project.storyboard || [],
       scenes: project.scenes,
       timeline: project.timeline,
       transitions: project.transitions,
       subtitles: project.subtitles,
       animationSettings: project.animationSettings,
       renderConfig: project.renderConfig,
-      aiMetadata: project.aiMetadata
+      aiMetadata: project.aiMetadata,
+      aiPrompts: project.aiPrompts || [],
+      exportedVideos: project.exportedVideos || []
     }
   };
 }
@@ -1431,7 +1637,7 @@ export async function importProductionProjectFromManifest(params: {
 
   return enqueueStoreMutation(async () => {
     const nowIso = new Date().toISOString();
-    const projectId = `ps_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const projectId = generateUniquePermanentProjectId();
     const importedVia = params.importedVia || 'json-import';
 
     const project: ProductionProject = {
@@ -3240,3 +3446,143 @@ export function verifyProjectVersionIntegrityForActor(
     checkedAt: new Date().toISOString()
   };
 }
+
+export function compareProjectVersionForActor(
+  actor: CallerActorContext,
+  projectId: string,
+  versionId: string
+): ProductionVersionComparisonReport {
+  if (!SAFE_ID_REGEX.test(versionId)) {
+    throw new ProductionStudioError(400, 'INVALID_VERSION_ID', 'Invalid version identifier.');
+  }
+  const current = getProductionProjectForActor(actor, projectId);
+  const verDir = getProjectVersionsDir(projectId);
+  const snapPath = verDir ? resolveSafeChild(verDir, `${versionId}.json`) : null;
+  if (!snapPath || !fs.existsSync(snapPath)) {
+    throw new ProductionStudioError(404, 'VERSION_NOT_FOUND', 'Version snapshot not found.');
+  }
+  const snapRecord = readJsonSafe<ProductionVersionSnapshot | null>(snapPath, null);
+  if (!snapRecord || snapRecord.projectId !== projectId) {
+    throw new ProductionStudioError(404, 'VERSION_NOT_FOUND', 'Version snapshot is invalid.');
+  }
+
+  const snap = snapRecord.snapshot;
+  const oldScenes = Array.isArray(snap.scenes) ? snap.scenes : [];
+  const newScenes = Array.isArray(current.scenes) ? current.scenes : [];
+  const oldMap = new Map(oldScenes.map((s) => [s.sceneId, s]));
+  const newMap = new Map(newScenes.map((s) => [s.sceneId, s]));
+
+  const addedScenes: Array<{ sceneId: string; title: string }> = [];
+  const removedScenes: Array<{ sceneId: string; title: string }> = [];
+  const modifiedScenes: Array<{
+    sceneId: string;
+    title: string;
+    changes: string[];
+    durationDeltaMs: number;
+    layerDelta: number;
+  }> = [];
+  const preservedScenes: Array<{ sceneId: string; title: string }> = [];
+
+  for (const sc of newScenes) {
+    const prev = oldMap.get(sc.sceneId);
+    if (!prev) {
+      addedScenes.push({ sceneId: sc.sceneId, title: sc.title });
+      continue;
+    }
+    const changes: string[] = [];
+    if (prev.title !== sc.title) {
+      changes.push(`Title changed ("${prev.title}" → "${sc.title}")`);
+    }
+    if (prev.durationMs !== sc.durationMs) {
+      changes.push(`Duration changed (${prev.durationMs}ms → ${sc.durationMs}ms)`);
+    }
+    if (prev.backgroundColor !== sc.backgroundColor) {
+      changes.push(`Background changed (${prev.backgroundColor} → ${sc.backgroundColor})`);
+    }
+    if (JSON.stringify(prev.layers) !== JSON.stringify(sc.layers)) {
+      changes.push(`Layers updated (${prev.layers.length} → ${sc.layers.length} layers)`);
+    }
+    if (JSON.stringify(prev.transitionIn) !== JSON.stringify(sc.transitionIn)) {
+      changes.push('Transition In updated');
+    }
+    if (changes.length > 0) {
+      modifiedScenes.push({
+        sceneId: sc.sceneId,
+        title: sc.title,
+        changes,
+        durationDeltaMs: (sc.durationMs || 0) - (prev.durationMs || 0),
+        layerDelta: (sc.layers?.length || 0) - (prev.layers?.length || 0)
+      });
+    } else {
+      preservedScenes.push({ sceneId: sc.sceneId, title: sc.title });
+    }
+  }
+
+  for (const prev of oldScenes) {
+    if (!newMap.has(prev.sceneId)) {
+      removedScenes.push({ sceneId: prev.sceneId, title: prev.title });
+    }
+  }
+
+  const totalDurationDeltaMs =
+    (current.timeline?.totalDurationMs || 0) - (snap.timeline?.totalDurationMs || 0);
+  const subtitleCueDelta =
+    (current.subtitles?.items?.length || 0) - (snap.subtitles?.items?.length || 0);
+  const codeChanged =
+    JSON.stringify(current.sourceCode) !== JSON.stringify(snap.sourceCode);
+
+  return {
+    projectId: current.projectId,
+    fromVersionId: snapRecord.versionId,
+    fromVersionNumber: snapRecord.versionNumber,
+    fromMessage: snapRecord.message,
+    toVersionNumber: current.currentVersionNumber,
+    toMessage: `Current Active Workspace (v${current.currentVersionNumber})`,
+    addedScenes,
+    removedScenes,
+    modifiedScenes,
+    preservedScenes,
+    totalDurationDeltaMs,
+    subtitleCueDelta,
+    codeChanged,
+    summary: `Comparing v${snapRecord.versionNumber} → v${current.currentVersionNumber}: +${addedScenes.length} added, ~${modifiedScenes.length} modified, =${preservedScenes.length} preserved, -${removedScenes.length} removed scenes`
+  };
+}
+
+export async function recordExportedVideoOnProjectForActor(
+  actor: CallerActorContext,
+  projectId: string,
+  exportRecord: ProductionExportedVideoRecord,
+  createFinalExportVersion = true
+): Promise<ProductionProject> {
+  return enqueueStoreMutation(async () => {
+    const existing = getProductionProjectForActor(actor, projectId);
+    const prevExports = Array.isArray(existing.exportedVideos) ? existing.exportedVideos : [];
+    const filtered = prevExports.filter((e) => e.jobId !== exportRecord.jobId);
+    const nextExports = [exportRecord, ...filtered].slice(0, 60);
+
+    const nextProject: ProductionProject = {
+      ...existing,
+      exportedVideos: nextExports,
+      updatedAt: new Date().toISOString()
+    };
+
+    if (createFinalExportVersion) {
+      const nextVerNum = (existing.currentVersionNumber || 1) + 1;
+      const snapSummary = await saveVersionSnapshotFile(
+        nextProject,
+        nextVerNum,
+        `Final Export (${exportRecord.format.toUpperCase()} · ${exportRecord.width}x${exportRecord.height})`,
+        actor.email,
+        'final-export'
+      );
+      nextProject.versions = [snapSummary, ...existing.versions].slice(0, MAX_VERSIONS_PER_PROJECT);
+      nextProject.currentVersionNumber = nextVerNum;
+    }
+
+    await writeJsonAtomic(getProjectFilePath(projectId)!, nextProject);
+    await upsertIndexRecord(nextProject);
+    return nextProject;
+  });
+}
+

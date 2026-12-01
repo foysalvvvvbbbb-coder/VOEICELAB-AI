@@ -1,6 +1,7 @@
 export type ProductionModuleSection =
   | 'dashboard'
   | 'my-projects'
+  | 'live-production'
   | 'video-studio'
   | 'code-editor'
   | 'visual-editor'
@@ -93,8 +94,9 @@ export interface ProductionFontSpec {
 
 export interface ProductionLayerKeyframe {
   id: string;
+  keyframeId?: string;
   timeMs: number;
-  easing: 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out';
+  easing: 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'spring';
   x?: number;
   y?: number;
   scale?: number;
@@ -190,6 +192,8 @@ export interface ProductionSubtitleCue {
   text: string;
 }
 
+export type ProductionSubtitleItem = ProductionSubtitleCue;
+
 export interface ProductionSubtitleConfig {
   enabled: boolean;
   stylePreset: 'clean-bottom' | 'bengali-caption' | 'bold-reel' | 'minimal-outline';
@@ -239,10 +243,75 @@ export interface ProductionSourceCode {
   jsCode: string;
 }
 
+export interface ProductionScriptSegment {
+  segmentId: string;
+  sceneId: string;
+  order?: number;
+  sceneOrder?: number;
+  title?: string;
+  sceneTitle?: string;
+  narrationText: string;
+  onScreenText?: string;
+  onScreenHeadline?: string;
+  visualDirection?: string;
+  speakerVoice?: string;
+  language?: 'bn' | 'en' | 'mixed';
+  startMs?: number;
+  durationMs?: number;
+  estimatedDurationMs?: number;
+}
+
+export interface ProductionStoryboardFrame {
+  frameId: string;
+  sceneId: string;
+  order?: number;
+  sceneOrder?: number;
+  title: string;
+  visualDescription?: string;
+  compositionSummary?: string;
+  headlineText?: string;
+  backgroundStyle?: string;
+  cameraMotion: string;
+  transitionNote?: string;
+  durationMs: number;
+}
+
+export interface ProductionPromptHistoryEntry {
+  promptId: string;
+  kind?: 'initial-production' | 'mid-run-instruction' | 'ai-revision' | 'manual-note';
+  stage?: string;
+  prompt?: string;
+  promptText?: string;
+  summary?: string;
+  targetSceneIds?: string[];
+  preservedSceneIds?: string[];
+  appliedChangesSummary?: string;
+  appliedVersionNumber?: number;
+  createdAt: string;
+}
+
+export interface ProductionExportedVideoRecord {
+  exportId: string;
+  jobId: string;
+  projectId?: string;
+  versionNumber: number;
+  fileName?: string;
+  format: 'mp4' | 'webm' | 'mov';
+  qualityProfile?: 'preview-fast' | 'final-standard' | 'final-high';
+  width: number;
+  height: number;
+  fps: number;
+  durationMs: number;
+  sizeBytes: number;
+  downloadUrl: string;
+  createdAt: string;
+}
+
 export interface ProductionVersionSummary {
   versionId: string;
   versionNumber: number;
   message: string;
+  category?: 'initial' | 'ai-production' | 'ai-revision' | 'manual-edit' | 'final-export' | 'restore';
   createdAt: string;
   createdByEmail?: string | null;
 }
@@ -266,6 +335,10 @@ export interface ProductionProject {
   subtitleAssets?: ProductionAssetRef[];
   fonts: ProductionFontSpec[];
   preferredStorageProvider?: ProductionStorageProviderId;
+  script?: ProductionScriptSegment[];
+  storyboard?: ProductionStoryboardFrame[];
+  aiPrompts?: ProductionPromptHistoryEntry[];
+  exportedVideos?: ProductionExportedVideoRecord[];
   scenes: ProductionScene[];
   timeline: ProductionTimeline;
   transitions: ProductionTransition[];
@@ -302,15 +375,50 @@ export interface ProductionVersionSnapshot {
   projectId: string;
   versionNumber: number;
   message: string;
+  category?: ProductionVersionSummary['category'];
   createdAt: string;
   createdByEmail?: string | null;
   snapshot: Omit<ProductionProject, 'versions'>;
+}
+
+export interface ProductionVersionComparisonReport {
+  projectId: string;
+  fromVersionId?: string;
+  fromVersionNumber: number;
+  fromMessage: string;
+  toVersionNumber: number;
+  toMessage?: string;
+  baseVersionId?: string;
+  baseVersionNumber?: number;
+  baseMessage?: string;
+  targetLabel?: string;
+  targetVersionNumber?: number;
+  addedScenes: Array<{ sceneId: string; title: string; durationMs?: number }>;
+  removedScenes: Array<{ sceneId: string; title: string; durationMs?: number }>;
+  modifiedScenes: Array<{
+    sceneId: string;
+    title: string;
+    changes: string[];
+    durationDeltaMs?: number;
+    layerDelta?: number;
+    beforeDurationMs?: number;
+    afterDurationMs?: number;
+    beforeLayerCount?: number;
+    afterLayerCount?: number;
+  }>;
+  preservedScenes: Array<{ sceneId: string; title: string; durationMs?: number }>;
+  totalDurationDeltaMs: number;
+  subtitleCueDelta: number;
+  assetCountDelta?: number;
+  codeChanged: boolean;
+  summary: string;
 }
 
 export interface ProductionManifestV1 {
   schemaVersion: 'voicelab-production-manifest-v1';
   exportedAt: string;
   project: {
+    projectId?: string;
     name: string;
     description: string;
     tags: string[];
@@ -324,6 +432,10 @@ export interface ProductionManifestV1 {
     subtitleAssets?: ProductionAssetRef[];
     fonts: ProductionFontSpec[];
     preferredStorageProvider?: ProductionStorageProviderId;
+    script?: ProductionScriptSegment[];
+    storyboard?: ProductionStoryboardFrame[];
+    aiPrompts?: ProductionPromptHistoryEntry[];
+    exportedVideos?: ProductionExportedVideoRecord[];
     scenes: ProductionScene[];
     timeline: ProductionTimeline;
     transitions: ProductionTransition[];
@@ -524,4 +636,105 @@ export interface ProductionAiRevision {
   appliedVersionNumber?: number;
   resolvedAt?: string;
 }
+
+export type ProductionStageId =
+  | 'project-initialization'
+  | 'creative-planning'
+  | 'script-generation'
+  | 'storyboard-creation'
+  | 'scene-generation'
+  | 'voice-generation'
+  | 'visual-asset-generation'
+  | 'animation-motion'
+  | 'subtitle-generation'
+  | 'timeline-assembly'
+  | 'rendering'
+  | 'final-export';
+
+export type ProductionStageStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'paused'
+  | 'skipped';
+
+export interface ProductionStageRecord {
+  stageId: ProductionStageId;
+  order: number;
+  title: string;
+  titleBn: string;
+  label?: string;
+  description?: string;
+  status: ProductionStageStatus;
+  progressPct?: number;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  summary: string;
+  errorMessage?: string;
+  error?: string | null;
+  remediationHint?: string;
+  affectedSceneIds?: string[];
+}
+
+export type ProductionRunStatus =
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface ProductionRunRecord {
+  runId: string;
+  projectId: string;
+  projectName: string;
+  ownerUid: string | null;
+  ownerSessionId: string | null;
+  status: ProductionRunStatus;
+  prompt: string;
+  additionalInstructions: string[];
+  currentStageId: ProductionStageId | null;
+  currentTaskSummary: string;
+  currentTaskLabel?: string;
+  overallProgressPercent: number;
+  overallProgressPct?: number;
+  stages: ProductionStageRecord[];
+  completedStages: ProductionStageId[];
+  pendingStages: ProductionStageId[];
+  errorStageId?: ProductionStageId | null;
+  errorMessage?: string | null;
+  remediationHint?: string | null;
+  warnings: string[];
+  preservedSceneIds: string[];
+  targetSceneIds: string[];
+  modifiedSceneIds?: string[];
+  renderJobId?: string | null;
+  exportedVideoUrl?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+}
+
+export interface SelectiveAiRevisionRequest {
+  instruction: string;
+  targetSceneIds?: string[];
+  preserveSceneIds?: string[];
+  reRenderVideo?: boolean;
+  autoApply?: boolean;
+}
+
+export interface SelectiveAiRevisionResult {
+  project: ProductionProject;
+  modifiedSceneIds: string[];
+  preservedSceneIds: string[];
+  changesApplied: string[];
+  modifiedAspects?: string[];
+  summary?: string;
+  versionNumber: number;
+  newVersionNumber?: number;
+  backupVersionNumber?: number;
+  renderJobId?: string | null;
+  diffEntries?: ProductionRevisionDiffEntry[];
+}
+
 
