@@ -26,6 +26,14 @@ import type {
 } from '../../types/productionDevMode.ts';
 import type { CallerActorContext } from '../externalStudioStore.ts';
 import {
+  createClientMirrorEncryptedToken,
+  decodeClientMirrorEncryptedToken,
+  fetchEncryptedVaultBlobFromFirestore,
+  loadEncryptedBlobFromWorkspaceSeedSync,
+  persistEncryptedVaultBlobToFirestore,
+  saveEncryptedBlobToWorkspaceSeedSync
+} from '../persistentWorkspaceVault.ts';
+import {
   decryptDevSecretPayload,
   type EncryptedEnvelope,
   encryptDevSecretPayload,
@@ -425,27 +433,194 @@ function enqueueDevStore<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+interface DevModeVaultSnapshot {
+  schemaVersion: 1;
+  actorKey: string;
+  settings: DevModeSettings;
+  providers: StoredProviderRecord[];
+  taskRouting: DevTaskRoutingConfig;
+  permissions: DevToolPermissionRule[];
+  mcpServers: StoredMcpServerRecord[];
+}
+
+function buildVaultSnapshot(ws: ActorDevModeWorkspaceFile): DevModeVaultSnapshot {
+  return {
+    schemaVersion: 1,
+    actorKey: ws.actorKey,
+    settings: ws.settings,
+    providers: ws.providers,
+    taskRouting: ws.taskRouting,
+    permissions: ws.permissions,
+    mcpServers: ws.mcpServers
+  };
+}
+
+function getDevModeSeedSlotKey(actorKey: string): string {
+  return `dev_mode::${actorKey}`;
+}
+
+function persistWorkspaceSeedBackup(ws: ActorDevModeWorkspaceFile): void {
+  try {
+    saveEncryptedBlobToWorkspaceSeedSync({
+      slotKey: getDevModeSeedSlotKey(ws.actorKey),
+      vaultCategory: 'dev_mode',
+      ownerKey: ws.actorKey,
+      payload: buildVaultSnapshot(ws)
+    });
+  } catch {
+    // Best-effort workspace seed persistence
+  }
+}
+
+function normalizePermissionsWithDefaults(
+  incoming?: DevToolPermissionRule[]
+): DevToolPermissionRule[] {
+  return DEFAULT_DEV_TOOL_PERMISSIONS.map((def) => {
+    const existing = incoming?.find((p) => p.tool === def.tool);
+    // Level 3 Sensitive Operations always enforce ask-before-changes (or restricted) — never silent auto-run
+    const nextLevel: DevPermissionLevel =
+      def.tier === 'level3-sensitive' && existing?.level === 'allow-approved'
+        ? 'ask-before-changes'
+        : existing
+          ? existing.level
+          : def.level;
+    return { ...def, level: nextLevel };
+  });
+}
+
+function rekeyProviderRecordForActor(
+  rec: StoredProviderRecord,
+  fromActorKey: string,
+  toActorKey: string
+): StoredProviderRecord | null {
+  try {
+    const sourceAad = `${fromActorKey}::${rec.providerId}`;
+    const creds = decryptDevSecretPayload<DecryptedProviderCredentials>(
+      rec.encryptedCredentials,
+      sourceAad
+    );
+    if (fromActorKey === toActorKey) {
+      return rec;
+    }
+    const targetAad = `${toActorKey}::${rec.providerId}`;
+    return {
+      ...rec,
+      encryptedCredentials: encryptDevSecretPayload<DecryptedProviderCredentials>(creds, targetAad)
+    };
+  } catch {
+    return null;
+  }
+}
+
+function rekeyMcpRecordForActor(
+  rec: StoredMcpServerRecord,
+  fromActorKey: string,
+  toActorKey: string
+): StoredMcpServerRecord | null {
+  if (!rec.encryptedAuth || rec.authType === 'none') {
+    return rec;
+  }
+  try {
+    const sourceAad = `${fromActorKey}::${rec.serverId}`;
+    const dec = decryptDevSecretPayload<{ authToken: string }>(rec.encryptedAuth, sourceAad);
+    if (fromActorKey === toActorKey) {
+      return rec;
+    }
+    const targetAad = `${toActorKey}::${rec.serverId}`;
+    return {
+      ...rec,
+      encryptedAuth: encryptDevSecretPayload({ authToken: dec.authToken }, targetAad)
+    };
+  } catch {
+    return null;
+  }
+}
+
+function mergeVaultSnapshotIntoWorkspace(
+  ws: ActorDevModeWorkspaceFile,
+  snapshot: Partial<DevModeVaultSnapshot> | null | undefined,
+  sourceOwnerKey: string
+): { changed: boolean; restoredProvidersCount: number } {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return { changed: false, restoredProvidersCount: 0 };
+  }
+
+  let changed = false;
+  let restoredProvidersCount = 0;
+  const hadProvidersInitially = ws.providers.length > 0;
+  const hadMcpInitially = ws.mcpServers.length > 0;
+  const fromKey = String(snapshot.actorKey || sourceOwnerKey || ws.actorKey).trim();
+
+  if (Array.isArray(snapshot.providers) && snapshot.providers.length > 0) {
+    const existingIds = new Set(ws.providers.map((p) => p.providerId));
+    for (const candidate of snapshot.providers) {
+      if (!candidate?.providerId || existingIds.has(candidate.providerId)) continue;
+      const verified = rekeyProviderRecordForActor(candidate, fromKey, ws.actorKey);
+      if (!verified) continue;
+      ws.providers.push(verified);
+      existingIds.add(verified.providerId);
+      restoredProvidersCount += 1;
+      changed = true;
+    }
+    if (ws.providers.length > 0 && !ws.providers.some((p) => p.isDefault)) {
+      ws.providers[0].isDefault = true;
+      changed = true;
+    }
+  }
+
+  if (Array.isArray(snapshot.mcpServers) && snapshot.mcpServers.length > 0) {
+    const existingIds = new Set(ws.mcpServers.map((s) => s.serverId));
+    for (const candidate of snapshot.mcpServers) {
+      if (!candidate?.serverId || existingIds.has(candidate.serverId)) continue;
+      const verified = rekeyMcpRecordForActor(candidate, fromKey, ws.actorKey);
+      if (!verified) continue;
+      ws.mcpServers.push(verified);
+      existingIds.add(verified.serverId);
+      changed = true;
+    }
+  }
+
+  if (!hadProvidersInitially && !hadMcpInitially && changed) {
+    if (snapshot.settings && typeof snapshot.settings === 'object') {
+      ws.settings = { ...ws.settings, ...snapshot.settings };
+    }
+    if (snapshot.taskRouting && typeof snapshot.taskRouting === 'object') {
+      ws.taskRouting = {
+        autoRoutingEnabled: Boolean(snapshot.taskRouting.autoRoutingEnabled),
+        routes: {
+          ...ws.taskRouting.routes,
+          ...(snapshot.taskRouting.routes || {})
+        }
+      };
+    }
+    if (Array.isArray(snapshot.permissions) && snapshot.permissions.length > 0) {
+      ws.permissions = normalizePermissionsWithDefaults(snapshot.permissions);
+    }
+  }
+
+  return { changed, restoredProvidersCount };
+}
+
 function readActorWorkspace(actor: CallerActorContext): ActorDevModeWorkspaceFile {
   const actorKey = resolveDevActorKey(actor);
   const filePath = getWorkspaceFilePath(actorKey);
   if (!fs.existsSync(filePath)) {
-    return createDefaultWorkspace(actorKey);
+    const defaults = createDefaultWorkspace(actorKey);
+    const seedSnapshot = loadEncryptedBlobFromWorkspaceSeedSync<DevModeVaultSnapshot>({
+      slotKey: getDevModeSeedSlotKey(actorKey),
+      vaultCategory: 'dev_mode',
+      ownerKey: actorKey
+    });
+    if (seedSnapshot) {
+      mergeVaultSnapshotIntoWorkspace(defaults, seedSnapshot, seedSnapshot.actorKey || actorKey);
+    }
+    return defaults;
   }
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<ActorDevModeWorkspaceFile>;
     const defaults = createDefaultWorkspace(actorKey);
-    const mergedPerms = DEFAULT_DEV_TOOL_PERMISSIONS.map((def) => {
-      const existing = parsed.permissions?.find((p) => p.tool === def.tool);
-      // Level 3 Sensitive Operations always enforce ask-before-changes (or restricted) — never silent auto-run
-      const nextLevel: DevPermissionLevel =
-        def.tier === 'level3-sensitive' && existing?.level === 'allow-approved'
-          ? 'ask-before-changes'
-          : existing
-            ? existing.level
-            : def.level;
-      return { ...def, level: nextLevel };
-    });
+    const mergedPerms = normalizePermissionsWithDefaults(parsed.permissions);
     return {
       ...defaults,
       ...parsed,
@@ -484,6 +659,7 @@ async function writeActorWorkspace(workspace: ActorDevModeWorkspaceFile): Promis
     mode: 0o600
   });
   await fs.promises.rename(tmpPath, filePath);
+  persistWorkspaceSeedBackup(workspace);
 }
 
 function toProviderPublicSummary(rec: StoredProviderRecord): DevProviderPublicSummary {
@@ -585,8 +761,10 @@ export function isAdminActor(actor: CallerActorContext): boolean {
   return false;
 }
 
-export function getDeveloperStateForActor(actor: CallerActorContext): DevDeveloperState {
-  const ws = readActorWorkspace(actor);
+function buildDeveloperStateFromWorkspace(
+  actor: CallerActorContext,
+  ws: ActorDevModeWorkspaceFile
+): DevDeveloperState {
   const isAdmin = isAdminActor(actor);
   return {
     isOwner: isAdmin,
@@ -604,6 +782,121 @@ export function getDeveloperStateForActor(actor: CallerActorContext): DevDevelop
     diagnostics: ws.diagnostics,
     conversations: ws.conversations
   };
+}
+
+export function getDeveloperStateForActor(actor: CallerActorContext): DevDeveloperState {
+  const ws = readActorWorkspace(actor);
+  return buildDeveloperStateFromWorkspace(actor, ws);
+}
+
+export function getDeveloperEncryptedMirrorTokenForActor(actor: CallerActorContext): string {
+  const ws = readActorWorkspace(actor);
+  return createClientMirrorEncryptedToken({
+    vaultCategory: 'dev_mode',
+    ownerKey: ws.actorKey,
+    payload: buildVaultSnapshot(ws)
+  });
+}
+
+export async function syncAndHydrateDeveloperStateForActor(
+  actor: CallerActorContext,
+  clientMirrorToken?: string | null
+): Promise<{
+  state: DevDeveloperState;
+  encryptedVaultToken: string;
+  restoredProvidersCount: number;
+}> {
+  return enqueueDevStore(async () => {
+    const actorKey = resolveDevActorKey(actor);
+    const hadLocalDiskFile = fs.existsSync(getWorkspaceFilePath(actorKey));
+    const ws = readActorWorkspace(actor);
+
+    let changed = !hadLocalDiskFile && (ws.providers.length > 0 || ws.mcpServers.length > 0);
+    let restoredProvidersCount = !hadLocalDiskFile ? ws.providers.length : 0;
+
+    // 1. Hydrate from workspace seed vault if any missing records exist
+    const seedSnapshot = loadEncryptedBlobFromWorkspaceSeedSync<DevModeVaultSnapshot>({
+      slotKey: getDevModeSeedSlotKey(actorKey),
+      vaultCategory: 'dev_mode',
+      ownerKey: actorKey
+    });
+    if (seedSnapshot) {
+      const mergedSeed = mergeVaultSnapshotIntoWorkspace(
+        ws,
+        seedSnapshot,
+        seedSnapshot.actorKey || actorKey
+      );
+      if (mergedSeed.changed) changed = true;
+      restoredProvidersCount += mergedSeed.restoredProvidersCount;
+    }
+
+    // 2. Hydrate from browser client-mirror encrypted token (strictly verifying actor ownership)
+    if (typeof clientMirrorToken === 'string' && clientMirrorToken.trim().length > 0) {
+      const decoded = decodeClientMirrorEncryptedToken<DevModeVaultSnapshot>({
+        tokenBase64: clientMirrorToken,
+        vaultCategory: 'dev_mode'
+      });
+      const isMatchingOwner =
+        decoded &&
+        (decoded.ownerKey === actorKey ||
+          Boolean(actor.sessionId && decoded.ownerKey === `sid_${actor.sessionId}`));
+      if (decoded && isMatchingOwner) {
+        const mergedMirror = mergeVaultSnapshotIntoWorkspace(
+          ws,
+          decoded.data,
+          decoded.ownerKey
+        );
+        if (mergedMirror.changed) changed = true;
+        restoredProvidersCount += mergedMirror.restoredProvidersCount;
+      }
+    }
+
+    // 3. Hydrate from Cloud Firestore user vault (when authenticated with Firebase ID token)
+    if (actor.uid && actor.firebaseIdToken) {
+      const cloudSnapshot = await fetchEncryptedVaultBlobFromFirestore<DevModeVaultSnapshot>({
+        actor,
+        blobId: 'dev_mode_workspace',
+        vaultCategory: 'dev_mode'
+      });
+      if (cloudSnapshot) {
+        const mergedCloud = mergeVaultSnapshotIntoWorkspace(
+          ws,
+          cloudSnapshot,
+          cloudSnapshot.actorKey || actorKey
+        );
+        if (mergedCloud.changed) changed = true;
+        restoredProvidersCount += mergedCloud.restoredProvidersCount;
+      }
+    }
+
+    if (changed) {
+      await writeActorWorkspace(ws);
+    }
+
+    const snapshot = buildVaultSnapshot(ws);
+
+    // Best-effort non-blocking cloud sync back to Firestore when authenticated
+    if (actor.uid && actor.firebaseIdToken && (ws.providers.length > 0 || ws.mcpServers.length > 0)) {
+      void persistEncryptedVaultBlobToFirestore({
+        actor,
+        blobId: 'dev_mode_workspace',
+        vaultCategory: 'dev_mode',
+        payload: snapshot
+      }).catch(() => {
+        // Non-fatal cloud backup failure
+      });
+    }
+
+    return {
+      state: buildDeveloperStateFromWorkspace(actor, ws),
+      encryptedVaultToken: createClientMirrorEncryptedToken({
+        vaultCategory: 'dev_mode',
+        ownerKey: ws.actorKey,
+        payload: snapshot
+      }),
+      restoredProvidersCount
+    };
+  });
 }
 
 export async function updateDevModeSettingsForActor(
