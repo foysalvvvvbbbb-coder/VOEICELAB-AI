@@ -125,6 +125,7 @@ export type DevToolName =
   | 'read_project'
   | 'read_assets'
   | 'read_source_code'
+  | 'read_github_repo'
   | 'create_scene'
   | 'edit_scene'
   | 'delete_scene'

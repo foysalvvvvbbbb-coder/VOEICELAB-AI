@@ -140,6 +140,15 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     requiresConfirmationWhenDestructive: false
   },
   {
+    tool: 'read_github_repo',
+    label: 'Read Approved GitHub Repository',
+    description:
+      'Read-only access to the approved public repository tree, directories, and source files (foysalvvvvbbbb-coder/VOEICELAB-AI).',
+    category: 'read',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
     tool: 'create_scene',
     label: 'Create Scene',
     description: 'Propose or insert new scenes into the active video project.',

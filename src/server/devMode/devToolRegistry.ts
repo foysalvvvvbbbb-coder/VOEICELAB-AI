@@ -27,6 +27,13 @@ import {
   getToolPermissionForActor
 } from './devModeStore.ts';
 import type { UnifiedAgentToolDefinition } from './devProviderAdapters.ts';
+import {
+  APPROVED_GITHUB_REPO_SLUG,
+  getApprovedGitHubRepoTree,
+  listApprovedGitHubDirectory,
+  readApprovedGitHubFile,
+  searchApprovedGitHubRepoPaths
+} from './githubRepoReader.ts';
 
 export interface StudioToolContext {
   actor: CallerActorContext;
@@ -269,6 +276,168 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
     handler: async (_args, ctx) => {
       const items = await listImportableVoiceLabAudioForActor(ctx.actor);
       return { result: { audioClips: items.slice(0, 40) } };
+    }
+  },
+  {
+    name: 'github_get_repo_tree',
+    permissionTool: 'read_github_repo',
+    requiresProject: false,
+    definition: {
+      name: 'github_get_repo_tree',
+      description: `List the file tree of the approved public GitHub repository (${APPROVED_GITHUB_REPO_SLUG}) using GitHub API. Supports optional pathPrefix (e.g. "src", "src/components") and ref/branch (default "main").`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pathPrefix: {
+            type: 'string',
+            description: 'Optional folder prefix to filter files, e.g. "src", "src/server", or "" for root.'
+          },
+          ref: {
+            type: 'string',
+            description: 'Optional Git branch or tag name (defaults to "main").'
+          },
+          limit: {
+            type: 'number',
+            description: 'Maximum entries to return (1-500, default 250).'
+          },
+          repository: {
+            type: 'string',
+            description: `Optional repository slug; only ${APPROVED_GITHUB_REPO_SLUG} is permitted.`
+          }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      const tree = await getApprovedGitHubRepoTree({
+        repository: typeof args.repository === 'string' ? args.repository : undefined,
+        ref: typeof args.ref === 'string' ? args.ref : undefined,
+        pathPrefix: typeof args.pathPrefix === 'string' ? args.pathPrefix : undefined,
+        limit: typeof args.limit === 'number' ? args.limit : undefined,
+        signal: ctx.signal
+      });
+      return { result: tree as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'github_list_directory',
+    permissionTool: 'read_github_repo',
+    requiresProject: false,
+    definition: {
+      name: 'github_list_directory',
+      description: `List files and subdirectories inside a directory of the approved GitHub repository (${APPROVED_GITHUB_REPO_SLUG}). Pass "" for root, or "src", "src/server", "src/components", etc.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative directory path inside the repository (empty string for root).'
+          },
+          ref: {
+            type: 'string',
+            description: 'Optional Git branch or tag name (defaults to "main").'
+          },
+          repository: {
+            type: 'string',
+            description: `Optional repository slug; only ${APPROVED_GITHUB_REPO_SLUG} is permitted.`
+          }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      const dir = await listApprovedGitHubDirectory({
+        repository: typeof args.repository === 'string' ? args.repository : undefined,
+        ref: typeof args.ref === 'string' ? args.ref : undefined,
+        path: typeof args.path === 'string' ? args.path : '',
+        signal: ctx.signal
+      });
+      return { result: dir as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'github_search_repo_paths',
+    permissionTool: 'read_github_repo',
+    requiresProject: false,
+    definition: {
+      name: 'github_search_repo_paths',
+      description: `Search file paths in the approved GitHub repository (${APPROVED_GITHUB_REPO_SLUG}) matching a substring or filename pattern.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: 'Case-insensitive substring to match against file paths (e.g. "ProductionStudio", "server.ts", "devMode").'
+          },
+          ref: {
+            type: 'string',
+            description: 'Optional Git branch or tag name (defaults to "main").'
+          },
+          limit: {
+            type: 'number',
+            description: 'Maximum matching paths to return (1-100, default 40).'
+          },
+          repository: {
+            type: 'string',
+            description: `Optional repository slug; only ${APPROVED_GITHUB_REPO_SLUG} is permitted.`
+          }
+        },
+        required: ['query']
+      }
+    },
+    handler: async (args, ctx) => {
+      const matches = await searchApprovedGitHubRepoPaths({
+        repository: typeof args.repository === 'string' ? args.repository : undefined,
+        ref: typeof args.ref === 'string' ? args.ref : undefined,
+        query: String(args.query || ''),
+        limit: typeof args.limit === 'number' ? args.limit : undefined,
+        signal: ctx.signal
+      });
+      return { result: matches as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'github_read_file',
+    permissionTool: 'read_github_repo',
+    requiresProject: false,
+    definition: {
+      name: 'github_read_file',
+      description: `Read source code or text file content from the approved public GitHub repository (${APPROVED_GITHUB_REPO_SLUG}), such as README.md, package.json, server.ts, or files under src/. Supports optional startLine and endLine (1-indexed) for large files.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative path inside the repository (e.g. "README.md", "package.json", "server.ts", "src/App.tsx").'
+          },
+          startLine: {
+            type: 'number',
+            description: 'Optional 1-indexed start line number for reading slices of large files.'
+          },
+          endLine: {
+            type: 'number',
+            description: 'Optional 1-indexed end line number.'
+          },
+          ref: {
+            type: 'string',
+            description: 'Optional Git branch or tag name (defaults to "main").'
+          },
+          repository: {
+            type: 'string',
+            description: `Optional repository slug; only ${APPROVED_GITHUB_REPO_SLUG} is permitted.`
+          }
+        },
+        required: ['path']
+      }
+    },
+    handler: async (args, ctx) => {
+      const fileData = await readApprovedGitHubFile({
+        repository: typeof args.repository === 'string' ? args.repository : undefined,
+        ref: typeof args.ref === 'string' ? args.ref : undefined,
+        path: String(args.path || ''),
+        startLine: typeof args.startLine === 'number' ? args.startLine : undefined,
+        endLine: typeof args.endLine === 'number' ? args.endLine : undefined,
+        signal: ctx.signal
+      });
+      return { result: fileData as unknown as Record<string, unknown> };
     }
   },
   {
@@ -1019,6 +1188,10 @@ export async function executeStudioOrMcpToolCall(
       };
     }
 
+    const previewPayload: Record<string, unknown> = { ...out.result };
+    if (typeof previewPayload.content === 'string' && previewPayload.content.length > 800) {
+      previewPayload.content = `${previewPayload.content.slice(0, 800)}... [truncated in log preview; full slice sent to agent]`;
+    }
     const record = makeRecord(
       ctx,
       toolName,
@@ -1028,7 +1201,7 @@ export async function executeStudioOrMcpToolCall(
       startedAt,
       {
         argsPreview: args,
-        resultPreview: out.result,
+        resultPreview: previewPayload,
         validationReport: out.validationReport
       }
     );

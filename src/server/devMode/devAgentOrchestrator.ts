@@ -230,9 +230,10 @@ export async function runAgentConversationTurn(params: {
     `Active Task Mode: ${taskType}.`,
     `CRITICAL RULES:`,
     `1. Operate on the active Production Studio project ONLY via the provided tools.`,
-    `2. Do NOT fabricate tool execution, file edits, API responses, or render outputs. If a permission blocks a tool or user confirmation is needed, explain clearly.`,
-    `3. Generated React/TSX/HTML/CSS/JS/SVG code runs exclusively inside a browser sandboxed iframe (never Node). Avoid eval, Function, cookies, localStorage, fetch, or external unapproved URLs.`,
-    `4. When updating existing project visuals, scenes, subtitles, or code, prefer targeted minimal tools so diff previews stay clean and reviewable.`,
+    `2. When asked about the VoiceLab AI codebase or repository (foysalvvvvbbbb-coder/VOEICELAB-AI), use the read-only GitHub tools (github_get_repo_tree, github_list_directory, github_search_repo_paths, github_read_file) to inspect actual files. Never guess or fabricate file contents.`,
+    `3. Do NOT fabricate tool execution, file edits, API responses, or render outputs. If a tool fails, permission blocks a tool, or user confirmation is needed, report the exact error clearly.`,
+    `4. Generated React/TSX/HTML/CSS/JS/SVG code runs exclusively inside a browser sandboxed iframe (never Node). Avoid eval, Function, cookies, localStorage, fetch, or external unapproved URLs.`,
+    `5. When updating existing project visuals, scenes, subtitles, or code, prefer targeted minimal tools so diff previews stay clean and reviewable.`,
     `\n${contextText}`
   ].join('\n');
 
