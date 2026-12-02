@@ -131,7 +131,8 @@ function sanitizeRawSvgMarkup(svg: string): string {
 export function buildHardenedSandboxSrcDoc(
   project: ProductionProject,
   compiledBundle: TranspiledBundleResult,
-  assetDataMap: Record<string, string> = {}
+  assetDataMap: Record<string, string> = {},
+  fontOrigin?: string
 ): string {
   const safeHtml = sanitizeHtmlForSandbox(project.sourceCode?.htmlCode || '');
   const safeCss = sanitizeCssForSandbox(project.sourceCode?.cssCode || '');
@@ -145,6 +146,26 @@ export function buildHardenedSandboxSrcDoc(
       safeAssetMap[k] = v;
     }
   }
+
+  const rawOrigin =
+    typeof fontOrigin === 'string' && fontOrigin.trim()
+      ? fontOrigin.trim()
+      : typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : '';
+  const safeFontOrigin = /^https?:\/\/[a-zA-Z0-9._:-]+$/.test(rawOrigin) ? rawOrigin : '';
+  const bundledFontCss = safeFontOrigin
+    ? [
+        `@font-face { font-family: 'Noto Sans Bengali'; font-weight: 400; font-style: normal; src: url('${safeFontOrigin}/api/production-studio/fonts/NotoSansBengali-Regular.ttf') format('truetype'); font-display: swap; }`,
+        `@font-face { font-family: 'Noto Sans Bengali'; font-weight: 700; font-style: normal; src: url('${safeFontOrigin}/api/production-studio/fonts/NotoSansBengali-Bold.ttf') format('truetype'); font-display: swap; }`,
+        `@font-face { font-family: 'Noto Sans'; font-weight: 400; font-style: normal; src: url('${safeFontOrigin}/api/production-studio/fonts/NotoSans-Regular.ttf') format('truetype'); font-display: swap; }`,
+        `@font-face { font-family: 'Noto Sans'; font-weight: 700; font-style: normal; src: url('${safeFontOrigin}/api/production-studio/fonts/NotoSans-Bold.ttf') format('truetype'); font-display: swap; }`
+      ].join('\n  ')
+    : '';
+  const cspFontSrc = safeFontOrigin
+    ? `${safeFontOrigin} https://fonts.gstatic.com data: blob:`
+    : `https://fonts.gstatic.com data: blob:`;
+
   const customFontCss = (project.fonts || [])
     .filter((f) => f.source === 'custom' && safeAssetMap[f.id])
     .map((f) => {
@@ -156,7 +177,6 @@ export function buildHardenedSandboxSrcDoc(
 
   const initialConfig = {
     entryMode: project.sourceCode?.entryMode || 'react',
-    compiledJs: compiledBundle.compiledJs,
     compileError: compiledBundle.compileError,
     htmlCode: safeHtml,
     svgMap,
@@ -166,15 +186,55 @@ export function buildHardenedSandboxSrcDoc(
   };
 
   const serializedConfig = escapeHtmlScriptClose(JSON.stringify(initialConfig));
+  const safeCompiledJs =
+    !compiledBundle.compileError && compiledBundle.compiledJs.trim()
+      ? escapeHtmlScriptClose(compiledBundle.compiledJs)
+      : '';
+
+  const userModuleScriptBlock =
+    safeCompiledJs && initialConfig.entryMode === 'react'
+      ? `<script>
+(function (React, interpolate, spring) {
+  try {
+${safeCompiledJs}
+    var __resolved = typeof MainComposition !== 'undefined'
+      ? MainComposition
+      : (typeof __DEFAULT_EXPORT__ !== 'undefined' ? __DEFAULT_EXPORT__ : null);
+    window.__STUDIO_SANDBOX__ && window.__STUDIO_SANDBOX__.registerReactComponent(__resolved);
+  } catch (err) {
+    window.__STUDIO_SANDBOX__ && window.__STUDIO_SANDBOX__.reportError(err && err.message ? err.message : String(err));
+  }
+})(
+  window.__STUDIO_SANDBOX__.React,
+  window.__STUDIO_SANDBOX__.interpolate,
+  window.__STUDIO_SANDBOX__.spring
+);
+</script>`
+      : safeCompiledJs && initialConfig.entryMode === 'html'
+        ? `<script>
+(function () {
+  try {
+${safeCompiledJs}
+    var __resolved = typeof onFrame === 'function'
+      ? onFrame
+      : (typeof __DEFAULT_EXPORT__ === 'function' ? __DEFAULT_EXPORT__ : null);
+    window.__STUDIO_SANDBOX__ && window.__STUDIO_SANDBOX__.registerHtmlHook(__resolved);
+  } catch (err) {
+    window.__STUDIO_SANDBOX__ && window.__STUDIO_SANDBOX__.reportError(err && err.message ? err.message : String(err));
+  }
+})();
+</script>`
+        : '';
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data: blob:; img-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src ${cspFontSrc}; img-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';" />
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+Bengali:wght@400;500;600;700&family=Noto+Sans+Devanagari:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" />
 <style>
+  ${bundledFontCss}
   ${customFontCss}
   * { box-sizing: border-box; }
   html, body {
@@ -185,7 +245,7 @@ export function buildHardenedSandboxSrcDoc(
     overflow: hidden;
     background: #060C0A;
     color: #F4F8F5;
-    font-family: 'Plus Jakarta Sans', 'Hind Siliguri', 'Noto Sans Bengali', 'Noto Sans Devanagari', system-ui, -apple-system, sans-serif;
+    font-family: 'Noto Sans Bengali', 'Noto Sans', 'Hind Siliguri', 'Plus Jakarta Sans', 'Noto Sans Devanagari', system-ui, -apple-system, sans-serif;
   }
   #viewport-root {
     width: 100%;
@@ -430,29 +490,35 @@ export function buildHardenedSandboxSrcDoc(
   var compiledReactComponent = null;
   var compiledHtmlHook = null;
 
-  function compileLoadedBundle() {
-    if (CONFIG.compileError) {
-      showError(CONFIG.compileError);
-      return;
+  window.addEventListener('error', function (ev) {
+    if (ev && ev.message) {
+      showError(ev.message);
     }
-    if (!CONFIG.compiledJs) return;
-    try {
-      if (CONFIG.entryMode === 'react') {
-        var factory = new Function(
-          'React', 'interpolate', 'spring',
-          CONFIG.compiledJs + '\\n;return (typeof MainComposition !== "undefined" ? MainComposition : (typeof __DEFAULT_EXPORT__ !== "undefined" ? __DEFAULT_EXPORT__ : null));'
-        );
-        compiledReactComponent = factory(React, interpolate, spring);
-      } else if (CONFIG.entryMode === 'html') {
-        var htmlFactory = new Function(
-          CONFIG.compiledJs + '\\n;return (typeof onFrame === "function" ? onFrame : (typeof __DEFAULT_EXPORT__ === "function" ? __DEFAULT_EXPORT__ : null));'
-        );
-        compiledHtmlHook = htmlFactory();
+  });
+
+  window.__STUDIO_SANDBOX__ = {
+    React: React,
+    interpolate: interpolate,
+    spring: spring,
+    registerReactComponent: function (comp) {
+      compiledReactComponent = typeof comp === 'function' ? comp : null;
+      if (compiledReactComponent && !CONFIG.compileError) {
+        showError(null);
       }
-      showError(null);
-    } catch (err) {
-      showError(err && err.message ? err.message : String(err));
+    },
+    registerHtmlHook: function (hook) {
+      compiledHtmlHook = typeof hook === 'function' ? hook : null;
+      if (!CONFIG.compileError) {
+        showError(null);
+      }
+    },
+    reportError: function (msg) {
+      showError(msg);
     }
+  };
+
+  if (CONFIG.compileError) {
+    showError(CONFIG.compileError);
   }
 
   function fitStageToViewport(compW, compH) {
@@ -630,6 +696,14 @@ export function buildHardenedSandboxSrcDoc(
               'scale(' + (iProps.flipX ? -cropZoom : cropZoom) + ', ' + (iProps.flipY ? -cropZoom : cropZoom) + ')';
           }
           wrap.appendChild(img);
+          if ((layer.width || 0) >= payload.compositionWidth * 0.65 && (layer.height || 0) >= payload.compositionHeight * 0.65) {
+            var scrim = document.createElement('div');
+            scrim.style.position = 'absolute';
+            scrim.style.inset = '0';
+            scrim.style.background = 'linear-gradient(135deg, rgba(4,11,9,0.62) 0%, rgba(4,11,9,0.34) 55%, rgba(4,11,9,0.58) 100%)';
+            scrim.style.pointerEvents = 'none';
+            wrap.appendChild(scrim);
+          }
         } else {
           wrap.style.background = '#12231D';
           wrap.style.border = '2px dashed rgba(66, 217, 160, 0.45)';
@@ -834,7 +908,6 @@ export function buildHardenedSandboxSrcDoc(
     }
   }
 
-  compileLoadedBundle();
   fitStageToViewport(CONFIG.compositionWidth, CONFIG.compositionHeight);
 
   window.addEventListener('resize', function () {
@@ -849,7 +922,11 @@ export function buildHardenedSandboxSrcDoc(
       ev.source && ev.source.postMessage({ type: 'STUDIO_FRAME_ACK', frameId: msg.frameId, frame: msg.payload.frame }, '*');
     } catch (e) {}
   });
-
+})();
+</script>
+${userModuleScriptBlock}
+<script>
+(function () {
   try {
     window.parent && window.parent.postMessage({ type: 'STUDIO_SANDBOX_READY' }, '*');
   } catch (e) {}

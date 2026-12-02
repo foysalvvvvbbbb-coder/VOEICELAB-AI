@@ -133,9 +133,41 @@ export function createProductionPhase6Router(
     try {
       const actor = await deps.resolveCallerActor(req);
       const output = getRenderJobOutputForActor(actor, String(req.params.jobId || '').trim());
+      const stat = fs.statSync(output.filePath);
+      const fileSize = stat.size;
+      const safeName = output.fileName.replace(/"/g, '');
+      const forceDownload = req.query.download === '1' || req.query.download === 'true';
+
       res.setHeader('Content-Type', output.mimeType);
-      res.setHeader('Content-Disposition', `attachment; filename="${output.fileName.replace(/"/g, '')}"`);
+      res.setHeader(
+        'Content-Disposition',
+        `${forceDownload ? 'attachment' : 'inline'}; filename="${safeName}"`
+      );
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=300');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+      if (rangeHeader && /^bytes=/i.test(rangeHeader)) {
+        const parts = rangeHeader.replace(/^bytes=/i, '').split('-');
+        const start = Math.max(0, parseInt(parts[0], 10) || 0);
+        const end = parts[1]
+          ? Math.min(fileSize - 1, parseInt(parts[1], 10))
+          : fileSize - 1;
+        if (start >= fileSize || end < start || Number.isNaN(end)) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        const chunkSize = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(chunkSize));
+        fs.createReadStream(output.filePath, { start, end }).pipe(res);
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(fileSize));
       fs.createReadStream(output.filePath).pipe(res);
     } catch (err) {
       sendPhase6Error(res, err);

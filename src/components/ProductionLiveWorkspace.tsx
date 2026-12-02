@@ -26,11 +26,13 @@ import type {
   ProductionStageRecord,
   SelectiveAiRevisionResult
 } from '../types/productionStudio.ts';
+import type { RenderQualityValidationReport } from '../types/productionPhase6.ts';
 import { ProductionPreviewPlayer } from './ProductionPreviewPlayer.tsx';
 
 export interface ProductionLiveWorkspaceProps {
   project: ProductionProject;
   projectsList: ProductionProjectSummary[];
+  assetDataMap?: Record<string, string>;
   onProjectUpdated: (next: ProductionProject) => void;
   onSelectProjectById: (projectId: string) => Promise<void>;
   onOpenVisualEditor: () => void;
@@ -46,6 +48,7 @@ export function abbreviateProjectId(projectId: string): string {
 export const ProductionLiveWorkspace: React.FC<ProductionLiveWorkspaceProps> = ({
   project,
   projectsList,
+  assetDataMap = {},
   onProjectUpdated,
   onSelectProjectById,
   onOpenVisualEditor,
@@ -61,6 +64,8 @@ export const ProductionLiveWorkspace: React.FC<ProductionLiveWorkspaceProps> = (
   const [pastRuns, setPastRuns] = useState<ProductionRunRecord[]>([]);
   const [isStartingRun, setIsStartingRun] = useState(false);
   const [isControllingRun, setIsControllingRun] = useState(false);
+  const [latestQualityReport, setLatestQualityReport] =
+    useState<RenderQualityValidationReport | null>(null);
 
   // Selective AI Revision state
   const [revisionInstruction, setRevisionInstruction] = useState('');
@@ -345,6 +350,28 @@ export const ProductionLiveWorkspace: React.FC<ProductionLiveWorkspaceProps> = (
           createdAt: activeRun.updatedAt
         }
       : null);
+
+  const trackedJobId = latestExportedVideo?.jobId || activeRun?.renderJobId || null;
+  useEffect(() => {
+    if (!trackedJobId || trackedJobId === 'job') {
+      setLatestQualityReport(null);
+      return;
+    }
+    let cancelled = false;
+    fetch(`/api/production-studio/v6/renders/${encodeURIComponent(trackedJobId)}`, {
+      credentials: 'include'
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.job?.qualityReport) {
+          setLatestQualityReport(data.job.qualityReport);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [trackedJobId, activeRun?.status]);
 
   return (
     <div className="space-y-6">
@@ -747,10 +774,24 @@ export const ProductionLiveWorkspace: React.FC<ProductionLiveWorkspaceProps> = (
             </div>
 
             <ProductionPreviewPlayer
-              project={project}
+              project={
+                project.scenes.length > 0 &&
+                project.sourceCode.entryMode === 'react' &&
+                (project.sourceCode.reactCode.includes('বাংলা কোড-টু-ভিডিও স্টুডিও') ||
+                  project.sourceCode.reactCode.includes('Editable Scene ·'))
+                  ? {
+                      ...project,
+                      sourceCode: { ...project.sourceCode, entryMode: 'scene-json' }
+                    }
+                  : project
+              }
+              assetDataMap={assetDataMap}
               onUpdateProjectDraft={(patch) =>
                 onProjectUpdated({
                   ...project,
+                  ...(patch.entryMode
+                    ? { sourceCode: { ...project.sourceCode, entryMode: patch.entryMode } }
+                    : {}),
                   ...(patch.scenes ? { scenes: patch.scenes } : {}),
                   ...(patch.timeline ? { timeline: patch.timeline } : {}),
                   ...(patch.subtitles ? { subtitles: patch.subtitles } : {}),
@@ -776,7 +817,7 @@ export const ProductionLiveWorkspace: React.FC<ProductionLiveWorkspaceProps> = (
                   </p>
                 </div>
                 <a
-                  href={latestExportedVideo.downloadUrl}
+                  href={`${latestExportedVideo.downloadUrl}${latestExportedVideo.downloadUrl.includes('?') ? '&' : '?'}download=1`}
                   download
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#42D9A0] px-3 py-1.5 text-xs font-bold text-[#0B1512]"
                 >
@@ -788,8 +829,51 @@ export const ProductionLiveWorkspace: React.FC<ProductionLiveWorkspaceProps> = (
                 key={latestExportedVideo.downloadUrl}
                 src={latestExportedVideo.downloadUrl}
                 controls
+                playsInline
+                preload="auto"
                 className="w-full rounded-lg border border-white/10 bg-black max-h-60"
               />
+              {latestQualityReport && (
+                <div
+                  className={`rounded-lg border p-2.5 text-[11px] space-y-1 ${
+                    latestQualityReport.passed
+                      ? 'border-emerald-500/30 bg-emerald-950/25 text-emerald-200'
+                      : 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+                  }`}
+                >
+                  <div className="font-semibold flex items-center justify-between">
+                    <span>
+                      Quality Gate: {latestQualityReport.passed ? 'PASSED' : 'FAILED'}
+                    </span>
+                    <span className="font-mono text-[10px]">
+                      {latestQualityReport.videoCodec || 'n/a'}/{latestQualityReport.audioCodec || 'n/a'} ·{' '}
+                      {latestQualityReport.durationSec}s
+                    </span>
+                  </div>
+                  <div className="text-[#A2B5AA]">
+                    Scenes: {latestQualityReport.scenesRendered}/{latestQualityReport.scenesExpected}
+                    {latestQualityReport.interSceneAvgDiff !== null
+                      ? ` · Scene Diff MAD ${latestQualityReport.interSceneAvgDiff}`
+                      : ''}
+                    {latestQualityReport.bengaliTextPresent
+                      ? ` · Bengali Font ${latestQualityReport.bengaliFontVerified ? 'Verified' : 'Missing'}`
+                      : ''}
+                    {latestQualityReport.audioMeanVolumeDb !== null
+                      ? ` · Audio ${latestQualityReport.audioMeanVolumeDb} dB`
+                      : ''}
+                  </div>
+                  {latestQualityReport.failures.length > 0 && (
+                    <div className="text-rose-300">
+                      Failures: {latestQualityReport.failures.join(' | ')}
+                    </div>
+                  )}
+                  {latestQualityReport.warnings.length > 0 && (
+                    <div className="text-amber-300">
+                      Warnings: {latestQualityReport.warnings.join(' | ')}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

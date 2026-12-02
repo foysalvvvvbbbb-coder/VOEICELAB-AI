@@ -1,5 +1,7 @@
 import express from 'express';
+import fs from 'fs';
 import multer from 'multer';
+import path from 'path';
 import type {
   ProductionAspectRatio,
   ProductionEntryMode,
@@ -182,6 +184,31 @@ export function createProductionStudioRouter(
     res.status(200).type('application/json').json({
       templates: PRODUCTION_PROJECT_TEMPLATES
     });
+  });
+
+  // 1B. Bundled OFL Noto fonts (Bengali & Latin) so sandboxed Preview uses the exact same TTF fonts as FFmpeg export
+  const ALLOWED_BUNDLED_FONTS = new Set([
+    'NotoSansBengali-Regular.ttf',
+    'NotoSansBengali-Bold.ttf',
+    'NotoSans-Regular.ttf',
+    'NotoSans-Bold.ttf'
+  ]);
+  router.get('/fonts/:fontFile', (req, res) => {
+    const fileName = String(req.params.fontFile || '').trim();
+    if (!ALLOWED_BUNDLED_FONTS.has(fileName)) {
+      res.status(404).type('application/json').json({ error: 'Font not found.' });
+      return;
+    }
+    const fontPath = path.resolve(process.cwd(), 'src', 'server', 'assets', 'fonts', fileName);
+    if (!fs.existsSync(fontPath)) {
+      res.status(404).type('application/json').json({ error: 'Bundled font file missing on server.' });
+      return;
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Content-Type', 'font/ttf');
+    res.sendFile(fontPath);
   });
 
   // 2. Caller Studio Settings

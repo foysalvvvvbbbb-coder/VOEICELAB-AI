@@ -1991,6 +1991,7 @@ export const ProductionStudioWorkspace: React.FC = () => {
                 <ProductionLiveWorkspace
                   project={activeProject}
                   projectsList={projects}
+                  assetDataMap={assetDataMap}
                   onProjectUpdated={(nextProj) => {
                     setActiveProject(nextProj);
                     syncDraftFromProject(nextProj);

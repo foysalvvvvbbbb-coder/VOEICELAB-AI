@@ -27,6 +27,8 @@ import {
   synchronizeProjectTimelineWithScenes,
   updateProductionProject
 } from './productionStudioStore.ts';
+import { GoogleGenAI } from '@google/genai';
+import { resolveRuntimeGeminiApiKey } from './aiPipelines.ts';
 import {
   enqueueRenderJobForActor,
   getRenderJobForActor
@@ -249,6 +251,216 @@ function createSyntheticNarrationWavBuffer(durationSec: number, seedText: string
   }
 
   return buffer;
+}
+
+function wrapPcm16ToWav(pcmData: Buffer, sampleRate = 24000, numChannels = 1): Buffer {
+  const header = Buffer.alloc(44);
+  const byteRate = sampleRate * numChannels * 2;
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcmData.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(numChannels * 2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcmData.length, 40);
+  return Buffer.concat([header, pcmData]);
+}
+
+async function synthesizeProductionNarrationWav(
+  narrationText: string,
+  fallbackDurationSec: number
+): Promise<{ buffer: Buffer; engine: 'gemini-3.8-flash-lite-tts' | 'fallback-cadence-wav'; voiceName: string }> {
+  const apiKey = resolveRuntimeGeminiApiKey();
+  const cleanText = String(narrationText || '').trim().slice(0, 1200);
+
+  if (apiKey && apiKey !== 'MY_GEMINI_API_KEY' && apiKey.length > 16 && cleanText.length > 0) {
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+      });
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model: 'gemini-3.8-flash-lite-tts',
+          contents: [{ parts: [{ text: cleanText }] }],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: 'Aoede' }
+              }
+            }
+          }
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Gemini TTS timeout')), 22_000)
+        )
+      ]);
+      const part = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      const b64 = part?.inlineData?.data;
+      if (b64) {
+        const rawBuf = Buffer.from(b64, 'base64');
+        if (rawBuf.length > 512) {
+          const isAlreadyWav = rawBuf.subarray(0, 4).toString('ascii') === 'RIFF';
+          return {
+            buffer: isAlreadyWav ? rawBuf : wrapPcm16ToWav(rawBuf, 24000, 1),
+            engine: 'gemini-3.8-flash-lite-tts',
+            voiceName: 'Gemini Neural Narrator (Aoede)'
+          };
+        }
+      }
+    } catch {
+      // Fall through cleanly to local cadence synthesizer if TTS API is unavailable
+    }
+  }
+
+  return {
+    buffer: createSyntheticNarrationWavBuffer(fallbackDurationSec, cleanText || 'VoiceLab AI'),
+    engine: 'fallback-cadence-wav',
+    voiceName: 'VoiceLab Local Cadence Fallback'
+  };
+}
+
+async function generateSceneArtworkPngBuffer(params: {
+  sceneIndex: number;
+  width: number;
+  height: number;
+  accentColor: string;
+}): Promise<Buffer> {
+  const { Resvg } = await import('@resvg/resvg-js');
+  const w = Math.max(640, Math.min(1280, params.width));
+  const h = Math.max(480, Math.min(1280, params.height));
+  const variant = params.sceneIndex % 3;
+
+  let svg = '';
+  if (variant === 0) {
+    // Scene 1: Emerald-Teal Dawn Studio Horizon + Illuminated Waveform Rings & Mountain Silhouettes
+    svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <linearGradient id="sky0" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#07221B" />
+          <stop offset="48%" stop-color="#0F4C3C" />
+          <stop offset="100%" stop-color="#1A7A5E" />
+        </linearGradient>
+        <radialGradient id="sun0" cx="76%" cy="34%" r="44%">
+          <stop offset="0%" stop-color="#A7F3D0" stop-opacity="0.95" />
+          <stop offset="32%" stop-color="#34D399" stop-opacity="0.52" />
+          <stop offset="100%" stop-color="#064E3B" stop-opacity="0" />
+        </radialGradient>
+        <linearGradient id="hill0" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stop-color="#134E4A" stop-opacity="0.92" />
+          <stop offset="100%" stop-color="#041512" stop-opacity="0.98" />
+        </linearGradient>
+      </defs>
+      <rect width="1280" height="720" fill="url(#sky0)" />
+      <rect width="1280" height="720" fill="url(#sun0)" />
+      <g opacity="0.22" stroke="#6EE7B7" stroke-width="1.5" fill="none">
+        <line x1="0" y1="140" x2="1280" y2="140" />
+        <line x1="0" y1="280" x2="1280" y2="280" />
+        <line x1="0" y1="420" x2="1280" y2="420" />
+        <line x1="260" y1="0" x2="260" y2="720" />
+        <line x1="640" y1="0" x2="640" y2="720" />
+        <line x1="1020" y1="0" x2="1020" y2="720" />
+      </g>
+      <circle cx="960" cy="245" r="145" fill="none" stroke="#6EE7B7" stroke-opacity="0.45" stroke-width="3" />
+      <circle cx="960" cy="245" r="205" fill="none" stroke="#34D399" stroke-opacity="0.3" stroke-width="2" stroke-dasharray="14 10" />
+      <circle cx="960" cy="245" r="82" fill="#34D399" fill-opacity="0.28" stroke="#A7F3D0" stroke-width="4" />
+      <g transform="translate(888, 210)" fill="#ECFDF5">
+        <rect x="0" y="24" width="12" height="32" rx="6" />
+        <rect x="22" y="10" width="12" height="60" rx="6" />
+        <rect x="44" y="0" width="12" height="80" rx="6" />
+        <rect x="66" y="16" width="12" height="48" rx="6" />
+        <rect x="88" y="6" width="12" height="68" rx="6" />
+        <rect x="110" y="20" width="12" height="40" rx="6" />
+        <rect x="132" y="28" width="12" height="24" rx="6" />
+      </g>
+      <path d="M0,560 Q220,450 480,520 T980,470 T1280,530 L1280,720 L0,720 Z" fill="url(#hill0)" />
+      <path d="M0,620 Q340,540 660,600 T1280,575 L1280,720 L0,720 Z" fill="#06221B" opacity="0.92" />
+      <circle cx="210" cy="110" r="6" fill="#A7F3D0" opacity="0.7" />
+      <circle cx="520" cy="90" r="4" fill="#6EE7B7" opacity="0.6" />
+      <circle cx="1140" cy="120" r="8" fill="#A7F3D0" opacity="0.75" />
+    </svg>`;
+  } else if (variant === 1) {
+    // Scene 2: Deep Royal Sapphire-Cyan Architecture + Glowing Analytical Telemetry Panels & Light Beams
+    svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <linearGradient id="sky1" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#0A1935" />
+          <stop offset="50%" stop-color="#12386E" />
+          <stop offset="100%" stop-color="#0E638D" />
+        </linearGradient>
+        <radialGradient id="glow1" cx="78%" cy="46%" r="50%">
+          <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.85" />
+          <stop offset="40%" stop-color="#38BDF8" stop-opacity="0.38" />
+          <stop offset="100%" stop-color="#0C4A6E" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <rect width="1280" height="720" fill="url(#sky1)" />
+      <rect width="1280" height="720" fill="url(#glow1)" />
+      <polygon points="720,0 1280,0 1280,720 560,720" fill="#0284C7" fill-opacity="0.14" />
+      <g transform="translate(760, 120)">
+        <rect x="0" y="0" width="440" height="270" rx="24" fill="#08203D" fill-opacity="0.78" stroke="#38BDF8" stroke-width="3" />
+        <rect x="28" y="28" width="160" height="16" rx="8" fill="#7DD3FC" fill-opacity="0.85" />
+        <rect x="28" y="58" width="110" height="10" rx="5" fill="#38BDF8" fill-opacity="0.45" />
+        <rect x="34" y="185" width="42" height="58" rx="8" fill="#0EA5E9" />
+        <rect x="94" y="145" width="42" height="98" rx="8" fill="#38BDF8" />
+        <rect x="154" y="110" width="42" height="133" rx="8" fill="#7DD3FC" />
+        <rect x="214" y="155" width="42" height="88" rx="8" fill="#0284C7" />
+        <rect x="274" y="90" width="42" height="153" rx="8" fill="#BAE6FD" />
+        <rect x="334" y="128" width="42" height="115" rx="8" fill="#38BDF8" />
+      </g>
+      <g transform="translate(820, 425)">
+        <rect x="0" y="0" width="380" height="175" rx="22" fill="#0A284A" fill-opacity="0.8" stroke="#7DD3FC" stroke-width="2.5" />
+        <polyline points="28,132 95,88 160,108 232,46 300,72 352,28" fill="none" stroke="#7DD3FC" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+        <circle cx="232" cy="46" r="10" fill="#E0F2FE" />
+        <circle cx="352" cy="28" r="11" fill="#38BDF8" stroke="#FFFFFF" stroke-width="3" />
+      </g>
+      <path d="M0,590 C300,520 520,660 880,610 C1060,585 1180,625 1280,600 L1280,720 L0,720 Z" fill="#06162E" opacity="0.88" />
+    </svg>`;
+  } else {
+    // Scene 3: Warm Amber-Gold & Royal Plum Cinematic Sunset Horizon + Concentric Prism & Bokeh
+    svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 1280 720" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <linearGradient id="sky2" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#22102E" />
+          <stop offset="52%" stop-color="#5B2344" />
+          <stop offset="100%" stop-color="#B45309" />
+        </linearGradient>
+        <radialGradient id="sun2" cx="76%" cy="42%" r="48%">
+          <stop offset="0%" stop-color="#FEF3C7" stop-opacity="0.96" />
+          <stop offset="35%" stop-color="#F59E0B" stop-opacity="0.58" />
+          <stop offset="100%" stop-color="#78350F" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <rect width="1280" height="720" fill="url(#sky2)" />
+      <rect width="1280" height="720" fill="url(#sun2)" />
+      <g fill="none" stroke="#FDE68A">
+        <circle cx="970" cy="310" r="110" stroke-width="4" stroke-opacity="0.7" />
+        <circle cx="970" cy="310" r="175" stroke-width="2.5" stroke-opacity="0.45" />
+        <circle cx="970" cy="310" r="245" stroke-width="2" stroke-opacity="0.28" stroke-dasharray="16 12" />
+      </g>
+      <polygon points="970,195 1070,310 970,425 870,310" fill="#F59E0B" fill-opacity="0.34" stroke="#FEF3C7" stroke-width="4" />
+      <polygon points="970,235 1035,310 970,385 905,310" fill="#FDE68A" fill-opacity="0.48" />
+      <circle cx="240" cy="145" r="22" fill="#FDE68A" fill-opacity="0.18" />
+      <circle cx="480" cy="210" r="14" fill="#F59E0B" fill-opacity="0.28" />
+      <circle cx="670" cy="115" r="18" fill="#FEF3C7" fill-opacity="0.22" />
+      <circle cx="1165" cy="155" r="16" fill="#FEF3C7" fill-opacity="0.32" />
+      <path d="M0,555 Q310,485 640,565 T1280,525 L1280,720 L0,720 Z" fill="#2A1228" opacity="0.9" />
+      <path d="M0,625 Q400,565 820,635 T1280,605 L1280,720 L0,720 Z" fill="#16091A" opacity="0.95" />
+    </svg>`;
+  }
+
+  const resvg = new Resvg(svg, {
+    fitTo: { mode: 'width', value: w },
+    font: { loadSystemFonts: false }
+  });
+  return Buffer.from(resvg.render().asPng());
 }
 
 function formatSrtTimestamp(ms: number): string {
@@ -780,6 +992,11 @@ async function executeSingleProductionStage(params: {
           }
         ];
 
+        const transitionTypes: Array<'fade' | 'dissolve' | 'slide-left'> = [
+          'fade',
+          'dissolve',
+          'slide-left'
+        ];
         return {
           sceneId,
           title: beat.title,
@@ -789,8 +1006,8 @@ async function executeSingleProductionStage(params: {
           layers,
           transitionIn: {
             transitionId: `tr_${sceneId}_in`,
-            type: 'fade',
-            durationMs: 400,
+            type: transitionTypes[idx % transitionTypes.length],
+            durationMs: 420,
             easing: 'ease-out'
           },
           transitionOut: {
@@ -811,7 +1028,11 @@ async function executeSingleProductionStage(params: {
       }
 
       await updateProductionProject(actor, project.projectId, {
-        scenes: nextScenes
+        scenes: nextScenes,
+        sourceCode: {
+          ...project.sourceCode,
+          entryMode: 'scene-json'
+        }
       });
       stage.summary = `Generated/updated ${nextScenes.length} editable scenes (${run.preservedSceneIds.length} scenes strictly preserved).`;
       break;
@@ -822,23 +1043,28 @@ async function executeSingleProductionStage(params: {
       const durationSec = Math.max(2, Math.round(totalMs / 1000));
       const fullNarration =
         (project.script || []).map((s) => s.narrationText).join(' ') || latestInstruction;
-      const wavBuffer = createSyntheticNarrationWavBuffer(durationSec, fullNarration);
+      const synth = await synthesizeProductionNarrationWav(fullNarration, durationSec);
 
       const savedAudio = await saveProjectAssetForActor(actor, project.projectId, {
-        buffer: wavBuffer,
+        buffer: synth.buffer,
         originalName: `voicelab_narration_${project.projectId}.wav`,
         mimeType: 'audio/wav',
         sourceOrigin: 'voicelab-tts',
         durationSec,
-        voicelabVoiceName: 'VoiceLab Studio Neural Narrator'
+        voicelabVoiceName: synth.voiceName
       });
 
-      stage.summary = `Synthesized and stored project voiceover audio (${savedAudio.asset.name}, ${durationSec}s WAV).`;
+      stage.summary =
+        synth.engine === 'gemini-3.8-flash-lite-tts'
+          ? `Synthesized neural narration via Gemini TTS (${savedAudio.asset.name}, ${Math.round(synth.buffer.length / 1024)} KB WAV).`
+          : `Generated local fallback narration audio (${savedAudio.asset.name}, ${durationSec}s WAV; configure GEMINI_API_KEY for neural speech).`;
       break;
     }
 
     case 'visual-asset-generation': {
       const nowIso = new Date().toISOString();
+      const preservedSet = new Set(run.preservedSceneIds);
+      const refreshedForVisuals = getProductionProjectForActor(actor, project.projectId);
       const generatedSvgs: ProductionSvgGraphic[] = beats.map((beat, idx) => ({
         id: `svg_badge_${idx + 1}`,
         name: `Scene ${idx + 1} Accent Badge`,
@@ -852,16 +1078,79 @@ async function executeSingleProductionStage(params: {
 </svg>`
       }));
 
+      // Generate real per-scene PNG artwork assets and attach them to scene image layers
+      const artWidth = dims.height > dims.width ? 720 : 1280;
+      const artHeight = dims.height > dims.width ? 1280 : 720;
+      const updatedScenes: ProductionScene[] = [];
+      let createdPngCount = 0;
+
+      for (let idx = 0; idx < refreshedForVisuals.scenes.length; idx++) {
+        const sc = refreshedForVisuals.scenes[idx];
+        const alreadyHasVisualMedia = sc.layers.some(
+          (ly) =>
+            (ly.type === 'image' || ly.type === 'video') &&
+            (Boolean(ly.props?.assetId) || Boolean(ly.props?.src))
+        );
+        if (preservedSet.has(sc.sceneId) || alreadyHasVisualMedia) {
+          updatedScenes.push(sc);
+          continue;
+        }
+
+        const beat = beats[idx % beats.length];
+        const pngBuffer = await generateSceneArtworkPngBuffer({
+          sceneIndex: idx,
+          width: artWidth,
+          height: artHeight,
+          accentColor: beat.accentColor
+        });
+        const savedImg = await saveProjectAssetForActor(actor, project.projectId, {
+          buffer: pngBuffer,
+          originalName: `scene_${idx + 1}_artwork_${sc.sceneId}.png`,
+          mimeType: 'image/png',
+          sourceOrigin: 'embedded'
+        });
+        createdPngCount += 1;
+
+        const backdropLayer: ProductionLayer = {
+          layerId: `layer_artwork_${sc.sceneId}`,
+          type: 'image',
+          name: `Scene ${idx + 1} Visual Artwork`,
+          visible: true,
+          locked: false,
+          x: 0,
+          y: 0,
+          width: dims.width,
+          height: dims.height,
+          rotationDeg: 0,
+          opacity: 1,
+          zIndex: 0,
+          startMs: 0,
+          endMs: sc.durationMs || 4000,
+          props: {
+            assetId: savedImg.asset.assetId,
+            assetName: savedImg.asset.name,
+            objectFit: 'cover',
+            borderRadius: 0
+          }
+        };
+
+        updatedScenes.push({
+          ...sc,
+          layers: [backdropLayer, ...sc.layers.filter((l) => l.layerId !== backdropLayer.layerId)]
+        });
+      }
+
       // Keep existing SVGs and merge new ones
       const existingIds = new Set(generatedSvgs.map((g) => g.id));
       const mergedSvgs = [
         ...generatedSvgs,
-        ...(project.svgGraphics || []).filter((g) => !existingIds.has(g.id))
+        ...(refreshedForVisuals.svgGraphics || []).filter((g) => !existingIds.has(g.id))
       ];
       await updateProductionProject(actor, project.projectId, {
+        scenes: updatedScenes,
         svgGraphics: mergedSvgs
       });
-      stage.summary = `Generated ${generatedSvgs.length} vector visual assets linked to project scenes.`;
+      stage.summary = `Generated ${createdPngCount} real per-scene PNG visual artwork assets + ${generatedSvgs.length} SVG emblems linked to scenes.`;
       break;
     }
 
@@ -1030,8 +1319,8 @@ async function executeSingleProductionStage(params: {
       run.renderJobId = job.jobId;
       writeRunRecordSync(run);
 
-      // Wait for real FFmpeg render job to finish (up to 45s)
-      const deadline = Date.now() + 45000;
+      // Wait for real FFmpeg render + post-render QA gate to finish (up to 60s)
+      const deadline = Date.now() + 60000;
       let latestJob = getRenderJobForActor(actor, job.jobId);
       while (
         Date.now() < deadline &&
@@ -1046,12 +1335,17 @@ async function executeSingleProductionStage(params: {
       }
 
       if (latestJob.status === 'failed') {
-        throw new Error(latestJob.error || 'FFmpeg video rendering failed.');
+        throw new Error(latestJob.error || 'FFmpeg video rendering or quality validation failed.');
       }
+
+      const qa = latestJob.qualityReport;
+      const qaTag = qa
+        ? ` · QA ${qa.passed ? 'PASSED' : 'FAILED'} (${qa.scenesRendered}/${qa.scenesExpected} scenes${qa.bengaliTextPresent ? `, Bengali font ${qa.bengaliFontVerified ? 'verified' : 'missing'}` : ''}${qa.audioMeanVolumeDb !== null ? `, audio ${qa.audioMeanVolumeDb} dB` : ''})`
+        : '';
 
       stage.summary =
         latestJob.status === 'completed'
-          ? `Rendered MP4 video via FFmpeg (Job ${latestJob.jobId}, ${Math.round((latestJob.outputSizeBytes || 0) / 1024)} KB).`
+          ? `Rendered & verified MP4 (Job ${latestJob.jobId}, ${Math.round((latestJob.outputSizeBytes || 0) / 1024)} KB${qaTag}).`
           : `Render job ${latestJob.jobId} queued (${latestJob.status}).`;
       break;
     }

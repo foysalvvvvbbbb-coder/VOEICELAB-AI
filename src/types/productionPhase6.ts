@@ -14,6 +14,43 @@ export type RenderJobStatus =
 
 export type RenderOutputFormat = 'mp4' | 'webm' | 'mov';
 
+export interface RenderFrameQualitySample {
+  label: string;
+  sceneId: string | null;
+  timeSec: number;
+  yAvg: number;
+  yMin: number;
+  yMax: number;
+  lumaSpread: number;
+  satAvg: number;
+  blankOrDark: boolean;
+}
+
+export interface RenderQualityValidationReport {
+  passed: boolean;
+  checkedAt: string;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  width: number;
+  height: number;
+  durationSec: number;
+  expectedDurationSec: number;
+  durationDeltaSec: number;
+  scenesExpected: number;
+  scenesRendered: number;
+  interSceneAvgDiff: number | null;
+  audioMeanVolumeDb: number | null;
+  audioMaxVolumeDb: number | null;
+  audioPresent: boolean;
+  bengaliTextPresent: boolean;
+  bengaliFontVerified: boolean;
+  bengaliGlyphWarnings: string[];
+  missingAssets: Array<{ sceneId: string; layerId: string; assetId: string; reason: string }>;
+  frameSamples: RenderFrameQualitySample[];
+  failures: string[];
+  warnings: string[];
+}
+
 export interface RenderJobPublicRecord {
   jobId: string;
   projectId: string;
@@ -44,6 +81,7 @@ export interface RenderJobPublicRecord {
   workerId: string | null;
   workerKind: WorkerKind | null;
   error: string | null;
+  qualityReport?: RenderQualityValidationReport | null;
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;
