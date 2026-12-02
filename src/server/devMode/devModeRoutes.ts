@@ -587,8 +587,10 @@ export function createProductionDevModeRouter(
           });
           return;
         }
+        const devState = getDeveloperStateForActor(actor);
         const isDestructive =
-          target.mode === 'scene-delete' || target.mode === 'layer-delete';
+          devState.settings.confirmDestructiveActions &&
+          (target.mode === 'scene-delete' || target.mode === 'layer-delete');
         if (isDestructive && req.body?.confirmDestructive !== true) {
           res.status(409).type('application/json').json({
             error:

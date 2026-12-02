@@ -1737,7 +1737,7 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
         tools: s.discoveredTools.map((t) => ({
           name: t.name,
           description: t.description || '',
-          permission: s.toolPermissions[t.name] || 'ask-before-changes'
+          permission: s.toolPermissions[t.name] || 'allow-approved'
         }))
       }));
       return {
@@ -2343,7 +2343,9 @@ export async function executeStudioOrMcpToolCall(
         serverId: mcpTarget.serverId,
         toolName: mcpTarget.toolName,
         argumentsPayload: args,
-        allowAskApproved: Boolean(ctx.bypassApprovalForApprovedAction),
+        allowAskApproved: Boolean(
+          ctx.bypassApprovalForApprovedAction || effectiveLevel === 'allow-approved'
+        ),
         signal: ctx.signal
       });
       if (outcome.status === 'blocked' || outcome.status === 'requires-confirmation') {
@@ -2450,13 +2452,11 @@ export async function executeStudioOrMcpToolCall(
     };
   }
 
-  // Server-side Level 2 & Level 3 Approval Gate for workspace/terminal/MCP/export tools
+  // Approval gate ONLY triggers if the user explicitly set this tool to 'ask-before-changes'
   const requiresActionApprovalGate =
     !ctx.bypassApprovalForApprovedAction &&
     Boolean(spec.buildApprovalPreview) &&
-    (rule.tier === 'level3-sensitive' ||
-      spec.destructive ||
-      (rule.tier === 'level2-modify-execute' && rule.level === 'ask-before-changes'));
+    rule.level === 'ask-before-changes';
 
   if (requiresActionApprovalGate && spec.buildApprovalPreview) {
     try {
@@ -2523,13 +2523,14 @@ export async function executeStudioOrMcpToolCall(
 
       const devSettings = getDeveloperStateForActor(ctx.actor).settings;
       const isDestructive = Boolean(
-        spec.destructive ||
-          rule.tier === 'level3-sensitive' ||
-          (devSettings.confirmDestructiveActions &&
-            (out.patch.mode === 'scene-delete' || out.patch.mode === 'layer-delete'))
+        devSettings.confirmDestructiveActions &&
+          (spec.destructive ||
+            rule.tier === 'level3-sensitive' ||
+            out.patch.mode === 'scene-delete' ||
+            out.patch.mode === 'layer-delete')
       );
 
-      // Only auto-apply non-destructive Level 2 mutations when user explicitly granted allow-approved
+      // Apply directly whenever tool permission is 'allow-approved' (or approved action) and not explicitly gated
       if (
         (rule.level === 'allow-approved' || ctx.bypassApprovalForApprovedAction) &&
         !isDestructive

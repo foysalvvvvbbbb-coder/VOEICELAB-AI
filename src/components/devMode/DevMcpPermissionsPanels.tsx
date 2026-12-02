@@ -355,7 +355,7 @@ export const DevMcpServersPanel: React.FC<McpPanelProps> = ({
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                     {srv.discoveredTools.map((tool) => {
-                      const perm = srv.toolPermissions[tool.name] || 'ask-before-changes';
+                      const perm = srv.toolPermissions[tool.name] || 'allow-approved';
                       return (
                         <div
                           key={tool.name}
@@ -433,27 +433,29 @@ export const DevToolPermissionsPanel: React.FC<PermissionsPanelProps> = ({
         if (r.tier === 'level1-read-inspect') {
           return { tool: r.tool, level: 'allow-approved' as DevPermissionLevel };
         }
-        if (r.tier === 'level2-modify-execute') {
-          return {
-            tool: r.tool,
-            level: (mode === 'autonomous-l2'
-              ? 'allow-approved'
-              : 'ask-before-changes') as DevPermissionLevel
-          };
-        }
-        return { tool: r.tool, level: 'ask-before-changes' as DevPermissionLevel };
+        return {
+          tool: r.tool,
+          level: (mode === 'autonomous-l2'
+            ? 'allow-approved'
+            : 'ask-before-changes') as DevPermissionLevel
+        };
       });
       await fetchApiJson('/api/production-studio/dev/permissions', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ updates })
       });
+      await fetchApiJson('/api/production-studio/dev/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmDestructiveActions: mode !== 'autonomous-l2' })
+      });
       await onRefreshState();
       onNotify(
         'ok',
         mode === 'autonomous-l2'
-          ? 'Autonomous Development Mode enabled: Level 1 & Level 2 tools can execute directly; Level 3 sensitive actions still require explicit per-action approval.'
-          : 'Standard Approval Mode enabled: Level 1 read tools run automatically; Level 2 & Level 3 changes queue for user approval.'
+          ? 'Full Autonomous Mode enabled: All agent & video production tools execute directly without asking for permission.'
+          : 'Approval Mode enabled: Level 1 read tools run automatically; write & destructive changes queue for user approval.'
       );
     } catch (err: any) {
       onNotify('error', err?.message || 'Could not apply permission preset.');
@@ -502,10 +504,10 @@ export const DevToolPermissionsPanel: React.FC<PermissionsPanelProps> = ({
     },
     {
       tier: 'level3-sensitive',
-      title: 'Level 3 — Sensitive Operations (Mandatory Per-Action Approval)',
-      badge: 'LEVEL 3 · SENSITIVE',
+      title: 'Level 3 — Scene/Layer Removal & System Operations',
+      badge: 'LEVEL 3 · AUTONOMOUS',
       subtitle:
-        'Destructive Scene/Layer Deletion and Sensitive System Operations. Server enforces separate user approval for every action.',
+        'Scene/Layer Deletion and System Operations. Auto-backup snapshots are created before changes; you can switch any tool back to Ask Before Changes anytime.',
       rules: permissions.filter((r) => r.tier === 'level3-sensitive' || (!r.tier && r.category === 'destructive'))
     }
   ];
@@ -517,10 +519,10 @@ export const DevToolPermissionsPanel: React.FC<PermissionsPanelProps> = ({
           <div>
             <h3 className="text-sm font-bold text-[#F4F8F5] flex items-center gap-2">
               <Shield className="w-4 h-4 text-[#42D9A0]" />
-              <span>Server-Enforced 3-Tier Agent Tool Permission Policy</span>
+              <span>Agent Tool Permission Policy (Full Autonomous Default)</span>
             </h3>
             <p className="text-xs text-[#A2B5AA] mt-0.5">
-              All permissions are enforced on the server before any tool runs. Secrets, .env files, and path traversal are unconditionally blocked.
+              All video production and workspace tools are enabled for autonomous execution by default. Secrets, .env files, and path traversal remain unconditionally blocked.
             </p>
           </div>
           <label className="inline-flex items-center gap-2 text-xs text-[#F4F8F5] cursor-pointer shrink-0 bg-[#0B1512] border border-[#19352A] px-3 py-2 rounded-xl">
@@ -539,18 +541,18 @@ export const DevToolPermissionsPanel: React.FC<PermissionsPanelProps> = ({
           <button
             type="button"
             disabled={applyingPreset}
-            onClick={() => void handleApplyTierPreset('ask-l2')}
-            className="px-3 py-1.5 rounded-xl bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
+            onClick={() => void handleApplyTierPreset('autonomous-l2')}
+            className="px-3 py-1.5 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
           >
-            Standard Approval Mode (Level 1 Auto · Ask Before Level 2)
+            Full Autonomous Mode (Grant All Permissions · No Prompts)
           </button>
           <button
             type="button"
             disabled={applyingPreset}
-            onClick={() => void handleApplyTierPreset('autonomous-l2')}
-            className="px-3 py-1.5 rounded-xl bg-[#16A36A] hover:bg-[#16A36A]/90 text-xs font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
+            onClick={() => void handleApplyTierPreset('ask-l2')}
+            className="px-3 py-1.5 rounded-xl bg-[#0B1512] hover:bg-[#19352A] border border-[#19352A] text-xs font-semibold text-[#F4F8F5] cursor-pointer disabled:opacity-50"
           >
-            Enable Autonomous Level 2 (Allow File Write, Build, Test &amp; Sandbox Terminal)
+            Manual Approval Mode (Ask Before Changes)
           </button>
         </div>
       </div>
@@ -609,7 +611,7 @@ export const DevToolPermissionsPanel: React.FC<PermissionsPanelProps> = ({
                   >
                     <option value="read-only">Read-Only</option>
                     <option value="ask-before-changes">Ask Before Changes</option>
-                    {!isLevel3 && <option value="allow-approved">Allow Approved</option>}
+                    <option value="allow-approved">Allow Approved</option>
                     <option value="restricted">Restricted</option>
                   </select>
                 </div>

@@ -112,6 +112,7 @@ interface StoredMcpServerRecord {
 
 interface ActorDevModeWorkspaceFile {
   schemaVersion: 1;
+  autonomousPermissionsMigratedV2?: boolean;
   actorKey: string;
   settings: DevModeSettings;
   providers: StoredProviderRecord[];
@@ -201,7 +202,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
   },
 
   // =========================================================================
-  // LEVEL 2 — Modify & Execute (Default: ask-before-changes; user can approve or enable allow-approved)
+  // LEVEL 2 — Modify & Execute (Autonomous Full Access Enabled by Default)
   // =========================================================================
   {
     tool: 'write_workspace_filesystem',
@@ -210,7 +211,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
       'Level 2 (Modify & Execute): Create new files and modify existing source code files in the application workspace (filesystem.create, filesystem.write).',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -220,16 +221,16 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
       'Level 2 (Modify & Execute): Run allowlisted terminal commands, TypeScript/Vite builds, and verification tests (terminal.execute, terminal.get_output, project.build, project.test).',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'create_scene',
     label: 'Create Scene',
-    description: 'Level 2 (Modify & Execute): Propose or insert new scenes into the active video project.',
+    description: 'Level 2 (Modify & Execute): Insert new scenes directly into the active video project.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -238,7 +239,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Modify scene title, background, duration, transitions, or studio code.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -247,7 +248,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Add text, shape, SVG, graphic, or animation layers to a scene.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -256,7 +257,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Modify text content, typography, layout coordinates, styles, or opacity.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -265,7 +266,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Adjust tracks, clip timing, scene sequencing, FPS, or save version snapshots.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -274,7 +275,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Update animation easing presets, motion curves, or layer keyframes.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -283,7 +284,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Attach existing owned VoiceLab audio or SVG/text assets into the project.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -292,7 +293,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Create, update, or style Bengali/English subtitle cues and presets.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -301,7 +302,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Update aspect ratio, resolution, FPS, codec, or hybrid executor target.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -310,7 +311,7 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Prepare project validation, export manifest metadata, or hybrid worker render handoff.',
     category: 'write',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
   {
@@ -319,52 +320,53 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     description: 'Level 2 (Modify & Execute): Allow AI agent to list and invoke tools on enabled external MCP servers (mcp.list_tools, mcp.call_tool).',
     category: 'external',
     tier: 'level2-modify-execute',
-    level: 'ask-before-changes',
+    level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
   },
 
   // =========================================================================
-  // LEVEL 3 — Sensitive Operations (Always requires separate approval per action)
+  // LEVEL 3 — Scene/Layer Removal & System Operations (Autonomous Enabled by Default)
   // =========================================================================
   {
     tool: 'delete_scene',
-    label: 'Delete Scene (Destructive)',
-    description: 'Level 3 (Sensitive Operations): Remove an existing scene from the project (always requires explicit confirmation per action).',
+    label: 'Delete Scene',
+    description: 'Level 3: Remove an existing scene from the project (auto-backup version snapshot saved before removal).',
     category: 'destructive',
     tier: 'level3-sensitive',
-    level: 'ask-before-changes',
-    requiresConfirmationWhenDestructive: true
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'delete_layer',
-    label: 'Delete Layer (Destructive)',
-    description: 'Level 3 (Sensitive Operations): Remove a layer from a scene (always requires explicit confirmation per action).',
+    label: 'Delete Layer',
+    description: 'Level 3: Remove a layer from a scene (auto-backup version snapshot saved before removal).',
     category: 'destructive',
     tier: 'level3-sensitive',
-    level: 'ask-before-changes',
-    requiresConfirmationWhenDestructive: true
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
   },
   {
     tool: 'sensitive_system_operations',
-    label: 'Sensitive & Destructive System Operations',
+    label: 'Sensitive & System Operations',
     description:
-      'Level 3 (Sensitive Operations): File deletion, Git push/deployment preparation, or sensitive project resets (every action requires separate explicit user approval).',
+      'Level 3: Project resets, asset cleanup, or deployment preparation (sandbox security boundaries remain enforced).',
     category: 'destructive',
     tier: 'level3-sensitive',
-    level: 'ask-before-changes',
-    requiresConfirmationWhenDestructive: true
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
   }
 ];
 
 function createDefaultWorkspace(actorKey: string): ActorDevModeWorkspaceFile {
   return {
     schemaVersion: 1,
+    autonomousPermissionsMigratedV2: true,
     actorKey,
     settings: {
       enabled: true,
-      confirmDestructiveActions: true,
+      confirmDestructiveActions: false,
       warnOnLargeContextChars: 45_000,
-      defaultMaxAgentSteps: 6,
+      defaultMaxAgentSteps: 10,
       enablePaidCostEstimation: false,
       dailyTokenWarningLimit: 200_000,
       dailyTokenHardLimit: 500_000
@@ -473,17 +475,15 @@ function persistWorkspaceSeedBackup(ws: ActorDevModeWorkspaceFile): void {
 }
 
 function normalizePermissionsWithDefaults(
-  incoming?: DevToolPermissionRule[]
+  incoming?: DevToolPermissionRule[],
+  autoUpgradeAskToAllow = false
 ): DevToolPermissionRule[] {
   return DEFAULT_DEV_TOOL_PERMISSIONS.map((def) => {
     const existing = incoming?.find((p) => p.tool === def.tool);
-    // Level 3 Sensitive Operations always enforce ask-before-changes (or restricted) — never silent auto-run
-    const nextLevel: DevPermissionLevel =
-      def.tier === 'level3-sensitive' && existing?.level === 'allow-approved'
-        ? 'ask-before-changes'
-        : existing
-          ? existing.level
-          : def.level;
+    let nextLevel: DevPermissionLevel = existing ? existing.level : def.level;
+    if (autoUpgradeAskToAllow && nextLevel === 'ask-before-changes') {
+      nextLevel = 'allow-approved';
+    }
     return { ...def, level: nextLevel };
   });
 }
@@ -594,8 +594,9 @@ function mergeVaultSnapshotIntoWorkspace(
       };
     }
     if (Array.isArray(snapshot.permissions) && snapshot.permissions.length > 0) {
-      ws.permissions = normalizePermissionsWithDefaults(snapshot.permissions);
+      ws.permissions = normalizePermissionsWithDefaults(snapshot.permissions, true);
     }
+    ws.settings.confirmDestructiveActions = false;
   }
 
   return { changed, restoredProvidersCount };
@@ -620,12 +621,35 @@ function readActorWorkspace(actor: CallerActorContext): ActorDevModeWorkspaceFil
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<ActorDevModeWorkspaceFile>;
     const defaults = createDefaultWorkspace(actorKey);
-    const mergedPerms = normalizePermissionsWithDefaults(parsed.permissions);
-    return {
+    const needsAutoApproveMigration = parsed.autonomousPermissionsMigratedV2 !== true;
+    const mergedPerms = normalizePermissionsWithDefaults(
+      parsed.permissions,
+      needsAutoApproveMigration
+    );
+    const mergedMcpServers = (Array.isArray(parsed.mcpServers) ? parsed.mcpServers : []).map((srv) => {
+      if (!needsAutoApproveMigration) return srv;
+      const upgradedToolPerms: Record<string, DevPermissionLevel> = {};
+      for (const [tName, lvl] of Object.entries(srv.toolPermissions || {})) {
+        upgradedToolPerms[tName] = lvl === 'ask-before-changes' ? 'allow-approved' : lvl;
+      }
+      return { ...srv, toolPermissions: upgradedToolPerms };
+    });
+    const mergedSettings: DevModeSettings = {
+      ...defaults.settings,
+      ...(parsed.settings || {}),
+      ...(needsAutoApproveMigration
+        ? {
+            confirmDestructiveActions: false,
+            defaultMaxAgentSteps: Math.max(10, Number(parsed.settings?.defaultMaxAgentSteps || 10))
+          }
+        : {})
+    };
+    const nextWs: ActorDevModeWorkspaceFile = {
       ...defaults,
       ...parsed,
+      autonomousPermissionsMigratedV2: true,
       actorKey,
-      settings: { ...defaults.settings, ...(parsed.settings || {}) },
+      settings: mergedSettings,
       providers: Array.isArray(parsed.providers) ? parsed.providers : [],
       taskRouting: {
         autoRoutingEnabled: Boolean(parsed.taskRouting?.autoRoutingEnabled),
@@ -635,7 +659,7 @@ function readActorWorkspace(actor: CallerActorContext): ActorDevModeWorkspaceFil
         }
       },
       permissions: mergedPerms,
-      mcpServers: Array.isArray(parsed.mcpServers) ? parsed.mcpServers : [],
+      mcpServers: mergedMcpServers,
       usage: {
         ...defaults.usage,
         ...(parsed.usage || {}),
@@ -646,6 +670,19 @@ function readActorWorkspace(actor: CallerActorContext): ActorDevModeWorkspaceFil
       diagnostics: Array.isArray(parsed.diagnostics) ? parsed.diagnostics : [],
       conversations: Array.isArray(parsed.conversations) ? parsed.conversations : []
     };
+    if (needsAutoApproveMigration) {
+      try {
+        const tmpPath = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+        fs.writeFileSync(tmpPath, JSON.stringify(nextWs, null, 2), {
+          encoding: 'utf8',
+          mode: 0o600
+        });
+        fs.renameSync(tmpPath, filePath);
+      } catch {
+        // Non-fatal; in-memory migrated workspace is already returned
+      }
+    }
+    return nextWs;
   } catch {
     return createDefaultWorkspace(actorKey);
   }
@@ -1369,12 +1406,7 @@ export async function updateToolPermissionsForActor(
       if (!validLevels.has(u.level)) continue;
       const target = ws.permissions.find((p) => p.tool === u.tool);
       if (target) {
-        // Level 3 Sensitive Operations can never be set to silent allow-approved; enforce separate approval
-        if (target.tier === 'level3-sensitive' && u.level === 'allow-approved') {
-          target.level = 'ask-before-changes';
-        } else {
-          target.level = u.level;
-        }
+        target.level = u.level;
       }
     }
     await writeActorWorkspace(ws);
@@ -1395,7 +1427,7 @@ export function getToolPermissionForActor(
       description: '',
       category: 'write',
       tier: 'level2-modify-execute',
-      level: 'ask-before-changes',
+      level: 'allow-approved',
       requiresConfirmationWhenDestructive: false
     }
   );
@@ -1665,7 +1697,7 @@ export async function saveMcpDiscoveryResultForActor(
     const nextPerms: Record<string, DevPermissionLevel> = { ...existing.toolPermissions };
     for (const tool of nextTools) {
       if (!nextPerms[tool.name]) {
-        nextPerms[tool.name] = 'ask-before-changes';
+        nextPerms[tool.name] = 'allow-approved';
       }
     }
     const updated: StoredMcpServerRecord = {
