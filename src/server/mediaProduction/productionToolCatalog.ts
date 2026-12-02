@@ -6,6 +6,7 @@ import { listPronunciationEntriesForActor } from './pronunciationDictionaryStore
 import { listSharedLibraryAssets } from './sharedAssetLibrary.ts';
 import { listSoundAndMusicPresets } from './soundAudioProductionService.ts';
 import { listAvailableVoiceStudioCapabilities } from './voiceProductionService.ts';
+import { discoverVisualGenerationProviders } from './visualGenerationService.ts';
 
 export type ProductionToolAvailability = 'available' | 'degraded' | 'unavailable';
 
@@ -81,6 +82,7 @@ export async function discoverProductionToolRegistryForActor(
 
   const ffmpegReady = Boolean(ffmpegCaps.ffmpegAvailable && ffmpegCaps.ffprobeAvailable);
   const clonedVoicesReady = voiceCaps.authorizedClonedVoices.filter((v) => v.hasConditioningAudio).length;
+  const visualProviders = discoverVisualGenerationProviders(actor);
 
   const tools: ProductionToolCatalogEntry[] = [
     {
@@ -582,6 +584,278 @@ export async function discoverProductionToolRegistryForActor(
         : 'FFmpeg unavailable in container.',
       errorHandling: 'Fails render honestly if frames are blank, Bengali glyphs missing, or narration audio is silent/synthetic.',
       usageCount: getProductionToolUsageCount('prod.render.video_and_validate')
+    },
+    {
+      toolId: 'prod.project.get_timeline',
+      agentToolName: 'project_get_timeline',
+      name: 'Complete Project Timeline Inspector (project.get_timeline)',
+      module: 'scenes-graphics-animation',
+      description:
+        'Read full project timeline, ordered scenes with exact startMs/endMs/layers, audio tracks, attached vs unattached audioAssets, visual assets, subtitles, version backups (e.g. Backup v14), and MainComposition sync status.',
+      inputSchema: { type: 'object', properties: { projectId: { type: 'string' } } },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          projectId: { type: 'string' },
+          totalDurationMs: { type: 'number' },
+          scenes: { type: 'array' },
+          unattachedAudioAssets: { type: 'array' }
+        }
+      },
+      requiredPermission: 'read_project',
+      permissionTier: 'level1-read-inspect',
+      providerDependencies: ['production-studio-store'],
+      supportedFileTypes: ['application/json'],
+      availabilityStatus: 'available',
+      availabilityReason: 'Direct read access to complete project timeline, assets, and version snapshots.',
+      errorHandling: 'Read-only inspection bound to authenticated actor Project ID.',
+      usageCount: getProductionToolUsageCount('prod.project.get_timeline')
+    },
+    {
+      toolId: 'prod.timeline.attach_audio',
+      agentToolName: 'timeline_attach_audio',
+      name: 'Scene Audio Timeline Attachment & Duration Alignment (timeline.attach_audio)',
+      module: 'audio-mixing',
+      description:
+        'Safely attach existing verified audio assets to specific scenes/timeline tracks without regenerating audio or destructively stretching speech; supports exact targetTotalDurationMs (e.g. 30000ms) via natural visual padding while preserving prior version backups.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          assetId: { type: 'string' },
+          sceneId: { type: 'string' },
+          attachments: { type: 'array' },
+          autoMatchUnattachedNarrationToScenes: { type: 'boolean' },
+          alignSceneDurationsToAudio: { type: 'boolean' },
+          targetTotalDurationMs: { type: 'number' }
+        }
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          projectId: { type: 'string' },
+          attachedClips: { type: 'array' },
+          totalDurationMs: { type: 'number' },
+          audioStretchingUsed: { type: 'boolean' }
+        }
+      },
+      requiredPermission: 'modify_timeline',
+      permissionTier: 'level2-modify-execute',
+      providerDependencies: ['production-studio-store', 'ffprobe'],
+      supportedFileTypes: ['audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/flac'],
+      availabilityStatus: ffmpegReady ? 'available' : 'unavailable',
+      availabilityReason: ffmpegReady
+        ? 'Live FFprobe/PCM speech integrity check + non-destructive scene timeline attachment active.'
+        : 'FFprobe unavailable.',
+      errorHandling: 'Verifies audio integrity before attaching; creates a new version snapshot so prior backups remain intact.',
+      usageCount: getProductionToolUsageCount('prod.timeline.attach_audio')
+    },
+    {
+      toolId: 'prod.timeline.update_scene',
+      agentToolName: 'timeline_update_scene',
+      name: 'Direct Timeline Scene Editor (timeline.update_scene)',
+      module: 'scenes-graphics-animation',
+      description:
+        'Update scene duration, title, backgroundColor, notes, narrationText, order, or transitions directly while preserving existing layers/assets and keeping scene-bound narration clips synchronized.',
+      inputSchema: {
+        type: 'object',
+        required: ['sceneId'],
+        properties: {
+          sceneId: { type: 'string' },
+          durationMs: { type: 'number' },
+          title: { type: 'string' },
+          backgroundColor: { type: 'string' },
+          narrationText: { type: 'string' }
+        }
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          projectId: { type: 'string' },
+          totalDurationMs: { type: 'number' }
+        }
+      },
+      requiredPermission: 'edit_scene',
+      permissionTier: 'level2-modify-execute',
+      providerDependencies: ['production-studio-store'],
+      supportedFileTypes: ['application/json'],
+      availabilityStatus: 'available',
+      availabilityReason: 'Direct non-destructive timeline scene updates with automatic audio & MainComposition sync active.',
+      errorHandling: 'Preserves existing layers, assets, and prior version snapshots.',
+      usageCount: getProductionToolUsageCount('prod.timeline.update_scene')
+    },
+    {
+      toolId: 'prod.timeline.update_subtitle',
+      agentToolName: 'timeline_update_subtitle',
+      name: 'Direct Timeline Subtitle Synchronizer (timeline.update_subtitle)',
+      module: 'subtitle-srt',
+      description:
+        'Update subtitle cues, patch individual cues, or synchronize subtitles directly to each scene and attached narration clip without mutating original Bengali/Arabic/English spelling.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          syncFromScenesAndNarration: { type: 'boolean' },
+          items: { type: 'array' },
+          patchCue: { type: 'object' },
+          enabled: { type: 'boolean' },
+          burnIn: { type: 'boolean' }
+        }
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          cueCount: { type: 'number' },
+          validation: { type: 'object' }
+        }
+      },
+      requiredPermission: 'modify_subtitles',
+      permissionTier: 'level2-modify-execute',
+      providerDependencies: ['production-studio-store'],
+      supportedFileTypes: ['application/x-subrip'],
+      availabilityStatus: 'available',
+      availabilityReason: 'Direct scene-narration subtitle synchronization and validation active.',
+      errorHandling: 'Guarantees strictly monotonic, zero-overlap cues and creates a version backup.',
+      usageCount: getProductionToolUsageCount('prod.timeline.update_subtitle')
+    },
+    {
+      toolId: 'prod.media.generate_visual',
+      agentToolName: 'media_generate_visual',
+      name: 'Visual Asset Generator (media.generate_visual)',
+      module: 'scenes-graphics-animation',
+      description:
+        'Generate real scene visual images through a configured server-side Visual Provider Adapter (Gemini Image or OpenAI-compatible Images API) and save/attach to project scenes. Reports required configuration honestly when unconfigured.',
+      inputSchema: {
+        type: 'object',
+        required: ['prompt'],
+        properties: {
+          prompt: { type: 'string' },
+          sceneId: { type: 'string' },
+          aspectRatio: { type: 'string' },
+          layerRole: { type: 'string' }
+        }
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          generated: { type: 'boolean' },
+          configured: { type: 'boolean' },
+          assetId: { type: 'string' }
+        }
+      },
+      requiredPermission: 'import_assets',
+      permissionTier: 'level2-modify-execute',
+      providerDependencies: ['gemini-image-adapter', 'openai-compatible-image-adapter'],
+      supportedFileTypes: ['image/png', 'image/jpeg', 'image/webp'],
+      availabilityStatus: visualProviders.anyConfigured ? 'available' : 'unavailable',
+      availabilityReason: visualProviders.anyConfigured
+        ? `Live visual generation active via ${visualProviders.activeProviderId}.`
+        : 'No visual-generation API provider configured (set GEMINI_API_KEY or OPENAI_API_KEY / Developer Mode image provider). Use assets_use_library_asset / media_attach_asset for verified local assets.',
+      errorHandling: 'Never fakes realistic AI images when unconfigured; returns VISUAL_PROVIDER_NOT_CONFIGURED with setup steps.',
+      usageCount: getProductionToolUsageCount('prod.media.generate_visual')
+    },
+    {
+      toolId: 'prod.media.attach_asset',
+      agentToolName: 'media_attach_asset',
+      name: 'Scene Media Asset Attachment (media.attach_asset)',
+      module: 'scenes-graphics-animation',
+      description:
+        'Attach an existing verified project asset (image, video, SVG, or audio) by assetId to a specific scene with role/layout while preserving all existing scenes, layers, and assets.',
+      inputSchema: {
+        type: 'object',
+        required: ['sceneId', 'assetId'],
+        properties: {
+          sceneId: { type: 'string' },
+          assetId: { type: 'string' },
+          role: { type: 'string' }
+        }
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          layerId: { type: 'string' },
+          assetKind: { type: 'string' }
+        }
+      },
+      requiredPermission: 'edit_layer',
+      permissionTier: 'level2-modify-execute',
+      providerDependencies: ['production-studio-store'],
+      supportedFileTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml', 'video/mp4', 'audio/wav'],
+      availabilityStatus: 'available',
+      availabilityReason: 'Direct verified storage check and non-destructive scene layer attachment active.',
+      errorHandling: 'Verifies asset file exists in storage before attaching; never deletes unrelated layers.',
+      usageCount: getProductionToolUsageCount('prod.media.attach_asset')
+    },
+    {
+      toolId: 'prod.preview.render_project',
+      agentToolName: 'preview_render_project',
+      name: 'Unified Preview Composition Sync & Manifest (preview.render_project)',
+      module: 'rendering-validation',
+      description:
+        'Synchronize MainComposition with actual project scenes/timeline, verify zero CSP unsafe-eval violations, confirm Preview and Final Render composition parity, and build the live preview frame manifest without triggering final MP4 export.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          syncMainComposition: { type: 'boolean' }
+        }
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          mainCompositionSynced: { type: 'boolean' },
+          cspCheck: { type: 'object' },
+          previewParityWithFinalRender: { type: 'boolean' }
+        }
+      },
+      requiredPermission: 'edit_scene',
+      permissionTier: 'level2-modify-execute',
+      providerDependencies: ['production-sandbox-renderer', 'sucrase'],
+      supportedFileTypes: ['application/json', 'text/typescript'],
+      availabilityStatus: 'available',
+      availabilityReason: 'Strict CSP-compliant (zero unsafe-eval) Preview/Final Render composition synchronizer active.',
+      errorHandling: 'Blocks eval/new Function constructs before iframe execution; preserves prior backup snapshots.',
+      usageCount: getProductionToolUsageCount('prod.preview.render_project')
+    },
+    {
+      toolId: 'prod.project.validate_before_render',
+      agentToolName: 'project_validate_before_render',
+      name: 'Pre-Render Integrity & Sync Gate (project.validate_before_render)',
+      module: 'rendering-validation',
+      description:
+        'Non-destructive pre-render audit checking Project ID, preserved backups (e.g. Backup v14), exact total duration, attached audio speech integrity, subtitle sync, visual asset storage existence, and Preview/Final Render CSP parity.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          expectedTotalDurationMs: { type: 'number' },
+          requireNarrationOnEveryScene: { type: 'boolean' }
+        }
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          readyToRender: { type: 'boolean' },
+          blockingIssues: { type: 'array' },
+          warnings: { type: 'array' }
+        }
+      },
+      requiredPermission: 'read_project',
+      permissionTier: 'level1-read-inspect',
+      providerDependencies: ['production-studio-store', 'ffprobe', 'sucrase'],
+      supportedFileTypes: ['application/json'],
+      availabilityStatus: ffmpegReady ? 'available' : 'unavailable',
+      availabilityReason: ffmpegReady
+        ? 'Full pre-render integrity validator (duration, audio PCM, subtitles, visuals, CSP parity) active.'
+        : 'FFprobe unavailable.',
+      errorHandling: 'Read-only diagnostic gate; never triggers final MP4 export.',
+      usageCount: getProductionToolUsageCount('prod.project.validate_before_render')
     },
     {
       toolId: 'prod.sensitive.credentials_and_shared_delete',

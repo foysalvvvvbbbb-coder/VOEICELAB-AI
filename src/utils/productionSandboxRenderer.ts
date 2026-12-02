@@ -59,6 +59,48 @@ function preprocessUserModuleCode(rawSource: string): string {
     .replace(/export\s+(const|let|var|function|class)\s+/g, '$1 ');
 }
 
+export function detectUnsafeEvalConstructs(code: string): {
+  hasUnsafeConstruct: boolean;
+  reason: string | null;
+} {
+  const src = String(code || '');
+  if (!src.trim()) return { hasUnsafeConstruct: false, reason: null };
+  // Strip line/block comments before scanning so doc comments do not trigger false positives
+  const stripped = src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ');
+  if (/\beval\s*\(/.test(stripped)) {
+    return {
+      hasUnsafeConstruct: true,
+      reason: 'Dynamic eval() is disallowed by strict Sandbox CSP (unsafe-eval is intentionally disabled).'
+    };
+  }
+  if (/\bnew\s+Function\s*\(|\bFunction\s*\(/.test(stripped)) {
+    return {
+      hasUnsafeConstruct: true,
+      reason: 'Dynamic Function() constructor is disallowed by strict Sandbox CSP (unsafe-eval is intentionally disabled).'
+    };
+  }
+  if (/\b(?:setTimeout|setInterval)\s*\(\s*['"`]/.test(stripped)) {
+    return {
+      hasUnsafeConstruct: true,
+      reason: 'String-evaluated timers (setTimeout/setInterval with string code) are disallowed by strict Sandbox CSP.'
+    };
+  }
+  return { hasUnsafeConstruct: false, reason: null };
+}
+
+export function isStarterPlaceholderMainComposition(reactCode: string | undefined | null): boolean {
+  const code = String(reactCode || '').trim();
+  if (!code) return true;
+  if (code.includes('@voicelab-synced-composition')) return false;
+  return (
+    code.includes('বাংলা কোড-টু-ভিডিও স্টুডিও') ||
+    code.includes('সহজ কোড, ভয়েস এবং সাবটাইটেল দিয়ে প্রফেশনাল ভিডিও তৈরি করুন।') ||
+    /Editable Scene\s*·\s*\d+×\d+/.test(code)
+  );
+}
+
 export function transpileProjectCodeForSandbox(project: ProductionProject): TranspiledBundleResult {
   try {
     const mode = project.sourceCode?.entryMode || 'react';
@@ -66,6 +108,10 @@ export function transpileProjectCodeForSandbox(project: ProductionProject): Tran
       const jsSource = String(project.sourceCode?.jsCode || '');
       if (!jsSource.trim()) {
         return { compiledJs: '', compileError: null };
+      }
+      const evalGuard = detectUnsafeEvalConstructs(jsSource);
+      if (evalGuard.hasUnsafeConstruct) {
+        return { compiledJs: '', compileError: evalGuard.reason };
       }
       const prepared = preprocessUserModuleCode(jsSource);
       const out = transform(prepared, { transforms: ['typescript'] });
@@ -85,6 +131,10 @@ export function transpileProjectCodeForSandbox(project: ProductionProject): Tran
       const combined = parts.join('\n\n');
       if (!combined.trim()) {
         return { compiledJs: '', compileError: null };
+      }
+      const evalGuard = detectUnsafeEvalConstructs(combined);
+      if (evalGuard.hasUnsafeConstruct) {
+        return { compiledJs: '', compileError: evalGuard.reason };
       }
       const out = transform(combined, { transforms: ['typescript', 'jsx'] });
       return { compiledJs: out.code, compileError: null };
@@ -175,8 +225,17 @@ export function buildHardenedSandboxSrcDoc(
     })
     .join('\n  ');
 
+  const reactCodeRaw = String(project.sourceCode?.reactCode || '');
+  const hasRealScenes = Array.isArray(project.scenes) && project.scenes.length > 0;
+  const preferUnifiedSceneCanvas =
+    project.sourceCode?.entryMode === 'scene-json' ||
+    (hasRealScenes &&
+      (isStarterPlaceholderMainComposition(reactCodeRaw) ||
+        reactCodeRaw.includes('@voicelab-synced-composition')));
+
   const initialConfig = {
     entryMode: project.sourceCode?.entryMode || 'react',
+    preferUnifiedSceneCanvas,
     compileError: compiledBundle.compileError,
     htmlCode: safeHtml,
     svgMap,
@@ -537,9 +596,15 @@ ${safeCompiledJs}
     sceneLayer.style.opacity = String(scene.transitionOpacity);
     sceneLayer.style.transform = scene.transitionTransform === 'none' ? '' : scene.transitionTransform;
 
-    var hasReactRenderer = payload.entryMode === 'react' && Boolean(compiledReactComponent);
+    var hasReactRenderer =
+      payload.entryMode === 'react' &&
+      Boolean(compiledReactComponent) &&
+      !CONFIG.preferUnifiedSceneCanvas;
     var hasHtmlRenderer = payload.entryMode === 'html' && Boolean(CONFIG.htmlCode);
-    var renderSceneCanvas = payload.entryMode === 'scene-json' || (!hasReactRenderer && !hasHtmlRenderer);
+    var renderSceneCanvas =
+      CONFIG.preferUnifiedSceneCanvas ||
+      payload.entryMode === 'scene-json' ||
+      (!hasReactRenderer && !hasHtmlRenderer);
     if (!renderSceneCanvas) {
       return;
     }
@@ -865,7 +930,7 @@ ${safeCompiledJs}
           showError(err && err.message ? err.message : String(err));
         }
       }
-    } else if (payload.entryMode === 'react' && compiledReactComponent) {
+    } else if (payload.entryMode === 'react' && compiledReactComponent && !CONFIG.preferUnifiedSceneCanvas) {
       htmlLayer.style.display = 'none';
       reactLayer.style.display = 'block';
       reactLayer.style.opacity = trOpacity;
@@ -881,7 +946,10 @@ ${safeCompiledJs}
           progress: payload.progress,
           width: payload.compositionWidth,
           height: payload.compositionHeight,
-          scene: payload.scene
+          scene: payload.scene,
+          evaluatedLayers: payload.evaluatedLayers,
+          activeSubtitles: payload.activeSubtitles,
+          assetMap: CONFIG.assetMap
         });
         reactLayer.innerHTML = '';
         reactLayer.appendChild(renderVNodeToDom(vnode));

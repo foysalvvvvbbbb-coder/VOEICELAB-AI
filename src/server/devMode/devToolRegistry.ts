@@ -59,6 +59,18 @@ import {
   type PronunciationLanguage
 } from '../mediaProduction/pronunciationDictionaryStore.ts';
 import {
+  attachAudioAssetsToProjectTimelineSafe,
+  attachMediaAssetToScene,
+  buildPreviewProjectComposition,
+  getCompleteProjectTimeline,
+  updateTimelineSceneDirect,
+  updateTimelineSubtitlesDirect,
+  validateProjectBeforeRender
+} from '../mediaProduction/timelineIntegrationService.ts';
+import {
+  generateVisualAssetForProject
+} from '../mediaProduction/visualGenerationService.ts';
+import {
   acceptProjectRevisionForActor,
   buildProductionManifest,
   compareProjectVersionForActor,
@@ -2306,7 +2318,10 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
           voiceId: { type: 'string', description: 'Optional neural voice ID (e.g. bn-BD-PradeepNeural, bn-BD-NabanitaNeural, en-US-AndrewNeural).' },
           speakingSpeed: { type: 'number', description: 'Speaking rate multiplier (0.75 to 1.35).' },
           emotionStyle: { type: 'string', enum: ['neutral', 'calm', 'enthusiastic', 'serious', 'storytelling'] },
-          attachToTimeline: { type: 'boolean' }
+          attachToTimeline: { type: 'boolean' },
+          sceneId: { type: 'string', description: 'Optional target sceneId to attach narration clip directly without replacing other scenes.' },
+          startMs: { type: 'number', description: 'Optional timeline start offset in ms.' },
+          replaceRoleTrackClips: { type: 'boolean', description: 'If true, replaces existing narration clips on track (default false when sceneId is provided).' }
         }
       }
     },
@@ -2319,10 +2334,15 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
         speakingSpeed: typeof args.speakingSpeed === 'number' ? args.speakingSpeed : undefined,
         emotionStyle: args.emotionStyle as any,
         projectId: ctx.projectId!,
+        sceneId: args.sceneId ? String(args.sceneId) : undefined,
+        startMs: typeof args.startMs === 'number' ? args.startMs : undefined,
+        replaceRoleTrackClips:
+          typeof args.replaceRoleTrackClips === 'boolean' ? args.replaceRoleTrackClips : undefined,
         attachToTimeline: args.attachToTimeline !== false
       });
       return {
         result: {
+          projectId: ctx.projectId!,
           assetId: res.savedAsset?.assetId,
           assetName: res.savedAsset?.name,
           engineUsed: res.engineUsed,
@@ -2840,6 +2860,7 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
       }
       return {
         result: {
+          projectId: ctx.projectId!,
           jobId: latest.jobId,
           status: latest.status,
           downloadUrl: latest.downloadUrl,
@@ -2849,6 +2870,477 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
           qualityReport: latest.qualityReport
         }
       };
+    }
+  },
+  // =========================================================================
+  // TIMELINE INTEGRATION, MEDIA ATTACHMENT, PREVIEW & PRE-RENDER VALIDATION TOOLS
+  // =========================================================================
+  {
+    name: 'project_get_timeline',
+    canonicalName: 'project.get_timeline',
+    aliases: ['project.get_timeline', 'timeline_get_project'],
+    permissionTool: 'read_project',
+    requiresProject: true,
+    definition: {
+      name: 'project_get_timeline',
+      description:
+        '[Capability: project.get_timeline] Read the COMPLETE authoritative project timeline: ordered scenes (exact startMs/endMs/durationMs/layers), all audio & video tracks, every audio asset with attachedToTimeline true/false status, unattached narration assets, visual assets, subtitles, preserved version backups (e.g. Backup v14), and MainComposition sync status.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', description: 'Optional explicit Project ID (defaults to active project).' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.project.get_timeline');
+      const targetProjectId = args.projectId ? String(args.projectId).trim() : ctx.projectId!;
+      const timeline = getCompleteProjectTimeline(ctx.actor, targetProjectId);
+      return { result: timeline as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'timeline_attach_audio',
+    canonicalName: 'timeline.attach_audio',
+    aliases: ['timeline.attach_audio'],
+    permissionTool: 'modify_timeline',
+    requiresProject: true,
+    definition: {
+      name: 'timeline_attach_audio',
+      description:
+        '[Capability: timeline.attach_audio] Safely attach one or more EXISTING verified project audio assets (e.g. narration assets with attachToTimeline=false) to specific scenes or timeline offsets WITHOUT regenerating audio, WITHOUT deleting existing scenes/layers/backups, and WITHOUT destructive audio stretching. Supports single attachment, batch attachments[], or autoMatchUnattachedNarrationToScenes, plus exact targetTotalDurationMs (e.g. 30000).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          assetId: { type: 'string', description: 'Single existing audio assetId to attach.' },
+          sceneId: { type: 'string', description: 'Target sceneId for single attachment.' },
+          startMs: { type: 'number', description: 'Optional explicit start time in ms.' },
+          durationMs: { type: 'number', description: 'Optional trimmed clip duration in ms (never stretches audio).' },
+          role: { type: 'string', enum: ['narration', 'background-music', 'ambient', 'sfx', 'transition'] },
+          volume: { type: 'number', description: 'Volume gain 0.0 to 1.5.' },
+          attachments: {
+            type: 'array',
+            description: 'Batch attachments: [{ assetId, sceneId, role?, volume?, startMs? }].',
+            items: {
+              type: 'object',
+              required: ['assetId'],
+              properties: {
+                assetId: { type: 'string' },
+                sceneId: { type: 'string' },
+                startMs: { type: 'number' },
+                durationMs: { type: 'number' },
+                role: { type: 'string', enum: ['narration', 'background-music', 'ambient', 'sfx', 'transition'] },
+                volume: { type: 'number' }
+              }
+            }
+          },
+          autoMatchUnattachedNarrationToScenes: {
+            type: 'boolean',
+            description: 'Automatically match existing unattached narration audio assets chronologically to Scene 1..N.'
+          },
+          replaceTrackClips: { type: 'boolean', description: 'Default false so other scenes narration clips are preserved.' },
+          replaceSceneClips: { type: 'boolean', description: 'Replace only clips belonging to the target sceneId.' },
+          alignSceneDurationsToAudio: {
+            type: 'boolean',
+            description: 'Non-destructively adjust scene durations to fit natural narration audio without stretching audio.'
+          },
+          targetTotalDurationMs: {
+            type: 'number',
+            description: 'Optional exact total project duration in ms (e.g. 30000 for 30s) achieved via natural visual padding, NEVER audio stretching.'
+          },
+          versionMessage: { type: 'string' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.timeline.attach_audio');
+      const targetProjectId = args.projectId ? String(args.projectId).trim() : ctx.projectId!;
+      const out = await attachAudioAssetsToProjectTimelineSafe(ctx.actor, {
+        projectId: targetProjectId,
+        assetId: args.assetId ? String(args.assetId).trim() : undefined,
+        sceneId: args.sceneId ? String(args.sceneId).trim() : undefined,
+        startMs: typeof args.startMs === 'number' ? args.startMs : undefined,
+        durationMs: typeof args.durationMs === 'number' ? args.durationMs : undefined,
+        role: args.role as any,
+        volume: typeof args.volume === 'number' ? args.volume : undefined,
+        attachments: Array.isArray(args.attachments) ? (args.attachments as any) : undefined,
+        autoMatchUnattachedNarrationToScenes: Boolean(args.autoMatchUnattachedNarrationToScenes),
+        replaceTrackClips: Boolean(args.replaceTrackClips),
+        replaceSceneClips: Boolean(args.replaceSceneClips),
+        alignSceneDurationsToAudio: Boolean(args.alignSceneDurationsToAudio),
+        targetTotalDurationMs:
+          typeof args.targetTotalDurationMs === 'number' ? args.targetTotalDurationMs : undefined,
+        versionMessage: args.versionMessage ? String(args.versionMessage) : undefined
+      });
+      return {
+        result: {
+          jobId: out.jobId,
+          projectId: out.projectId,
+          newVersionNumber: out.newVersionNumber,
+          preservedVersionsCount: out.preservedVersionsCount,
+          attachedClips: out.attachedClips,
+          totalDurationMs: out.totalDurationMs,
+          audioStretchingUsed: out.audioStretchingUsed,
+          audioExceedsTargetDuration: out.audioExceedsTargetDuration,
+          overflowMs: out.overflowMs,
+          sceneDurations: out.sceneDurations
+        }
+      };
+    }
+  },
+  {
+    name: 'timeline_update_scene',
+    canonicalName: 'timeline.update_scene',
+    aliases: ['timeline.update_scene'],
+    permissionTool: 'edit_scene',
+    requiresProject: true,
+    definition: {
+      name: 'timeline_update_scene',
+      description:
+        '[Capability: timeline.update_scene] Directly update a scene duration, title, backgroundColor, notes, narrationText, order, or transitions on the timeline while preserving all existing layers, assets, and backup versions, and keeping attached audio clips synchronized.',
+      inputSchema: {
+        type: 'object',
+        required: ['sceneId'],
+        properties: {
+          projectId: { type: 'string' },
+          sceneId: { type: 'string' },
+          title: { type: 'string' },
+          durationMs: { type: 'number', description: 'New scene duration in milliseconds (500 to 300000).' },
+          backgroundColor: { type: 'string' },
+          notes: { type: 'string' },
+          narrationText: { type: 'string' },
+          order: { type: 'number' },
+          transitionIn: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['none', 'fade', 'slide-left', 'slide-right', 'zoom', 'wipe'] },
+              durationMs: { type: 'number' }
+            }
+          },
+          transitionOut: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['none', 'fade', 'slide-left', 'slide-right', 'zoom', 'wipe'] },
+              durationMs: { type: 'number' }
+            }
+          },
+          resyncAttachedSceneAudio: { type: 'boolean', description: 'Keep scene-bound narration clips aligned to updated scene startMs (default true).' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.timeline.update_scene');
+      const targetProjectId = args.projectId ? String(args.projectId).trim() : ctx.projectId!;
+      const out = await updateTimelineSceneDirect(ctx.actor, {
+        projectId: targetProjectId,
+        sceneId: String(args.sceneId || '').trim(),
+        title: typeof args.title === 'string' ? args.title : undefined,
+        durationMs: typeof args.durationMs === 'number' ? args.durationMs : undefined,
+        backgroundColor: typeof args.backgroundColor === 'string' ? args.backgroundColor : undefined,
+        notes: typeof args.notes === 'string' ? args.notes : undefined,
+        narrationText: typeof args.narrationText === 'string' ? args.narrationText : undefined,
+        order: typeof args.order === 'number' ? args.order : undefined,
+        transitionIn: args.transitionIn as any,
+        transitionOut: args.transitionOut as any,
+        resyncAttachedSceneAudio: args.resyncAttachedSceneAudio !== false
+      });
+      return {
+        result: {
+          jobId: out.jobId,
+          projectId: out.projectId,
+          sceneId: out.sceneId,
+          newVersionNumber: out.newVersionNumber,
+          totalDurationMs: out.totalDurationMs,
+          durationInFrames: out.durationInFrames,
+          scene: out.scene
+        }
+      };
+    }
+  },
+  {
+    name: 'timeline_update_subtitle',
+    canonicalName: 'timeline.update_subtitle',
+    aliases: ['timeline.update_subtitle'],
+    permissionTool: 'modify_subtitles',
+    requiresProject: true,
+    definition: {
+      name: 'timeline_update_subtitle',
+      description:
+        '[Capability: timeline.update_subtitle] Update subtitle cues, patch an individual cue, change styling, or automatically synchronize subtitle timing directly from each scene and its attached narration audio clip (preserving exact Bengali/Arabic/English spelling and creating a backup version).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          syncFromScenesAndNarration: {
+            type: 'boolean',
+            description: 'Rebuild clean non-overlapping subtitle cues aligned precisely to each scene narration audio timing.'
+          },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['startMs', 'endMs', 'text'],
+              properties: {
+                id: { type: 'string' },
+                startMs: { type: 'number' },
+                endMs: { type: 'number' },
+                text: { type: 'string' }
+              }
+            }
+          },
+          patchCue: {
+            type: 'object',
+            required: ['id'],
+            properties: {
+              id: { type: 'string' },
+              startMs: { type: 'number' },
+              endMs: { type: 'number' },
+              text: { type: 'string' }
+            }
+          },
+          enabled: { type: 'boolean' },
+          burnIn: { type: 'boolean' },
+          position: { type: 'string', enum: ['bottom', 'center', 'top'] },
+          fontFamily: { type: 'string' },
+          fontSizePx: { type: 'number' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.timeline.update_subtitle');
+      const targetProjectId = args.projectId ? String(args.projectId).trim() : ctx.projectId!;
+      const out = await updateTimelineSubtitlesDirect(ctx.actor, {
+        projectId: targetProjectId,
+        syncFromScenesAndNarration: Boolean(args.syncFromScenesAndNarration),
+        items: Array.isArray(args.items) ? (args.items as any) : undefined,
+        patchCue: args.patchCue as any,
+        enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
+        burnIn: typeof args.burnIn === 'boolean' ? args.burnIn : undefined,
+        position: args.position as any,
+        fontFamily: typeof args.fontFamily === 'string' ? args.fontFamily : undefined,
+        fontSizePx: typeof args.fontSizePx === 'number' ? args.fontSizePx : undefined
+      });
+      return {
+        result: {
+          jobId: out.jobId,
+          projectId: out.projectId,
+          newVersionNumber: out.newVersionNumber,
+          cueCount: out.cueCount,
+          enabled: out.enabled,
+          burnIn: out.burnIn,
+          validation: out.validation,
+          items: out.items
+        }
+      };
+    }
+  },
+  {
+    name: 'media_generate_visual',
+    canonicalName: 'media.generate_visual',
+    aliases: ['media.generate_visual'],
+    permissionTool: 'import_assets',
+    requiresProject: true,
+    definition: {
+      name: 'media_generate_visual',
+      description:
+        '[Capability: media.generate_visual] Generate a real visual image asset via a configured server-side Visual Provider Adapter (Gemini Image / OpenAI-compatible Images API), save it into Project Assets, and optionally attach it to a scene. Honestly reports VISUAL_PROVIDER_NOT_CONFIGURED and required setup when no image provider key is configured (never fakes realistic images).',
+      inputSchema: {
+        type: 'object',
+        required: ['prompt'],
+        properties: {
+          projectId: { type: 'string' },
+          prompt: { type: 'string', description: 'Detailed visual generation prompt.' },
+          sceneId: { type: 'string', description: 'Optional sceneId to attach the generated visual.' },
+          aspectRatio: { type: 'string', enum: ['16:9', '9:16', '1:1', '4:3', '3:4'] },
+          styleHint: { type: 'string' },
+          layerRole: { type: 'string', enum: ['background', 'overlay', 'foreground', 'graphic'] },
+          assetFileName: { type: 'string' },
+          preferredProviderId: { type: 'string', enum: ['gemini-image', 'openai-compatible-image'] },
+          attachToScene: { type: 'boolean' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.media.generate_visual');
+      const targetProjectId = args.projectId ? String(args.projectId).trim() : ctx.projectId!;
+      const out = await generateVisualAssetForProject(ctx.actor, {
+        projectId: targetProjectId,
+        prompt: String(args.prompt || ''),
+        sceneId: args.sceneId ? String(args.sceneId).trim() : undefined,
+        aspectRatio: args.aspectRatio as any,
+        styleHint: args.styleHint ? String(args.styleHint) : undefined,
+        layerRole: args.layerRole as any,
+        assetFileName: args.assetFileName ? String(args.assetFileName) : undefined,
+        preferredProviderId: args.preferredProviderId ? String(args.preferredProviderId) : undefined,
+        attachToScene: args.attachToScene !== false
+      });
+      return {
+        result: {
+          jobId: out.jobId,
+          projectId: out.projectId,
+          generated: out.generated,
+          configured: out.configured,
+          code: out.code,
+          message: out.message,
+          providerId: out.providerId,
+          providerName: out.providerName,
+          modelUsed: out.modelUsed,
+          assetId: out.asset?.assetId,
+          assetName: out.asset?.name,
+          attachedSceneId: out.attachedSceneId,
+          attachedLayerId: out.attachedLayerId,
+          requiredConfiguration: out.requiredConfiguration,
+          availableProviders: out.availableProviders
+        }
+      };
+    }
+  },
+  {
+    name: 'media_attach_asset',
+    canonicalName: 'media.attach_asset',
+    aliases: ['media.attach_asset'],
+    permissionTool: 'edit_layer',
+    requiresProject: true,
+    definition: {
+      name: 'media_attach_asset',
+      description:
+        '[Capability: media.attach_asset] Attach any existing verified project asset (image, video, SVG, or audio) by assetId directly to a target scene with positioning/role while preserving all existing scenes, layers, and assets.',
+      inputSchema: {
+        type: 'object',
+        required: ['sceneId', 'assetId'],
+        properties: {
+          projectId: { type: 'string' },
+          sceneId: { type: 'string' },
+          assetId: { type: 'string' },
+          role: { type: 'string', enum: ['background', 'overlay', 'foreground', 'graphic', 'audio'] },
+          name: { type: 'string' },
+          x: { type: 'number' },
+          y: { type: 'number' },
+          width: { type: 'number' },
+          height: { type: 'number' },
+          opacity: { type: 'number' },
+          zIndex: { type: 'number' },
+          startMs: { type: 'number' },
+          endMs: { type: 'number' },
+          objectFit: { type: 'string', enum: ['cover', 'contain', 'fill'] },
+          replaceRoleLayer: { type: 'boolean' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.media.attach_asset');
+      const targetProjectId = args.projectId ? String(args.projectId).trim() : ctx.projectId!;
+      const out = await attachMediaAssetToScene(ctx.actor, {
+        projectId: targetProjectId,
+        sceneId: String(args.sceneId || '').trim(),
+        assetId: String(args.assetId || '').trim(),
+        role: args.role as any,
+        name: args.name ? String(args.name) : undefined,
+        x: typeof args.x === 'number' ? args.x : undefined,
+        y: typeof args.y === 'number' ? args.y : undefined,
+        width: typeof args.width === 'number' ? args.width : undefined,
+        height: typeof args.height === 'number' ? args.height : undefined,
+        opacity: typeof args.opacity === 'number' ? args.opacity : undefined,
+        zIndex: typeof args.zIndex === 'number' ? args.zIndex : undefined,
+        startMs: typeof args.startMs === 'number' ? args.startMs : undefined,
+        endMs: typeof args.endMs === 'number' ? args.endMs : undefined,
+        objectFit: args.objectFit as any,
+        replaceRoleLayer: Boolean(args.replaceRoleLayer)
+      });
+      return {
+        result: {
+          jobId: out.jobId,
+          projectId: out.projectId,
+          sceneId: out.sceneId,
+          assetId: out.assetId,
+          assetKind: out.assetKind,
+          layerId: out.layerId,
+          newVersionNumber: out.newVersionNumber
+        }
+      };
+    }
+  },
+  {
+    name: 'preview_render_project',
+    canonicalName: 'preview.render_project',
+    aliases: ['preview.render_project'],
+    permissionTool: 'edit_scene',
+    requiresProject: true,
+    definition: {
+      name: 'preview_render_project',
+      description:
+        '[Capability: preview.render_project] Synchronize MainComposition with actual project scenes/timeline (replacing outdated starter template), verify zero CSP unsafe-eval violations and zero compile errors, confirm Preview & Final Render composition parity, and return the live preview frame manifest (does NOT start a final MP4 export).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          syncMainComposition: { type: 'boolean', description: 'Force-refresh MainComposition code from authoritative project scenes.' },
+          enforceUnifiedEntryMode: { type: 'boolean' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.preview.render_project');
+      const targetProjectId = args.projectId ? String(args.projectId).trim() : ctx.projectId!;
+      const out = await buildPreviewProjectComposition(ctx.actor, {
+        projectId: targetProjectId,
+        syncMainComposition: args.syncMainComposition !== false,
+        enforceUnifiedEntryMode: Boolean(args.enforceUnifiedEntryMode)
+      });
+      return {
+        result: {
+          jobId: out.jobId,
+          projectId: out.projectId,
+          newVersionNumber: out.newVersionNumber,
+          mainCompositionSynced: out.mainCompositionSynced,
+          previousMainCompositionStatus: out.previousMainCompositionStatus,
+          entryMode: out.entryMode,
+          cspCheck: out.cspCheck,
+          previewParityWithFinalRender: out.previewParityWithFinalRender,
+          totalDurationMs: out.totalDurationMs,
+          totalFrames: out.totalFrames,
+          fps: out.fps,
+          scenes: out.scenes,
+          subtitleCueCount: out.subtitleCueCount,
+          finalRenderTriggered: out.finalRenderTriggered
+        }
+      };
+    }
+  },
+  {
+    name: 'project_validate_before_render',
+    canonicalName: 'project.validate_before_render',
+    aliases: ['project.validate_before_render'],
+    permissionTool: 'read_project',
+    requiresProject: true,
+    definition: {
+      name: 'project_validate_before_render',
+      description:
+        '[Capability: project.validate_before_render] Run a complete non-destructive pre-render audit checking Project ID, preserved backups (e.g. Backup v14), exact total duration (e.g. 30000ms), attached narration speech integrity, subtitle sync, visual asset existence, and Preview/Final Render CSP parity. Never triggers final rendering.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          expectedTotalDurationMs: { type: 'number', description: 'Optional expected total project duration in ms (e.g. 30000).' },
+          requireNarrationOnEveryScene: { type: 'boolean' },
+          requireVisualAssetOnEveryScene: { type: 'boolean' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.project.validate_before_render');
+      const targetProjectId = args.projectId ? String(args.projectId).trim() : ctx.projectId!;
+      const report = await validateProjectBeforeRender(ctx.actor, {
+        projectId: targetProjectId,
+        expectedTotalDurationMs:
+          typeof args.expectedTotalDurationMs === 'number'
+            ? args.expectedTotalDurationMs
+            : undefined,
+        requireNarrationOnEveryScene: args.requireNarrationOnEveryScene !== false,
+        requireVisualAssetOnEveryScene: Boolean(args.requireVisualAssetOnEveryScene)
+      });
+      return { result: report as unknown as Record<string, unknown> };
     }
   }
 ];

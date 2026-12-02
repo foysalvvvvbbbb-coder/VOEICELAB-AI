@@ -654,6 +654,7 @@ export async function attachAudioAssetToProjectTimeline(params: {
   projectId: string;
   asset: ProductionAssetRef;
   role: 'narration' | 'background-music' | 'ambient' | 'sfx' | 'transition';
+  sceneId?: string;
   startMs?: number;
   durationMs?: number;
   volume?: number;
@@ -668,16 +669,30 @@ export async function attachAudioAssetToProjectTimeline(params: {
     transition: { id: 'track_audio_sfx', name: 'Sound Effects', defaultVol: 0.45 }
   };
 
+  let resolvedStartMs = Math.max(0, Math.round(params.startMs ?? 0));
+  if (params.sceneId && params.startMs === undefined) {
+    const ordered = [...(project.scenes || [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    let cursor = 0;
+    for (const sc of ordered) {
+      if (sc.sceneId === params.sceneId) {
+        resolvedStartMs = cursor;
+        break;
+      }
+      cursor += Math.max(500, Math.round(sc.durationMs || 4000));
+    }
+  }
+
   const targetMeta = trackIdByRole[params.role];
   const clipDurMs = Math.max(
     400,
     Math.round(params.durationMs ?? (params.asset.durationSec ? params.asset.durationSec * 1000 : project.timeline.totalDurationMs))
   );
   const newClip = {
-    clipId: `clip_${params.role}_${params.asset.assetId}`,
+    clipId: `clip_${params.role}_${params.sceneId ? `${params.sceneId}_` : ''}${params.asset.assetId}`,
+    ...(params.sceneId ? { sceneId: params.sceneId } : {}),
     assetId: params.asset.assetId,
     label: params.asset.name,
-    startMs: Math.max(0, Math.round(params.startMs ?? 0)),
+    startMs: resolvedStartMs,
     durationMs: clipDurMs,
     volume: typeof params.volume === 'number' ? Math.max(0, Math.min(1.5, params.volume)) : targetMeta.defaultVol,
     muted: false
@@ -743,6 +758,9 @@ export async function generateValidatedTtsAudio(
     emotionStyle?: 'neutral' | 'calm' | 'enthusiastic' | 'serious' | 'storytelling';
     pauseMsBetweenChunks?: number;
     projectId?: string;
+    sceneId?: string;
+    startMs?: number;
+    replaceRoleTrackClips?: boolean;
     assetFileName?: string;
     attachToTimeline?: boolean;
   }
@@ -927,10 +945,14 @@ export async function generateValidatedTtsAudio(
           projectId: params.projectId,
           asset: saved.asset,
           role: 'narration',
-          startMs: 0,
+          sceneId: params.sceneId,
+          startMs: params.startMs,
           durationMs: Math.round(mergedIntegrity.durationSec * 1000),
           volume: 1.0,
-          replaceRoleTrackClips: true
+          replaceRoleTrackClips:
+            typeof params.replaceRoleTrackClips === 'boolean'
+              ? params.replaceRoleTrackClips
+              : !params.sceneId
         });
       }
     }

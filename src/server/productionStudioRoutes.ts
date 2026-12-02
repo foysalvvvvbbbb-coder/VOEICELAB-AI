@@ -45,6 +45,19 @@ import {
   type PronunciationLanguage
 } from './mediaProduction/pronunciationDictionaryStore.ts';
 import {
+  attachAudioAssetsToProjectTimelineSafe,
+  attachMediaAssetToScene,
+  buildPreviewProjectComposition,
+  getCompleteProjectTimeline,
+  updateTimelineSceneDirect,
+  updateTimelineSubtitlesDirect,
+  validateProjectBeforeRender
+} from './mediaProduction/timelineIntegrationService.ts';
+import {
+  discoverVisualGenerationProviders,
+  generateVisualAssetForProject
+} from './mediaProduction/visualGenerationService.ts';
+import {
   acceptProjectRevisionForActor,
   buildProductionManifest,
   compareProjectVersionForActor,
@@ -1505,6 +1518,257 @@ export function createProductionStudioRouter(
           actor,
           targetLang
         );
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // =========================================================================
+  // TIMELINE INTEGRATION, MEDIA ATTACHMENT, PREVIEW & PRE-RENDER VALIDATION API
+  // =========================================================================
+
+  // 1. project.get_timeline
+  router.get(
+    '/projects/:projectId/timeline',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const timeline = getCompleteProjectTimeline(actor, projectId);
+        res.status(200).type('application/json').json(timeline);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 2. timeline.attach_audio
+  router.post(
+    '/projects/:projectId/timeline/attach-audio',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await attachAudioAssetsToProjectTimelineSafe(actor, {
+          projectId,
+          assetId: body.assetId ? String(body.assetId).trim() : undefined,
+          sceneId: body.sceneId ? String(body.sceneId).trim() : undefined,
+          startMs: typeof body.startMs === 'number' ? body.startMs : undefined,
+          durationMs: typeof body.durationMs === 'number' ? body.durationMs : undefined,
+          role: body.role,
+          volume: typeof body.volume === 'number' ? body.volume : undefined,
+          attachments: Array.isArray(body.attachments) ? body.attachments : undefined,
+          autoMatchUnattachedNarrationToScenes: Boolean(body.autoMatchUnattachedNarrationToScenes),
+          replaceTrackClips: Boolean(body.replaceTrackClips),
+          replaceSceneClips: Boolean(body.replaceSceneClips),
+          alignSceneDurationsToAudio: Boolean(body.alignSceneDurationsToAudio),
+          targetTotalDurationMs:
+            typeof body.targetTotalDurationMs === 'number' ? body.targetTotalDurationMs : undefined,
+          syncMainComposition: body.syncMainComposition !== false,
+          createBackupSnapshot: body.createBackupSnapshot !== false,
+          versionMessage: body.versionMessage ? String(body.versionMessage) : undefined
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 3. timeline.update_scene
+  router.patch(
+    '/projects/:projectId/timeline/scenes/:sceneId',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        const sceneId = String(req.params.sceneId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await updateTimelineSceneDirect(actor, {
+          projectId,
+          sceneId,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          durationMs: typeof body.durationMs === 'number' ? body.durationMs : undefined,
+          backgroundColor:
+            typeof body.backgroundColor === 'string' ? body.backgroundColor : undefined,
+          notes: typeof body.notes === 'string' ? body.notes : undefined,
+          narrationText: typeof body.narrationText === 'string' ? body.narrationText : undefined,
+          order: typeof body.order === 'number' ? body.order : undefined,
+          transitionIn: body.transitionIn,
+          transitionOut: body.transitionOut,
+          resyncAttachedSceneAudio: body.resyncAttachedSceneAudio !== false,
+          createBackupSnapshot: body.createBackupSnapshot !== false
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 4. timeline.update_subtitle
+  router.post(
+    '/projects/:projectId/timeline/subtitles',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await updateTimelineSubtitlesDirect(actor, {
+          projectId,
+          items: Array.isArray(body.items) ? body.items : undefined,
+          patchCue: body.patchCue,
+          syncFromScenesAndNarration: Boolean(body.syncFromScenesAndNarration),
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+          burnIn: typeof body.burnIn === 'boolean' ? body.burnIn : undefined,
+          position: body.position,
+          fontFamily: typeof body.fontFamily === 'string' ? body.fontFamily : undefined,
+          fontSizePx: typeof body.fontSizePx === 'number' ? body.fontSizePx : undefined,
+          primaryColor: typeof body.primaryColor === 'string' ? body.primaryColor : undefined,
+          backgroundColor:
+            typeof body.backgroundColor === 'string' ? body.backgroundColor : undefined,
+          createBackupSnapshot: body.createBackupSnapshot !== false
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 5A. Visual provider discovery
+  router.get(
+    '/media/visual-providers',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const discovery = discoverVisualGenerationProviders(actor);
+        res.status(200).type('application/json').json(discovery);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 5B. media.generate_visual
+  router.post(
+    '/projects/:projectId/media/generate-visual',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await generateVisualAssetForProject(actor, {
+          projectId,
+          prompt: String(body.prompt || ''),
+          sceneId: body.sceneId ? String(body.sceneId).trim() : undefined,
+          aspectRatio: body.aspectRatio,
+          styleHint: body.styleHint ? String(body.styleHint) : undefined,
+          layerRole: body.layerRole,
+          assetFileName: body.assetFileName ? String(body.assetFileName) : undefined,
+          preferredProviderId: body.preferredProviderId
+            ? String(body.preferredProviderId)
+            : undefined,
+          modelId: body.modelId ? String(body.modelId) : undefined,
+          attachToScene: body.attachToScene !== false
+        });
+        res.status(result.configured ? 200 : 503).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 6. media.attach_asset
+  router.post(
+    '/projects/:projectId/media/attach-asset',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await attachMediaAssetToScene(actor, {
+          projectId,
+          sceneId: String(body.sceneId || '').trim(),
+          assetId: String(body.assetId || '').trim(),
+          role: body.role,
+          name: body.name ? String(body.name) : undefined,
+          x: typeof body.x === 'number' ? body.x : undefined,
+          y: typeof body.y === 'number' ? body.y : undefined,
+          width: typeof body.width === 'number' ? body.width : undefined,
+          height: typeof body.height === 'number' ? body.height : undefined,
+          opacity: typeof body.opacity === 'number' ? body.opacity : undefined,
+          zIndex: typeof body.zIndex === 'number' ? body.zIndex : undefined,
+          startMs: typeof body.startMs === 'number' ? body.startMs : undefined,
+          endMs: typeof body.endMs === 'number' ? body.endMs : undefined,
+          objectFit: body.objectFit,
+          replaceRoleLayer: Boolean(body.replaceRoleLayer),
+          createBackupSnapshot: body.createBackupSnapshot !== false
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 7. preview.render_project
+  router.post(
+    '/projects/:projectId/preview/render',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await buildPreviewProjectComposition(actor, {
+          projectId,
+          syncMainComposition: body.syncMainComposition !== false,
+          enforceUnifiedEntryMode: Boolean(body.enforceUnifiedEntryMode)
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 8. project.validate_before_render
+  router.post(
+    '/projects/:projectId/validate-before-render',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await validateProjectBeforeRender(actor, {
+          projectId,
+          expectedTotalDurationMs:
+            typeof body.expectedTotalDurationMs === 'number'
+              ? body.expectedTotalDurationMs
+              : undefined,
+          requireNarrationOnEveryScene: body.requireNarrationOnEveryScene !== false,
+          requireVisualAssetOnEveryScene: Boolean(body.requireVisualAssetOnEveryScene)
+        });
         res.status(200).type('application/json').json(result);
       } catch (err) {
         sendRouterError(res, err);

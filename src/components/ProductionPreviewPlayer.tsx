@@ -194,8 +194,10 @@ export const ProductionPreviewPlayer: React.FC<ProductionPreviewPlayerProps> = (
     () => buildHardenedSandboxSrcDoc(project, compiledBundle, assetDataMap),
     [
       project.sourceCode.entryMode,
+      project.sourceCode.reactCode,
       project.sourceCode.htmlCode,
       project.sourceCode.cssCode,
+      project.scenes.length,
       project.svgGraphics,
       project.renderConfig.width,
       project.renderConfig.height,
