@@ -354,6 +354,114 @@ export const DEFAULT_DEV_TOOL_PERMISSIONS: DevToolPermissionRule[] = [
     tier: 'level3-sensitive',
     level: 'allow-approved',
     requiresConfirmationWhenDestructive: false
+  },
+
+  // =========================================================================
+  // AUTONOMOUS MEDIA PRODUCTION CAPABILITIES (Least-Privilege Active Tools)
+  // =========================================================================
+  {
+    tool: 'use_voice_studio_tts',
+    label: 'Voice Studio TTS & Multi-Scene Voice-Over',
+    description:
+      'Level 2 (Media Production): Generate validated neural speech & full project voice-overs, apply Pronunciation Dictionary, and attach audio directly to Project Timeline.',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'use_voice_cloning_authorized',
+    label: 'Authorized Voice Cloning (Consented Profiles Only)',
+    description:
+      'Level 2 (Media Production): Generate speech using caller-owned or public consented saved VoiceLab cloned voices (strictly blocks unauthorized/unconsented voices).',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'use_subtitle_srt_studio',
+    label: 'Subtitle & SRT Studio (Generate, Align & Import)',
+    description:
+      'Level 2 (Media Production): Generate Audio-to-SRT or acoustic-aligned script SRT subtitles, validate narration sync, and import directly into Project Subtitles & Timeline.',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'use_sound_music_studio',
+    label: 'Sound Effects, Background Music & Audio Mixing',
+    description:
+      'Level 2 (Media Production): Generate royalty-free SFX, transitions, ambient beds, background music, and FFmpeg multi-track mixes with narration ducking.',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'use_asset_library',
+    label: 'Shared Reusable Starter Asset Library (Read & Copy)',
+    description:
+      'Level 2 (Media Production): Browse Shared Starter Assets and duplicate them safely into project storage/scenes without altering or deleting shared originals.',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'use_pronunciation_lexicon',
+    label: 'Shared Pronunciation Dictionary & Voice Lexicon',
+    description:
+      'Level 2 (Media Production): Consult and save Bengali/Arabic/Islamic/English/Technical pronunciation rules for TTS without modifying original display scripts.',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+  {
+    tool: 'render_and_validate_video',
+    label: 'Cloud FFmpeg Video Rendering & Quality Validation',
+    description:
+      'Level 2 (Media Production): Execute real FFmpeg MP4/WebM rendering and mandatory frame, Bengali glyph, and speech-integrity QA validation.',
+    category: 'write',
+    tier: 'level2-modify-execute',
+    level: 'allow-approved',
+    requiresConfirmationWhenDestructive: false
+  },
+
+  // =========================================================================
+  // LEVEL 3 — Sensitive Security Boundaries (Strictly Gated / Restricted)
+  // =========================================================================
+  {
+    tool: 'manage_provider_credentials',
+    label: 'Manage API Keys & Provider Credentials (Restricted)',
+    description:
+      'Level 3 (Sensitive Boundary): Viewing, exporting, or mutating raw API keys and external provider credentials is blocked for AI Agents.',
+    category: 'destructive',
+    tier: 'level3-sensitive',
+    level: 'restricted',
+    requiresConfirmationWhenDestructive: true
+  },
+  {
+    tool: 'delete_shared_library_assets',
+    label: 'Delete Shared Starter Library Assets (Restricted)',
+    description:
+      'Level 3 (Sensitive Boundary): Deleting or mutating shared starter library originals requires explicit user action and is restricted for AI Agents.',
+    category: 'destructive',
+    tier: 'level3-sensitive',
+    level: 'restricted',
+    requiresConfirmationWhenDestructive: true
+  },
+  {
+    tool: 'external_publish_deploy',
+    label: 'External Publishing & Production Deployment (Restricted)',
+    description:
+      'Level 3 (Sensitive Boundary): Publishing media externally or modifying production deployment targets requires explicit user authorization.',
+    category: 'external',
+    tier: 'level3-sensitive',
+    level: 'restricted',
+    requiresConfirmationWhenDestructive: true
   }
 ];
 

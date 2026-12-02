@@ -7,6 +7,7 @@ import type {
   RenderQualityValidationReport
 } from '../../types/productionPhase6.ts';
 import type { ProductionProject } from '../../types/productionStudio.ts';
+import { inspectAudioFileIntegrity } from '../mediaProduction/audioIntegrityGuard.ts';
 import { getBundledFontsDir } from './sceneSvgRasterizer.ts';
 
 const execFileAsync = promisify(execFile);
@@ -453,6 +454,40 @@ export async function validateRenderedVideoQuality(params: {
     );
   }
 
+  // 8. Real speech audio integrity gate (blocks synthetic "po-po-po" tones & duplicated chunk loops)
+  let audioSpeechIntegrityPassed: boolean | undefined;
+  let syntheticAudioRepetitionDetected: boolean | undefined;
+  let audioIntegritySummary: string | undefined;
+
+  if (params.expectAudio && audioPresent && fs.existsSync(params.outputFilePath)) {
+    const hasNarrationAsset = (params.project.audioAssets || []).some(
+      (a) =>
+        a.sourceOrigin === 'voicelab-tts' ||
+        a.sourceOrigin === 'external-voice-studio' ||
+        /narration|voiceover|cloned/i.test(a.name || '')
+    );
+    const audioQa = await inspectAudioFileIntegrity(params.outputFilePath, {
+      expectSpeechNarration: hasNarrationAsset,
+      minDurationSec: 0.45,
+      minSampleRateHz: 16000
+    });
+    audioSpeechIntegrityPassed = audioQa.passed;
+    syntheticAudioRepetitionDetected = audioQa.syntheticRepetitionDetected;
+    audioIntegritySummary = audioQa.summary;
+
+    if (audioQa.syntheticRepetitionDetected) {
+      failures.push(
+        `Rendered MP4 audio rejected: synthetic repetitive pulsing ("po-po-po" / oscillator) detected (periodicity=${audioQa.envelopePeriodicityScore}, ZCR stability=${audioQa.zcrStabilityScore}).`
+      );
+    } else if (audioQa.duplicateChunkDetected) {
+      failures.push(
+        `Rendered MP4 audio rejected: unexpected repeated audio chunk loop detected (similarity=${audioQa.maxChunkRepeatSimilarity}).`
+      );
+    } else if (!audioQa.passed && hasNarrationAsset) {
+      failures.push(`Rendered MP4 speech integrity failed: ${audioQa.issues.join(' | ')}`);
+    }
+  }
+
   // Clean up QA raw buffers
   for (const p of sceneRawDumps) {
     try {
@@ -478,6 +513,9 @@ export async function validateRenderedVideoQuality(params: {
     audioMeanVolumeDb,
     audioMaxVolumeDb,
     audioPresent,
+    audioSpeechIntegrityPassed,
+    syntheticAudioRepetitionDetected,
+    audioIntegritySummary,
     bengaliTextPresent,
     bengaliFontVerified: bnFontCheck.verified,
     bengaliGlyphWarnings,

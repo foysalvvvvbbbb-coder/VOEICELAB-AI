@@ -42,6 +42,9 @@ export interface RenderQualityValidationReport {
   audioMeanVolumeDb: number | null;
   audioMaxVolumeDb: number | null;
   audioPresent: boolean;
+  audioSpeechIntegrityPassed?: boolean;
+  syntheticAudioRepetitionDetected?: boolean;
+  audioIntegritySummary?: string;
   bengaliTextPresent: boolean;
   bengaliFontVerified: boolean;
   bengaliGlyphWarnings: string[];

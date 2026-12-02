@@ -24,8 +24,14 @@ import {
   Trash2,
   Type as TypeIcon,
   Upload,
-  X
+  X,
+  Sparkles,
+  BookOpen
 } from 'lucide-react';
+import {
+  PronunciationLexiconPanel,
+  SharedStarterLibraryPanel
+} from './ProductionStarterLibraryAndLexicon';
 import { auth, IS_FIREBASE_CONFIGURED } from '../firebase';
 import type {
   ProductionAssetKind,
@@ -58,7 +64,12 @@ export interface ProductionAssetManagerProps {
 }
 
 type AssetFilterKind = 'all' | ProductionAssetKind;
-type ManagerSubTab = 'library' | 'voicelab-tts' | 'subtitles';
+type ManagerSubTab =
+  | 'library'
+  | 'starter-library'
+  | 'pronunciation-lexicon'
+  | 'voicelab-tts'
+  | 'subtitles';
 
 const ACCEPTED_ASSET_EXTENSIONS =
   '.png,.jpg,.jpeg,.webp,.gif,.svg,.mp4,.webm,.mov,.wav,.mp3,.ogg,.m4a,.flac,.woff2,.woff,.ttf,.otf,.srt,.vtt';
@@ -1030,24 +1041,48 @@ export const ProductionAssetManager: React.FC<ProductionAssetManagerProps> = ({
           </div>
         </div>
 
-        {/* Sub-Tabs: Project Media | VoiceLab TTS Adapter | Subtitles & SRT */}
-        <div className="grid grid-cols-3 gap-1.5 bg-[#0B1512] p-1 rounded-xl border border-[#19352A]">
+        {/* Sub-Tabs: Project Media | Starter Library | Pronunciation Lexicon | VoiceLab TTS | Subtitles */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 bg-[#0B1512] p-1 rounded-xl border border-[#19352A]">
           <button
             type="button"
             onClick={() => setSubTab('library')}
-            className={`min-h-[44px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+            className={`min-h-[42px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
               subTab === 'library'
                 ? 'bg-[#19352A] text-[#42D9A0]'
                 : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
             }`}
           >
             <ImageIcon className="w-4 h-4 shrink-0" />
-            <span className="truncate">Media Library ({allAssets.length})</span>
+            <span className="truncate">Project Media ({allAssets.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('starter-library')}
+            className={`min-h-[42px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+              subTab === 'starter-library'
+                ? 'bg-[#19352A] text-[#42D9A0]'
+                : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 shrink-0" />
+            <span className="truncate">Starter Library</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('pronunciation-lexicon')}
+            className={`min-h-[42px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+              subTab === 'pronunciation-lexicon'
+                ? 'bg-[#19352A] text-[#42D9A0]'
+                : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
+            }`}
+          >
+            <BookOpen className="w-4 h-4 shrink-0" />
+            <span className="truncate">Lexicon</span>
           </button>
           <button
             type="button"
             onClick={() => setSubTab('voicelab-tts')}
-            className={`min-h-[44px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+            className={`min-h-[42px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
               subTab === 'voicelab-tts'
                 ? 'bg-[#19352A] text-[#42D9A0]'
                 : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
@@ -1059,7 +1094,7 @@ export const ProductionAssetManager: React.FC<ProductionAssetManagerProps> = ({
           <button
             type="button"
             onClick={() => setSubTab('subtitles')}
-            className={`min-h-[44px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+            className={`min-h-[42px] px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
               subTab === 'subtitles'
                 ? 'bg-[#19352A] text-[#42D9A0]'
                 : 'text-[#A2B5AA] hover:text-[#F4F8F5]'
@@ -1708,6 +1743,17 @@ export const ProductionAssetManager: React.FC<ProductionAssetManagerProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {subTab === 'starter-library' && (
+        <SharedStarterLibraryPanel
+          project={project}
+          onProjectUpdated={(nextProj) => onProjectUpdated(nextProj)}
+          onNotify={onNotify}
+        />
+      )}
+
+      {subTab === 'pronunciation-lexicon' && (
+        <PronunciationLexiconPanel onNotify={onNotify} />
       )}
     </div>
   );

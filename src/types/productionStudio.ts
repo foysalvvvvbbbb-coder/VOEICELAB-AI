@@ -675,6 +675,27 @@ export interface ProductionStageRecord {
   error?: string | null;
   remediationHint?: string;
   affectedSceneIds?: string[];
+  /** Live per-module production telemetry (populated from real backend executions) */
+  selectedTool?: string;
+  providerModel?: string;
+  generatedAssetId?: string | null;
+  generatedAssetName?: string | null;
+  retryCount?: number;
+  integrityPassed?: boolean | null;
+  moduleTag?:
+    | 'planning'
+    | 'voice-tts'
+    | 'voice-cloning'
+    | 'voice-over'
+    | 'subtitle-srt'
+    | 'sound-effects'
+    | 'background-music'
+    | 'asset-library'
+    | 'graphics'
+    | 'animation'
+    | 'audio-mixing'
+    | 'rendering'
+    | 'validation';
 }
 
 export type ProductionRunStatus =

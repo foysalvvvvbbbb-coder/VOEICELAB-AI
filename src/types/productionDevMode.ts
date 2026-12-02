@@ -144,7 +144,17 @@ export type DevToolName =
   | 'modify_subtitles'
   | 'modify_render_settings'
   | 'export_video'
-  | 'access_external_mcp';
+  | 'access_external_mcp'
+  | 'use_voice_studio_tts'
+  | 'use_voice_cloning_authorized'
+  | 'use_subtitle_srt_studio'
+  | 'use_sound_music_studio'
+  | 'use_asset_library'
+  | 'use_pronunciation_lexicon'
+  | 'render_and_validate_video'
+  | 'manage_provider_credentials'
+  | 'delete_shared_library_assets'
+  | 'external_publish_deploy';
 
 export type DevPermissionLevel =
   | 'read-only'

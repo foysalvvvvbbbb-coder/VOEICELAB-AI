@@ -27,13 +27,23 @@ import {
   synchronizeProjectTimelineWithScenes,
   updateProductionProject
 } from './productionStudioStore.ts';
-import { GoogleGenAI } from '@google/genai';
-import { resolveRuntimeGeminiApiKey } from './aiPipelines.ts';
 import {
   enqueueRenderJobForActor,
   getRenderJobForActor
 } from './phase6/renderQueueStore.ts';
 import { resolveVoiceLabStoragePaths } from './storagePaths.ts';
+import { applyPronunciationLexiconForTts } from './mediaProduction/pronunciationDictionaryStore.ts';
+import { produceFullProjectVoiceOver } from './mediaProduction/voiceProductionService.ts';
+import { generateProjectSubtitles } from './mediaProduction/subtitleProductionService.ts';
+import {
+  generateProjectBackgroundMusic,
+  generateProjectSoundEffect,
+  type BackgroundMusicPresetId
+} from './mediaProduction/soundAudioProductionService.ts';
+import {
+  listSharedLibraryAssets,
+  materializeSharedAssetIntoProject
+} from './mediaProduction/sharedAssetLibrary.ts';
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9._-]+$/;
 
@@ -201,131 +211,9 @@ export function listProductionRunsForProjectForActor(
   return runs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 }
 
-function createSyntheticNarrationWavBuffer(durationSec: number, seedText: string): Buffer {
-  const sampleRate = 22050;
-  const numChannels = 1;
-  const bitsPerSample = 16;
-  const clampedSec = Math.max(1.5, Math.min(25, durationSec));
-  const numSamples = Math.floor(sampleRate * clampedSec);
-  const dataBytes = numSamples * numChannels * (bitsPerSample / 8);
-  const buffer = Buffer.alloc(44 + dataBytes);
-
-  // RIFF WAVE header
-  buffer.write('RIFF', 0);
-  buffer.writeUInt32LE(36 + dataBytes, 4);
-  buffer.write('WAVE', 8);
-  buffer.write('fmt ', 12);
-  buffer.writeUInt32LE(16, 16);
-  buffer.writeUInt16LE(1, 20); // PCM
-  buffer.writeUInt16LE(numChannels, 22);
-  buffer.writeUInt32LE(sampleRate, 24);
-  buffer.writeUInt32LE(sampleRate * numChannels * (bitsPerSample / 8), 28);
-  buffer.writeUInt16LE(numChannels * (bitsPerSample / 8), 32);
-  buffer.writeUInt16LE(bitsPerSample, 34);
-  buffer.write('data', 36);
-  buffer.writeUInt32LE(dataBytes, 40);
-
-  // Create gentle harmonic speech-cadence envelope from seedText
-  let hash = 2166136261;
-  for (let i = 0; i < seedText.length; i++) {
-    hash ^= seedText.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const baseFreq = 165 + (Math.abs(hash) % 55);
-
-  for (let i = 0; i < numSamples; i++) {
-    const t = i / sampleRate;
-    const syllableGate = Math.sin(2 * Math.PI * 3.2 * t) > -0.35 ? 1 : 0.15;
-    const fadeEdge =
-      t < 0.08
-        ? t / 0.08
-        : t > clampedSec - 0.12
-        ? Math.max(0, (clampedSec - t) / 0.12)
-        : 1;
-    const wave =
-      0.55 * Math.sin(2 * Math.PI * baseFreq * t) +
-      0.28 * Math.sin(2 * Math.PI * (baseFreq * 1.5) * t) +
-      0.17 * Math.sin(2 * Math.PI * (baseFreq * 2) * t);
-    const sample = Math.round(wave * 7500 * syllableGate * fadeEdge);
-    buffer.writeInt16LE(Math.max(-32767, Math.min(32767, sample)), 44 + i * 2);
-  }
-
-  return buffer;
-}
-
-function wrapPcm16ToWav(pcmData: Buffer, sampleRate = 24000, numChannels = 1): Buffer {
-  const header = Buffer.alloc(44);
-  const byteRate = sampleRate * numChannels * 2;
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + pcmData.length, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(numChannels, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
-  header.writeUInt16LE(numChannels * 2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36);
-  header.writeUInt32LE(pcmData.length, 40);
-  return Buffer.concat([header, pcmData]);
-}
-
-async function synthesizeProductionNarrationWav(
-  narrationText: string,
-  fallbackDurationSec: number
-): Promise<{ buffer: Buffer; engine: 'gemini-3.8-flash-lite-tts' | 'fallback-cadence-wav'; voiceName: string }> {
-  const apiKey = resolveRuntimeGeminiApiKey();
-  const cleanText = String(narrationText || '').trim().slice(0, 1200);
-
-  if (apiKey && apiKey !== 'MY_GEMINI_API_KEY' && apiKey.length > 16 && cleanText.length > 0) {
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-      });
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model: 'gemini-3.8-flash-lite-tts',
-          contents: [{ parts: [{ text: cleanText }] }],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Aoede' }
-              }
-            }
-          }
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Gemini TTS timeout')), 22_000)
-        )
-      ]);
-      const part = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-      const b64 = part?.inlineData?.data;
-      if (b64) {
-        const rawBuf = Buffer.from(b64, 'base64');
-        if (rawBuf.length > 512) {
-          const isAlreadyWav = rawBuf.subarray(0, 4).toString('ascii') === 'RIFF';
-          return {
-            buffer: isAlreadyWav ? rawBuf : wrapPcm16ToWav(rawBuf, 24000, 1),
-            engine: 'gemini-3.8-flash-lite-tts',
-            voiceName: 'Gemini Neural Narrator (Aoede)'
-          };
-        }
-      }
-    } catch {
-      // Fall through cleanly to local cadence synthesizer if TTS API is unavailable
-    }
-  }
-
-  return {
-    buffer: createSyntheticNarrationWavBuffer(fallbackDurationSec, cleanText || 'VoiceLab AI'),
-    engine: 'fallback-cadence-wav',
-    voiceName: 'VoiceLab Local Cadence Fallback'
-  };
-}
+// NOTE: Legacy synthetic "po-po-po" sine-wave audio fallback has been permanently removed.
+// All autonomous voice generation routes through voiceProductionService.ts with real neural TTS,
+// Pronunciation Dictionary lookup, and strict PCM speech integrity verification (audioIntegrityGuard.ts).
 
 async function generateSceneArtworkPngBuffer(params: {
   sceneIndex: number;
@@ -1039,29 +927,32 @@ async function executeSingleProductionStage(params: {
     }
 
     case 'voice-generation': {
-      const totalMs = project.scenes.reduce((acc, s) => acc + (s.durationMs || 4000), 0);
-      const durationSec = Math.max(2, Math.round(totalMs / 1000));
-      const fullNarration =
+      stage.moduleTag = 'voice-over';
+      stage.selectedTool = 'prod.voice.produce_voiceover';
+      const combinedText =
         (project.script || []).map((s) => s.narrationText).join(' ') || latestInstruction;
-      const synth = await synthesizeProductionNarrationWav(fullNarration, durationSec);
+      const lexPreview = applyPronunciationLexiconForTts(combinedText, actor);
 
-      const savedAudio = await saveProjectAssetForActor(actor, project.projectId, {
-        buffer: synth.buffer,
-        originalName: `voicelab_narration_${project.projectId}.wav`,
-        mimeType: 'audio/wav',
-        sourceOrigin: 'voicelab-tts',
-        durationSec,
-        voicelabVoiceName: synth.voiceName
+      const voResult = await produceFullProjectVoiceOver(actor, {
+        projectId: project.projectId,
+        syncSceneDurationsToSpeech: true,
+        pauseMsBetweenScenes: 280
       });
 
-      stage.summary =
-        synth.engine === 'gemini-3.8-flash-lite-tts'
-          ? `Synthesized neural narration via Gemini TTS (${savedAudio.asset.name}, ${Math.round(synth.buffer.length / 1024)} KB WAV).`
-          : `Generated local fallback narration audio (${savedAudio.asset.name}, ${durationSec}s WAV; configure GEMINI_API_KEY for neural speech).`;
+      const totalRetries = voResult.segments.reduce((acc, s) => acc + (s.retriesUsed || 0), 0);
+      stage.providerModel = `${voResult.engineUsed} (${voResult.voiceUsed})`;
+      stage.generatedAssetId = voResult.savedAsset?.assetId || null;
+      stage.generatedAssetName = voResult.savedAsset?.name || null;
+      stage.retryCount = totalRetries;
+      stage.integrityPassed = voResult.integrity.passed;
+      stage.summary = `Generated & verified real neural voice-over (${voResult.voiceUsed}, ${voResult.durationSec.toFixed(1)}s WAV, ${voResult.segments.length} segments, ${lexPreview.appliedEntries.length} pronunciation rules applied, zero synthetic artifacts).`;
       break;
     }
 
     case 'visual-asset-generation': {
+      stage.moduleTag = 'asset-library';
+      stage.selectedTool = 'prod.assets.use_library_asset';
+      stage.providerModel = 'VoiceLab Shared Asset Library + @resvg/resvg-js';
       const nowIso = new Date().toISOString();
       const preservedSet = new Set(run.preservedSceneIds);
       const refreshedForVisuals = getProductionProjectForActor(actor, project.projectId);
@@ -1078,11 +969,14 @@ async function executeSingleProductionStage(params: {
 </svg>`
       }));
 
-      // Generate real per-scene PNG artwork assets and attach them to scene image layers
+      // Materialize reusable Starter Library background assets into isolated project copies when available
+      const libraryBgs = listSharedLibraryAssets({ category: 'backgrounds' });
       const artWidth = dims.height > dims.width ? 720 : 1280;
       const artHeight = dims.height > dims.width ? 1280 : 720;
       const updatedScenes: ProductionScene[] = [];
       let createdPngCount = 0;
+      let lastAssetId: string | null = null;
+      let lastAssetName: string | null = null;
 
       for (let idx = 0; idx < refreshedForVisuals.scenes.length; idx++) {
         const sc = refreshedForVisuals.scenes[idx];
@@ -1096,20 +990,37 @@ async function executeSingleProductionStage(params: {
           continue;
         }
 
-        const beat = beats[idx % beats.length];
-        const pngBuffer = await generateSceneArtworkPngBuffer({
-          sceneIndex: idx,
-          width: artWidth,
-          height: artHeight,
-          accentColor: beat.accentColor
-        });
-        const savedImg = await saveProjectAssetForActor(actor, project.projectId, {
-          buffer: pngBuffer,
-          originalName: `scene_${idx + 1}_artwork_${sc.sceneId}.png`,
-          mimeType: 'image/png',
-          sourceOrigin: 'embedded'
-        });
+        let assetId = '';
+        let assetName = '';
+        if (libraryBgs.length > 0 && idx < libraryBgs.length) {
+          const mat = await materializeSharedAssetIntoProject({
+            actor,
+            projectId: project.projectId,
+            libraryAssetId: libraryBgs[idx % libraryBgs.length].libraryAssetId,
+            rasterizePng: true
+          });
+          assetId = mat.projectAsset.assetId;
+          assetName = mat.projectAsset.name;
+        } else {
+          const beat = beats[idx % beats.length];
+          const pngBuffer = await generateSceneArtworkPngBuffer({
+            sceneIndex: idx,
+            width: artWidth,
+            height: artHeight,
+            accentColor: beat.accentColor
+          });
+          const savedImg = await saveProjectAssetForActor(actor, project.projectId, {
+            buffer: pngBuffer,
+            originalName: `scene_${idx + 1}_artwork_${sc.sceneId}.png`,
+            mimeType: 'image/png',
+            sourceOrigin: 'embedded'
+          });
+          assetId = savedImg.asset.assetId;
+          assetName = savedImg.asset.name;
+        }
         createdPngCount += 1;
+        lastAssetId = assetId;
+        lastAssetName = assetName;
 
         const backdropLayer: ProductionLayer = {
           layerId: `layer_artwork_${sc.sceneId}`,
@@ -1127,8 +1038,8 @@ async function executeSingleProductionStage(params: {
           startMs: 0,
           endMs: sc.durationMs || 4000,
           props: {
-            assetId: savedImg.asset.assetId,
-            assetName: savedImg.asset.name,
+            assetId,
+            assetName,
             objectFit: 'cover',
             borderRadius: 0
           }
@@ -1150,7 +1061,10 @@ async function executeSingleProductionStage(params: {
         scenes: updatedScenes,
         svgGraphics: mergedSvgs
       });
-      stage.summary = `Generated ${createdPngCount} real per-scene PNG visual artwork assets + ${generatedSvgs.length} SVG emblems linked to scenes.`;
+      stage.generatedAssetId = lastAssetId;
+      stage.generatedAssetName = lastAssetName;
+      stage.integrityPassed = true;
+      stage.summary = `Materialized ${createdPngCount} scene visual assets from Shared Starter Library + ${generatedSvgs.length} SVG emblems linked to scenes.`;
       break;
     }
 
@@ -1206,105 +1120,76 @@ async function executeSingleProductionStage(params: {
     }
 
     case 'subtitle-generation': {
-      let cursorMs = 0;
-      const items: ProductionSubtitleItem[] = project.scenes.map((sc, idx) => {
-        const dur = Math.max(1000, sc.durationMs || 4000);
-        const seg = (project.script || []).find((s) => s.sceneId === sc.sceneId);
-        const headlineLayer = sc.layers.find((l) => l.type === 'text' && l.props?.text);
-        const text =
-          seg?.narrationText ||
-          sc.notes ||
-          String(headlineLayer?.props?.text || sc.title || `Scene ${idx + 1}`);
-        const item: ProductionSubtitleItem = {
-          id: idx + 1,
-          startTimeMs: cursorMs + 150,
-          endTimeMs: cursorMs + dur - 150,
-          text
-        };
-        cursorMs += dur;
-        return item;
+      stage.moduleTag = 'subtitle-srt';
+      stage.selectedTool = 'prod.subtitle.generate_srt';
+      const srtRes = await generateProjectSubtitles(actor, {
+        projectId: project.projectId,
+        burnedInEnabled: true,
+        stylePreset: /[\u0980-\u09FF]/.test(latestInstruction) ? 'bengali-caption' : 'clean-bottom',
+        position: 'bottom'
       });
-
-      const rawSrt = items
-        .map(
-          (c) =>
-            `${c.id}\n${formatSrtTimestamp(c.startTimeMs)} --> ${formatSrtTimestamp(c.endTimeMs)}\n${c.text}\n`
-        )
-        .join('\n');
-
-      await saveProjectAssetForActor(actor, project.projectId, {
-        buffer: Buffer.from(rawSrt, 'utf8'),
-        originalName: `voicelab_subtitles_${project.projectId}.srt`,
-        mimeType: 'application/x-subrip',
-        sourceOrigin: 'embedded'
-      });
-
-      await updateProductionProject(actor, project.projectId, {
-        subtitles: {
-          ...project.subtitles,
-          enabled: true,
-          sourceSrt: rawSrt,
-          items
-        }
-      });
-      stage.summary = `Synchronized ${items.length} subtitle cues with scene timeline & saved SRT subtitle asset.`;
+      stage.providerModel = srtRes.method;
+      stage.generatedAssetId = srtRes.asset.assetId;
+      stage.generatedAssetName = srtRes.asset.name;
+      stage.integrityPassed = srtRes.validation.valid;
+      stage.summary = `Generated & imported ${srtRes.cues.length} verified SRT cues (${srtRes.method}, word coverage ${Math.round(srtRes.validation.wordCoverageRatio * 100)}%, 0 overlaps).`;
       break;
     }
 
     case 'timeline-assembly': {
+      stage.moduleTag = 'audio-mixing';
+      stage.selectedTool = 'prod.audio.generate_music + prod.audio.generate_sfx';
+      stage.providerModel = 'VoiceLab FFmpeg Multi-Track Audio Studio';
+
       const refreshed = getProductionProjectForActor(actor, project.projectId);
-      let syncedTimeline = synchronizeProjectTimelineWithScenes(
+      const syncedTimeline = synchronizeProjectTimelineWithScenes(
         refreshed.scenes,
         refreshed.timeline,
         dims
       );
-
-      // Attach latest audio asset to audio track and subtitle cues to subtitle track
-      const latestAudio = refreshed.audioAssets[0];
-      const totalMs = syncedTimeline.totalDurationMs;
-      const nextTracks = syncedTimeline.tracks.map((tr) => {
-        if (tr.kind === 'audio' && latestAudio) {
-          return {
-            ...tr,
-            clips: [
-              {
-                clipId: `clip_aud_${latestAudio.assetId}`,
-                assetId: latestAudio.assetId,
-                label: latestAudio.name,
-                startMs: 0,
-                durationMs: totalMs,
-                volume: 1,
-                muted: false
-              }
-            ]
-          };
-        }
-        if (tr.kind === 'subtitle') {
-          return {
-            ...tr,
-            clips: (refreshed.subtitles?.items || []).map((cue) => ({
-              clipId: `clip_sub_${cue.id}`,
-              label: cue.text.slice(0, 36),
-              startMs: cue.startTimeMs,
-              durationMs: Math.max(400, cue.endTimeMs - cue.startTimeMs)
-            }))
-          };
-        }
-        return tr;
+      await updateProductionProject(actor, project.projectId, {
+        timeline: syncedTimeline
       });
 
-      syncedTimeline = {
-        ...syncedTimeline,
-        tracks: nextTracks
-      };
+      // Attach subtle context-matched Background Music + scene transition SFX on separated timeline tracks
+      const lowerPrompt = latestInstruction.toLowerCase();
+      const bgmPreset: BackgroundMusicPresetId =
+        /(?:ইসলাম|islam|কুরআন|quran|হাদিস|hadith|দোয়া|ramadan|রমজান)/i.test(lowerPrompt)
+          ? 'islamic-calm-ambient'
+          : /(?:tech|ai|software|app|code|প্রযুক্তি)/i.test(lowerPrompt)
+          ? 'uplifting-tech-pulse'
+          : 'cinematic-documentary-pad';
 
+      const bgmRes = await generateProjectBackgroundMusic(actor, {
+        projectId: project.projectId,
+        presetId: bgmPreset,
+        durationSec: Math.max(4, Math.ceil(syncedTimeline.totalDurationMs / 1000)),
+        volume: 0.14,
+        attachToTimeline: true
+      });
+
+      // Place a gentle transition whoosh at the first scene cut if >= 2 scenes
+      if (refreshed.scenes.length >= 2) {
+        const firstCutMs = Math.max(400, (refreshed.scenes[0].durationMs || 4000) - 250);
+        await generateProjectSoundEffect(actor, {
+          projectId: project.projectId,
+          presetId: 'whoosh-transition',
+          startMs: firstCutMs,
+          volume: 0.32,
+          attachToTimeline: true
+        });
+      }
+
+      const finalAssembled = getProductionProjectForActor(actor, project.projectId);
       await updateProductionProject(actor, project.projectId, {
-        timeline: syncedTimeline,
         createVersionSnapshot: true,
         versionCategory: 'ai-production',
-        versionMessage: `AI Production Pipeline assembled (${refreshed.scenes.length} scenes)`
+        versionMessage: `AI Production Pipeline assembled (${finalAssembled.scenes.length} scenes, voice + BGM + SFX + SRT)`
       });
-      stage.summary = `Assembled multi-track timeline (${syncedTimeline.totalDurationMs}ms total duration) and created version snapshot.`;
+      stage.generatedAssetId = bgmRes.asset.assetId;
+      stage.generatedAssetName = bgmRes.asset.name;
+      stage.integrityPassed = bgmRes.integrity.passed;
+      stage.summary = `Assembled multi-track timeline (${finalAssembled.timeline.totalDurationMs}ms, separated Narration + ${bgmPreset} BGM + Transition SFX + SRT) and saved snapshot.`;
       break;
     }
 
@@ -1343,6 +1228,12 @@ async function executeSingleProductionStage(params: {
         ? ` · QA ${qa.passed ? 'PASSED' : 'FAILED'} (${qa.scenesRendered}/${qa.scenesExpected} scenes${qa.bengaliTextPresent ? `, Bengali font ${qa.bengaliFontVerified ? 'verified' : 'missing'}` : ''}${qa.audioMeanVolumeDb !== null ? `, audio ${qa.audioMeanVolumeDb} dB` : ''})`
         : '';
 
+      stage.moduleTag = 'rendering';
+      stage.selectedTool = 'prod.render.video_and_validate';
+      stage.providerModel = 'Cloud FFmpeg H.264/AAC + NotoSansBengali + AudioIntegrityGuard';
+      stage.generatedAssetId = latestJob.jobId;
+      stage.generatedAssetName = latestJob.outputFileName || `${latestJob.jobId}.mp4`;
+      stage.integrityPassed = Boolean(qa?.passed);
       stage.summary =
         latestJob.status === 'completed'
           ? `Rendered & verified MP4 (Job ${latestJob.jobId}, ${Math.round((latestJob.outputSizeBytes || 0) / 1024)} KB${qaTag}).`

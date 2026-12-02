@@ -633,6 +633,40 @@ export const ProductionLiveWorkspace: React.FC<ProductionLiveWorkspaceProps> = (
                       {renderStageStatusBadge(st.status)}
                     </div>
                     <p className="mt-1 text-[11px] text-[#A2B5AA] line-clamp-2">{st.summary}</p>
+                    {(st.selectedTool || st.providerModel || st.generatedAssetName || st.integrityPassed !== undefined) && (
+                      <div className="mt-2 pt-2 border-t border-white/5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                        {st.selectedTool && (
+                          <span className="font-mono px-1.5 py-0.5 rounded bg-[#12231D] text-[#42D9A0] border border-[#19352A]">
+                            {st.selectedTool}
+                          </span>
+                        )}
+                        {st.providerModel && (
+                          <span className="px-1.5 py-0.5 rounded bg-white/5 text-[#CBE0D5] truncate max-w-[200px]">
+                            {st.providerModel}
+                          </span>
+                        )}
+                        {st.generatedAssetName && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-200 truncate max-w-[180px]">
+                            Asset: {st.generatedAssetName}
+                          </span>
+                        )}
+                        {typeof st.retryCount === 'number' && st.retryCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300">
+                            Retries: {st.retryCount}
+                          </span>
+                        )}
+                        {st.integrityPassed === true && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold">
+                            QA Verified
+                          </span>
+                        )}
+                        {st.integrityPassed === false && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-semibold">
+                            QA Failed
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

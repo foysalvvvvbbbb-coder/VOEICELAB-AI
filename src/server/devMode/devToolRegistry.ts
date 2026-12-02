@@ -18,10 +18,46 @@ import { validateProductionCodeBundle } from '../../utils/productionAiInterprete
 import type { CallerActorContext } from '../externalStudioStore.ts';
 import {
   detectFfmpegCapabilities,
+  enqueueRenderJobForActor,
+  getRenderJobForActor,
   getRenderSystemTelemetryForActor,
   listRenderJobsForActor
 } from '../phase6/renderQueueStore.ts';
 import { listWorkersForActor } from '../phase6/workerSecurityManager.ts';
+import {
+  discoverProductionToolRegistryForActor,
+  recordProductionToolUsage
+} from '../mediaProduction/productionToolCatalog.ts';
+import {
+  generateAuthorizedClonedVoiceSpeech,
+  generateValidatedTtsAudio,
+  listAvailableVoiceStudioCapabilities,
+  produceFullProjectVoiceOver
+} from '../mediaProduction/voiceProductionService.ts';
+import {
+  generateProjectSubtitles,
+  validateSubtitlesAgainstNarration
+} from '../mediaProduction/subtitleProductionService.ts';
+import {
+  generateProjectBackgroundMusic,
+  generateProjectSoundEffect,
+  listSoundAndMusicPresets,
+  mixAndSynchronizeProjectAudio,
+  type BackgroundMusicPresetId,
+  type SoundEffectPresetId
+} from '../mediaProduction/soundAudioProductionService.ts';
+import {
+  listSharedLibraryAssets,
+  materializeSharedAssetIntoProject,
+  type SharedAssetCategory
+} from '../mediaProduction/sharedAssetLibrary.ts';
+import {
+  applyPronunciationLexiconForTts,
+  listPronunciationEntriesForActor,
+  upsertPronunciationEntryForActor,
+  type PronunciationCategory,
+  type PronunciationLanguage
+} from '../mediaProduction/pronunciationDictionaryStore.ts';
 import {
   acceptProjectRevisionForActor,
   buildProductionManifest,
@@ -2211,6 +2247,608 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
         String(args.versionId || '').trim()
       );
       return { result: { comparison: report } };
+    }
+  },
+  // =========================================================================
+  // FULL AUTONOMOUS MEDIA PRODUCTION TOOLS (Modules 1 - 10)
+  // =========================================================================
+  {
+    name: 'production_discover_tools',
+    canonicalName: 'production.discover_tools',
+    aliases: ['production.discover_tools', 'studio_discover_production_tools'],
+    permissionTool: 'read_project',
+    requiresProject: false,
+    definition: {
+      name: 'production_discover_tools',
+      description:
+        '[Capability: production.discover_tools] Discover ALL live VoiceLab AI media production tools (Voice TTS, Voice Cloning, Voice-Over, SRT Subtitles, SFX, Background Music, Multi-Track Mixing, Shared Asset Library, Pronunciation Dictionary, Rendering) with real runtime availability and permission tiers.',
+      inputSchema: { type: 'object', properties: {} }
+    },
+    handler: async (_args, ctx) => {
+      const registry = await discoverProductionToolRegistryForActor(ctx.actor);
+      return { result: registry as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'voice_list_capabilities',
+    canonicalName: 'voice.list_capabilities',
+    aliases: ['voice.list_capabilities', 'voice.list_voices'],
+    permissionTool: 'use_voice_studio_tts',
+    requiresProject: false,
+    definition: {
+      name: 'voice_list_capabilities',
+      description:
+        '[Capability: voice.list_capabilities] List available built-in neural TTS voices (Bangla, English, Hindi, Arabic), authorized consented cloned voices, and connected External Voice Studio providers.',
+      inputSchema: { type: 'object', properties: {} }
+    },
+    handler: async (_args, ctx) => {
+      recordProductionToolUsage('prod.voice.list_capabilities');
+      const caps = listAvailableVoiceStudioCapabilities(ctx.actor);
+      return { result: caps as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'voice_generate_tts',
+    canonicalName: 'voice.generate_tts',
+    aliases: ['voice.generate_tts'],
+    permissionTool: 'use_voice_studio_tts',
+    requiresProject: true,
+    definition: {
+      name: 'voice_generate_tts',
+      description:
+        '[Capability: voice.generate_tts] Generate validated real neural TTS speech from script, consulting the Pronunciation Dictionary (without altering original display text), verifying real speech audio integrity (zero "po-po-po" tones), and saving directly into Project Audio Assets & Timeline.',
+      inputSchema: {
+        type: 'object',
+        required: ['text'],
+        properties: {
+          text: { type: 'string', description: 'Narration script to speak.' },
+          language: { type: 'string', enum: ['bn', 'en', 'hi', 'ar'] },
+          voiceId: { type: 'string', description: 'Optional neural voice ID (e.g. bn-BD-PradeepNeural, bn-BD-NabanitaNeural, en-US-AndrewNeural).' },
+          speakingSpeed: { type: 'number', description: 'Speaking rate multiplier (0.75 to 1.35).' },
+          emotionStyle: { type: 'string', enum: ['neutral', 'calm', 'enthusiastic', 'serious', 'storytelling'] },
+          attachToTimeline: { type: 'boolean' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.voice.generate_tts');
+      const res = await generateValidatedTtsAudio(ctx.actor, {
+        text: String(args.text || ''),
+        language: args.language ? String(args.language) : undefined,
+        voiceId: args.voiceId ? String(args.voiceId) : undefined,
+        speakingSpeed: typeof args.speakingSpeed === 'number' ? args.speakingSpeed : undefined,
+        emotionStyle: args.emotionStyle as any,
+        projectId: ctx.projectId!,
+        attachToTimeline: args.attachToTimeline !== false
+      });
+      return {
+        result: {
+          assetId: res.savedAsset?.assetId,
+          assetName: res.savedAsset?.name,
+          engineUsed: res.engineUsed,
+          voiceUsed: res.voiceUsed,
+          language: res.language,
+          durationSec: res.durationSec,
+          integrityPassed: res.integrity.passed,
+          integritySummary: res.integrity.summary,
+          pronunciationApplied: res.pronunciationReport.appliedEntries,
+          suggestedMissingPronunciations: res.pronunciationReport.suggestedMissingEntries,
+          segmentsCount: res.segments.length
+        }
+      };
+    }
+  },
+  {
+    name: 'voice_clone_speak',
+    canonicalName: 'voice.clone_speak',
+    aliases: ['voice.clone_speak'],
+    permissionTool: 'use_voice_cloning_authorized',
+    requiresProject: true,
+    definition: {
+      name: 'voice_clone_speak',
+      description:
+        '[Capability: voice.clone_speak] Synthesize narration using an authorized, consented saved VoiceLab cloned voice profile (enforces ownership/public visibility, explicit speaker consent, and same-language compatibility).',
+      inputSchema: {
+        type: 'object',
+        required: ['savedVoiceId', 'text'],
+        properties: {
+          savedVoiceId: { type: 'string', description: 'Authorized saved VoiceLab voiceId.' },
+          text: { type: 'string', description: 'Script in the same language as the voice profile.' },
+          language: { type: 'string', enum: ['bn', 'hi', 'en'] },
+          speakingSpeed: { type: 'number' },
+          attachToTimeline: { type: 'boolean' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.voice.clone_speak');
+      const res = await generateAuthorizedClonedVoiceSpeech(ctx.actor, {
+        savedVoiceId: String(args.savedVoiceId || ''),
+        text: String(args.text || ''),
+        language: args.language as any,
+        speakingSpeed: typeof args.speakingSpeed === 'number' ? args.speakingSpeed : undefined,
+        projectId: ctx.projectId!,
+        attachToTimeline: args.attachToTimeline !== false
+      });
+      return {
+        result: {
+          assetId: res.savedAsset?.assetId,
+          assetName: res.savedAsset?.name,
+          engineUsed: res.engineUsed,
+          voiceUsed: res.voiceUsed,
+          durationSec: res.durationSec,
+          integrityPassed: res.integrity.passed,
+          integritySummary: res.integrity.summary
+        }
+      };
+    }
+  },
+  {
+    name: 'voice_produce_voiceover',
+    canonicalName: 'voice.produce_voiceover',
+    aliases: ['voice.produce_voiceover'],
+    permissionTool: 'use_voice_studio_tts',
+    requiresProject: true,
+    definition: {
+      name: 'voice_produce_voiceover',
+      description:
+        '[Capability: voice.produce_voiceover] Produce a complete multi-scene voice-over from the active project script, applying the Pronunciation Dictionary, validating every scene segment individually, merging cleanly, syncing scene durations if requested, and attaching directly to the Narration timeline track.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          language: { type: 'string', enum: ['bn', 'en', 'hi', 'ar'] },
+          voiceId: { type: 'string' },
+          speakingSpeed: { type: 'number' },
+          emotionStyle: { type: 'string', enum: ['neutral', 'calm', 'enthusiastic', 'serious', 'storytelling'] },
+          syncSceneDurationsToSpeech: { type: 'boolean' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.voice.produce_voiceover');
+      const res = await produceFullProjectVoiceOver(ctx.actor, {
+        projectId: ctx.projectId!,
+        language: args.language ? String(args.language) : undefined,
+        voiceId: args.voiceId ? String(args.voiceId) : undefined,
+        speakingSpeed: typeof args.speakingSpeed === 'number' ? args.speakingSpeed : undefined,
+        emotionStyle: args.emotionStyle as any,
+        syncSceneDurationsToSpeech: args.syncSceneDurationsToSpeech !== false
+      });
+      return {
+        result: {
+          assetId: res.savedAsset?.assetId,
+          assetName: res.savedAsset?.name,
+          engineUsed: res.engineUsed,
+          voiceUsed: res.voiceUsed,
+          durationSec: res.durationSec,
+          integrityPassed: res.integrity.passed,
+          segments: res.segments,
+          pronunciationApplied: res.pronunciationReport.appliedEntries
+        }
+      };
+    }
+  },
+  {
+    name: 'subtitle_generate_srt',
+    canonicalName: 'subtitle.generate_srt',
+    aliases: ['subtitle.generate_srt'],
+    permissionTool: 'use_subtitle_srt_studio',
+    requiresProject: true,
+    definition: {
+      name: 'subtitle_generate_srt',
+      description:
+        '[Capability: subtitle.generate_srt] Generate synchronized SRT subtitles from narration audio or acoustic-aligned script (preserving original Bengali/Arabic/English spelling), validate coverage & zero overlaps, preserve previous backup version, and import directly into Project Subtitle Assets & Timeline.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          audioAssetId: { type: 'string' },
+          language: { type: 'string' },
+          preferAsr: { type: 'boolean' },
+          burnedInEnabled: { type: 'boolean' },
+          stylePreset: { type: 'string', enum: ['clean-bottom', 'bengali-caption', 'bold-reel', 'minimal-outline'] },
+          position: { type: 'string', enum: ['bottom', 'center', 'top'] }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.subtitle.generate_srt');
+      const res = await generateProjectSubtitles(ctx.actor, {
+        projectId: ctx.projectId!,
+        audioAssetId: args.audioAssetId ? String(args.audioAssetId) : undefined,
+        language: args.language ? String(args.language) : undefined,
+        preferAsr: Boolean(args.preferAsr),
+        burnedInEnabled: args.burnedInEnabled !== false,
+        stylePreset: args.stylePreset as any,
+        position: args.position as any
+      });
+      return {
+        result: {
+          method: res.method,
+          assetId: res.asset.assetId,
+          assetName: res.asset.name,
+          cueCount: res.cues.length,
+          validation: res.validation,
+          preservedOriginalBackupVersion: res.preservedOriginalBackupVersion
+        }
+      };
+    }
+  },
+  {
+    name: 'subtitle_validate_sync',
+    canonicalName: 'subtitle.validate_sync',
+    aliases: ['subtitle.validate_sync'],
+    permissionTool: 'use_subtitle_srt_studio',
+    requiresProject: true,
+    definition: {
+      name: 'subtitle_validate_sync',
+      description:
+        '[Capability: subtitle.validate_sync] Verify active project subtitles against narration script and timeline duration for missing words, overlaps, duplicate lines, and sync drift.',
+      inputSchema: { type: 'object', properties: {} }
+    },
+    handler: async (_args, ctx) => {
+      recordProductionToolUsage('prod.subtitle.validate_sync');
+      const p = getProductionProjectForActor(ctx.actor, ctx.projectId!);
+      const narration =
+        (p.script || []).map((s) => s.narrationText).join(' ') ||
+        p.scenes.map((s) => s.notes || s.title).join(' ');
+      const report = validateSubtitlesAgainstNarration({
+        cues: p.subtitles?.items || [],
+        expectedNarrationText: narration,
+        targetDurationMs: p.timeline?.totalDurationMs || 10000
+      });
+      return { result: report as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'audio_generate_sfx',
+    canonicalName: 'audio.generate_sfx',
+    aliases: ['audio.generate_sfx'],
+    permissionTool: 'use_sound_music_studio',
+    requiresProject: true,
+    definition: {
+      name: 'audio_generate_sfx',
+      description:
+        '[Capability: audio.generate_sfx] Generate a royalty-free sound effect or scene transition swoosh/chime/impact and attach it to the separated Sound Effects timeline track.',
+      inputSchema: {
+        type: 'object',
+        required: ['presetId'],
+        properties: {
+          presetId: {
+            type: 'string',
+            enum: listSoundAndMusicPresets().soundEffects.map((p) => p.presetId)
+          },
+          startMs: { type: 'number', description: 'Timeline start position in milliseconds.' },
+          durationSec: { type: 'number' },
+          volume: { type: 'number', description: 'Gain 0.05 to 1.0 (default 0.42).' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.audio.generate_sfx');
+      const res = await generateProjectSoundEffect(ctx.actor, {
+        projectId: ctx.projectId!,
+        presetId: String(args.presetId || 'whoosh-transition') as SoundEffectPresetId,
+        startMs: typeof args.startMs === 'number' ? args.startMs : 0,
+        durationSec: typeof args.durationSec === 'number' ? args.durationSec : undefined,
+        volume: typeof args.volume === 'number' ? args.volume : undefined,
+        attachToTimeline: true
+      });
+      return {
+        result: {
+          assetId: res.asset.assetId,
+          assetName: res.asset.name,
+          preset: res.preset,
+          durationSec: res.integrity.durationSec,
+          integrityPassed: res.integrity.passed
+        }
+      };
+    }
+  },
+  {
+    name: 'audio_generate_music',
+    canonicalName: 'audio.generate_music',
+    aliases: ['audio.generate_music'],
+    permissionTool: 'use_sound_music_studio',
+    requiresProject: true,
+    definition: {
+      name: 'audio_generate_music',
+      description:
+        '[Capability: audio.generate_music] Generate royalty-free mood-matched background music or ambient bed matching project duration and attach it to the separated Background Music track.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          presetId: {
+            type: 'string',
+            enum: listSoundAndMusicPresets().backgroundMusic.map((p) => p.presetId)
+          },
+          durationSec: { type: 'number' },
+          volume: { type: 'number', description: 'Recommended 0.12 - 0.22 under narration.' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.audio.generate_music');
+      const res = await generateProjectBackgroundMusic(ctx.actor, {
+        projectId: ctx.projectId!,
+        presetId: args.presetId ? (String(args.presetId) as BackgroundMusicPresetId) : undefined,
+        durationSec: typeof args.durationSec === 'number' ? args.durationSec : undefined,
+        volume: typeof args.volume === 'number' ? args.volume : 0.16,
+        attachToTimeline: true
+      });
+      return {
+        result: {
+          assetId: res.asset.assetId,
+          assetName: res.asset.name,
+          preset: res.preset,
+          durationSec: res.integrity.durationSec,
+          integrityPassed: res.integrity.passed
+        }
+      };
+    }
+  },
+  {
+    name: 'audio_mix_tracks',
+    canonicalName: 'audio.mix_tracks',
+    aliases: ['audio.mix_tracks'],
+    permissionTool: 'use_sound_music_studio',
+    requiresProject: true,
+    definition: {
+      name: 'audio_mix_tracks',
+      description:
+        '[Capability: audio.mix_tracks] Mix active Narration, Background Music (with automatic FFmpeg sidechain ducking under speech), and Sound Effects with clean fade-outs, validating the mix and saving a master audio asset while preserving individual editable tracks.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          narrationVolume: { type: 'number' },
+          musicVolume: { type: 'number' },
+          sfxVolume: { type: 'number' },
+          duckMusicUnderNarration: { type: 'boolean' },
+          fadeOutEndingSec: { type: 'number' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.audio.mix_tracks');
+      const res = await mixAndSynchronizeProjectAudio(ctx.actor, {
+        projectId: ctx.projectId!,
+        narrationVolume: typeof args.narrationVolume === 'number' ? args.narrationVolume : 1.0,
+        musicVolume: typeof args.musicVolume === 'number' ? args.musicVolume : 1.0,
+        sfxVolume: typeof args.sfxVolume === 'number' ? args.sfxVolume : 1.0,
+        duckMusicUnderNarration: args.duckMusicUnderNarration !== false,
+        fadeOutEndingSec: typeof args.fadeOutEndingSec === 'number' ? args.fadeOutEndingSec : 0.6
+      });
+      return {
+        result: {
+          mixedAssetId: res.mixedAsset.assetId,
+          mixedAssetName: res.mixedAsset.name,
+          tracksMixed: res.tracksMixed,
+          duckingApplied: res.duckingApplied,
+          integrityPassed: res.integrity.passed,
+          integritySummary: res.integrity.summary
+        }
+      };
+    }
+  },
+  {
+    name: 'assets_browse_library',
+    canonicalName: 'assets.browse_library',
+    aliases: ['assets.browse_library'],
+    permissionTool: 'use_asset_library',
+    requiresProject: false,
+    definition: {
+      name: 'assets_browse_library',
+      description:
+        '[Capability: assets.browse_library] Browse and search the Shared Reusable Starter Asset Library (backgrounds, gradients-textures, motion-graphics, title-templates, lower-thirds, icons-indicators, decorative-elements, transition-overlays, scene-templates, typography-styles, intro-outro).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          category: { type: 'string' },
+          query: { type: 'string' }
+        }
+      }
+    },
+    handler: async (args) => {
+      recordProductionToolUsage('prod.assets.browse_library');
+      const items = listSharedLibraryAssets({
+        category: args.category ? (String(args.category) as SharedAssetCategory) : undefined,
+        query: args.query ? String(args.query) : undefined
+      });
+      return {
+        result: {
+          total: items.length,
+          assets: items.map((it) => ({
+            libraryAssetId: it.libraryAssetId,
+            category: it.category,
+            title: it.name,
+            name: it.name,
+            description: it.description,
+            tags: it.tags,
+            width: it.width,
+            height: it.height,
+            license: it.license,
+            deletableByAgent: it.deletableByAgent
+          }))
+        }
+      };
+    }
+  },
+  {
+    name: 'assets_use_library_asset',
+    canonicalName: 'assets.use_library_asset',
+    aliases: ['assets.use_library_asset'],
+    permissionTool: 'use_asset_library',
+    requiresProject: true,
+    definition: {
+      name: 'assets_use_library_asset',
+      description:
+        '[Capability: assets.use_library_asset] Duplicate a Shared Starter Library asset into isolated project storage (rasterized PNG/SVG) and optionally attach it directly to a target scene without modifying the shared original.',
+      inputSchema: {
+        type: 'object',
+        required: ['libraryAssetId'],
+        properties: {
+          libraryAssetId: { type: 'string' },
+          attachToSceneId: { type: 'string' },
+          layerRole: { type: 'string', enum: ['background', 'overlay', 'graphic'] },
+          customHeadline: { type: 'string' },
+          customSubtitle: { type: 'string' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.assets.use_library_asset');
+      const res = await materializeSharedAssetIntoProject({
+        actor: ctx.actor,
+        projectId: ctx.projectId!,
+        libraryAssetId: String(args.libraryAssetId || ''),
+        attachToSceneId: args.attachToSceneId ? String(args.attachToSceneId) : undefined,
+        layerRole: args.layerRole as 'background' | 'overlay' | 'graphic' | undefined,
+        rasterizePng: true
+      });
+      return {
+        result: {
+          projectAssetId: res.projectAsset.assetId,
+          projectAssetName: res.projectAsset.name,
+          attachedLayerId: res.attachedLayerId,
+          attachedSceneId: res.attachedSceneId,
+          libraryAssetId: res.libraryAsset.libraryAssetId,
+          license: res.libraryAsset.license,
+          sharedOriginalProtected: true
+        }
+      };
+    }
+  },
+  {
+    name: 'lexicon_query_and_apply',
+    canonicalName: 'lexicon.query_and_apply',
+    aliases: ['lexicon.query_and_apply', 'lexicon.query'],
+    permissionTool: 'use_pronunciation_lexicon',
+    requiresProject: false,
+    definition: {
+      name: 'lexicon_query_and_apply',
+      description:
+        '[Capability: lexicon.query_and_apply] Consult the shared Pronunciation Dictionary (Bengali, Arabic, Islamic, English, Hindi, Technical, Custom) to inspect entries or generate a TTS spoken script while preserving original display/subtitle spelling untouched.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scriptText: { type: 'string', description: 'Optional script to run through pronunciation rules.' },
+          language: { type: 'string' },
+          category: { type: 'string' },
+          query: { type: 'string' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.lexicon.query_and_apply');
+      const scriptText = args.scriptText ? String(args.scriptText) : '';
+      const langArg = args.language ? String(args.language).toLowerCase() : 'bn';
+      const targetLang = (['bn', 'hi', 'en', 'ar'].includes(langArg) ? langArg : 'bn') as
+        | 'bn'
+        | 'hi'
+        | 'en'
+        | 'ar';
+      const applied = scriptText
+        ? applyPronunciationLexiconForTts(scriptText, ctx.actor, targetLang)
+        : null;
+      const entries = listPronunciationEntriesForActor(ctx.actor, {
+        language: args.language ? (String(args.language) as PronunciationLanguage) : undefined,
+        category: args.category ? (String(args.category) as PronunciationCategory) : undefined,
+        query: args.query ? String(args.query) : undefined
+      });
+      return {
+        result: {
+          totalEntries: entries.length,
+          entries: entries.slice(0, 40),
+          applied
+        }
+      };
+    }
+  },
+  {
+    name: 'lexicon_save_entry',
+    canonicalName: 'lexicon.save_entry',
+    aliases: ['lexicon.save_entry'],
+    permissionTool: 'use_pronunciation_lexicon',
+    requiresProject: false,
+    definition: {
+      name: 'lexicon_save_entry',
+      description:
+        '[Capability: lexicon.save_entry] Save or update a custom pronunciation dictionary entry (originalWord, preferredPronunciation, phoneticGuide, language, category, context, preferredSpelling, notes).',
+      inputSchema: {
+        type: 'object',
+        required: ['originalWord', 'preferredPronunciation'],
+        properties: {
+          originalWord: { type: 'string' },
+          preferredPronunciation: { type: 'string' },
+          phoneticGuide: { type: 'string' },
+          language: { type: 'string', enum: ['bn', 'ar', 'en', 'hi', 'mixed'] },
+          category: { type: 'string', enum: ['bengali', 'arabic', 'islamic', 'english', 'hindi', 'names', 'technical', 'custom'] },
+          context: { type: 'string' },
+          preferredSpelling: { type: 'string' },
+          notes: { type: 'string' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.lexicon.save_entry');
+      const saved = await upsertPronunciationEntryForActor(ctx.actor, {
+        originalWord: String(args.originalWord || ''),
+        preferredPronunciation: String(args.preferredPronunciation || ''),
+        phoneticGuide: args.phoneticGuide ? String(args.phoneticGuide) : undefined,
+        language: args.language as any,
+        category: args.category as any,
+        context: args.context ? String(args.context) : undefined,
+        preferredSpelling: args.preferredSpelling ? String(args.preferredSpelling) : undefined,
+        notes: args.notes ? String(args.notes) : undefined
+      });
+      return { result: { saved: true, entry: saved } };
+    }
+  },
+  {
+    name: 'studio_render_video',
+    canonicalName: 'studio.render_video',
+    aliases: ['studio.render_video'],
+    permissionTool: 'render_and_validate_video',
+    requiresProject: true,
+    definition: {
+      name: 'studio_render_video',
+      description:
+        '[Capability: studio.render_video] Enqueue and execute a real Cloud FFmpeg MP4/WebM render of the active project with NotoSansBengali shaping, multi-track audio mixing, and full post-render QA validation (frames, Bengali glyphs, speech integrity).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          qualityProfile: { type: 'string', enum: ['preview-fast', 'final-standard', 'final-high'] },
+          waitForCompletion: { type: 'boolean', description: 'Wait up to 60s for FFmpeg render & QA completion (default true).' }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.render.video_and_validate');
+      const job = await enqueueRenderJobForActor({
+        actor: ctx.actor,
+        projectId: ctx.projectId!,
+        targetExecutor: 'cloud',
+        qualityProfile: (args.qualityProfile as any) || 'preview-fast',
+        forceRerender: true
+      });
+      let latest = job;
+      if (args.waitForCompletion !== false) {
+        const deadline = Date.now() + 60_000;
+        while (Date.now() < deadline && (latest.status === 'queued' || latest.status === 'running')) {
+          await new Promise((r) => setTimeout(r, 350));
+          latest = getRenderJobForActor(ctx.actor, job.jobId);
+        }
+      }
+      return {
+        result: {
+          jobId: latest.jobId,
+          status: latest.status,
+          downloadUrl: latest.downloadUrl,
+          outputSizeBytes: latest.outputSizeBytes,
+          durationMs: latest.durationMs,
+          error: latest.error,
+          qualityReport: latest.qualityReport
+        }
+      };
     }
   }
 ];

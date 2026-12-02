@@ -17,6 +17,33 @@ import { listProductionStorageProviders } from './productionStorageAdapter.ts';
 import { listImportableVoiceLabAudioForActor } from './productionVoiceLabAdapter.ts';
 import { createProductionDevModeRouter } from './devMode/devModeRoutes.ts';
 import { createProductionPhase6Router } from './phase6/phase6Routes.ts';
+import { discoverProductionToolRegistryForActor } from './mediaProduction/productionToolCatalog.ts';
+import {
+  generateAuthorizedClonedVoiceSpeech,
+  generateValidatedTtsAudio,
+  listAvailableVoiceStudioCapabilities,
+  produceFullProjectVoiceOver
+} from './mediaProduction/voiceProductionService.ts';
+import { generateProjectSubtitles } from './mediaProduction/subtitleProductionService.ts';
+import {
+  generateProjectBackgroundMusic,
+  generateProjectSoundEffect,
+  listSoundAndMusicPresets,
+  mixAndSynchronizeProjectAudio
+} from './mediaProduction/soundAudioProductionService.ts';
+import {
+  listSharedLibraryAssets,
+  materializeSharedAssetIntoProject,
+  type SharedAssetCategory
+} from './mediaProduction/sharedAssetLibrary.ts';
+import {
+  applyPronunciationLexiconForTts,
+  deletePronunciationEntryForActor,
+  listPronunciationEntriesForActor,
+  upsertPronunciationEntryForActor,
+  type PronunciationCategory,
+  type PronunciationLanguage
+} from './mediaProduction/pronunciationDictionaryStore.ts';
 import {
   acceptProjectRevisionForActor,
   buildProductionManifest,
@@ -1146,6 +1173,337 @@ export function createProductionStudioRouter(
             preserveSceneIds: Array.isArray(body.preserveSceneIds) ? body.preserveSceneIds : undefined,
             reRenderVideo: Boolean(body.reRenderVideo)
           }
+        );
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 10. Autonomous Media Production Tools Registry, Voice Studio, SRT, SFX/BGM, Asset Library & Pronunciation Dictionary
+  router.get('/tools/registry', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const registry = await discoverProductionToolRegistryForActor(actor);
+      res.status(200).type('application/json').json(registry);
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.get('/voice/capabilities', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const capabilities = listAvailableVoiceStudioCapabilities(actor);
+      res.status(200).type('application/json').json(capabilities);
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post(
+    '/projects/:projectId/voice/generate-tts',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await generateValidatedTtsAudio(actor, {
+          text: String(body.text || ''),
+          language: body.language ? String(body.language) : undefined,
+          voiceId: body.voiceId ? String(body.voiceId) : undefined,
+          speakingSpeed: typeof body.speakingSpeed === 'number' ? body.speakingSpeed : undefined,
+          emotionStyle: body.emotionStyle,
+          projectId,
+          attachToTimeline: body.attachToTimeline !== false
+        });
+        res.status(200).type('application/json').json({
+          engineUsed: result.engineUsed,
+          voiceUsed: result.voiceUsed,
+          language: result.language,
+          durationSec: result.durationSec,
+          integrity: result.integrity,
+          pronunciationReport: result.pronunciationReport,
+          segments: result.segments,
+          asset: result.savedAsset,
+          project: result.project
+        });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/voice/clone-speak',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await generateAuthorizedClonedVoiceSpeech(actor, {
+          savedVoiceId: String(body.savedVoiceId || ''),
+          text: String(body.text || ''),
+          language: body.language,
+          speakingSpeed: typeof body.speakingSpeed === 'number' ? body.speakingSpeed : undefined,
+          projectId,
+          attachToTimeline: body.attachToTimeline !== false
+        });
+        res.status(200).type('application/json').json({
+          engineUsed: result.engineUsed,
+          voiceUsed: result.voiceUsed,
+          durationSec: result.durationSec,
+          integrity: result.integrity,
+          asset: result.savedAsset,
+          project: result.project
+        });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/voice/produce-voiceover',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await produceFullProjectVoiceOver(actor, {
+          projectId,
+          language: body.language ? String(body.language) : undefined,
+          voiceId: body.voiceId ? String(body.voiceId) : undefined,
+          speakingSpeed: typeof body.speakingSpeed === 'number' ? body.speakingSpeed : undefined,
+          emotionStyle: body.emotionStyle,
+          syncSceneDurationsToSpeech: body.syncSceneDurationsToSpeech !== false
+        });
+        res.status(200).type('application/json').json({
+          engineUsed: result.engineUsed,
+          voiceUsed: result.voiceUsed,
+          durationSec: result.durationSec,
+          integrity: result.integrity,
+          segments: result.segments,
+          asset: result.savedAsset,
+          project: result.project
+        });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/subtitles/generate',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await generateProjectSubtitles(actor, {
+          projectId,
+          audioAssetId: body.audioAssetId ? String(body.audioAssetId) : undefined,
+          language: body.language ? String(body.language) : undefined,
+          preferAsr: Boolean(body.preferAsr),
+          burnedInEnabled: body.burnedInEnabled !== false,
+          stylePreset: body.stylePreset,
+          position: body.position
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get('/audio/presets', deps.requireAuthenticatedSession, (_req, res) => {
+    res.status(200).type('application/json').json(listSoundAndMusicPresets());
+  });
+
+  router.post(
+    '/projects/:projectId/audio/sfx',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await generateProjectSoundEffect(actor, {
+          projectId,
+          presetId: body.presetId || 'whoosh-transition',
+          startMs: typeof body.startMs === 'number' ? body.startMs : 0,
+          durationSec: typeof body.durationSec === 'number' ? body.durationSec : undefined,
+          volume: typeof body.volume === 'number' ? body.volume : undefined,
+          attachToTimeline: body.attachToTimeline !== false
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/audio/music',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await generateProjectBackgroundMusic(actor, {
+          projectId,
+          presetId: body.presetId,
+          durationSec: typeof body.durationSec === 'number' ? body.durationSec : undefined,
+          volume: typeof body.volume === 'number' ? body.volume : 0.16,
+          attachToTimeline: body.attachToTimeline !== false
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/projects/:projectId/audio/mix',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await mixAndSynchronizeProjectAudio(actor, {
+          projectId,
+          narrationVolume: typeof body.narrationVolume === 'number' ? body.narrationVolume : 1.0,
+          musicVolume: typeof body.musicVolume === 'number' ? body.musicVolume : 1.0,
+          sfxVolume: typeof body.sfxVolume === 'number' ? body.sfxVolume : 1.0,
+          duckMusicUnderNarration: body.duckMusicUnderNarration !== false,
+          fadeOutEndingSec: typeof body.fadeOutEndingSec === 'number' ? body.fadeOutEndingSec : 0.6
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get('/asset-library', deps.requireAuthenticatedSession, (req, res) => {
+    try {
+      const category = req.query.category ? (String(req.query.category) as SharedAssetCategory) : undefined;
+      const query = req.query.query ? String(req.query.query) : undefined;
+      const assets = listSharedLibraryAssets({ category, query });
+      res.status(200).type('application/json').json({ total: assets.length, assets });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post(
+    '/projects/:projectId/asset-library/import',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const body = req.body || {};
+        const result = await materializeSharedAssetIntoProject({
+          actor,
+          projectId,
+          libraryAssetId: String(body.libraryAssetId || ''),
+          attachToSceneId: body.attachToSceneId ? String(body.attachToSceneId) : undefined,
+          layerRole: body.layerRole,
+          rasterizePng: body.rasterizePng !== false
+        });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.get('/pronunciation-dictionary', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const entries = listPronunciationEntriesForActor(actor, {
+        language: req.query.language ? (String(req.query.language) as PronunciationLanguage) : undefined,
+        category: req.query.category ? (String(req.query.category) as PronunciationCategory) : undefined,
+        query: req.query.query ? String(req.query.query) : undefined
+      });
+      res.status(200).type('application/json').json({ total: entries.length, entries });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.post('/pronunciation-dictionary', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const body = req.body || {};
+      const entry = await upsertPronunciationEntryForActor(actor, {
+        entryId: body.entryId ? String(body.entryId) : undefined,
+        originalWord: String(body.originalWord || ''),
+        preferredPronunciation: String(body.preferredPronunciation || ''),
+        phoneticGuide: body.phoneticGuide ? String(body.phoneticGuide) : undefined,
+        language: body.language,
+        category: body.category,
+        context: body.context ? String(body.context) : undefined,
+        preferredSpelling: body.preferredSpelling ? String(body.preferredSpelling) : undefined,
+        notes: body.notes ? String(body.notes) : undefined
+      });
+      res.status(200).type('application/json').json({ entry });
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  router.delete(
+    '/pronunciation-dictionary/:entryId',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const deleted = await deletePronunciationEntryForActor(
+          actor,
+          String(req.params.entryId || '').trim()
+        );
+        res.status(200).type('application/json').json({ deleted });
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/pronunciation-dictionary/apply',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const body = req.body || {};
+        const langArg = body.language ? String(body.language).toLowerCase() : 'bn';
+        const targetLang = (['bn', 'hi', 'en', 'ar'].includes(langArg) ? langArg : 'bn') as
+          | 'bn'
+          | 'hi'
+          | 'en'
+          | 'ar';
+        const result = applyPronunciationLexiconForTts(
+          String(body.scriptText || ''),
+          actor,
+          targetLang
         );
         res.status(200).type('application/json').json(result);
       } catch (err) {
