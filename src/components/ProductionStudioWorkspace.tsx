@@ -116,6 +116,104 @@ function formatDateTime(iso: string): string {
   });
 }
 
+const PROJECT_MIRROR_INDEX_KEY = 'voicelab_studio_project_mirror_index_v1';
+const PROJECT_MIRROR_PREFIX = 'voicelab_studio_project_mirror_v1_';
+const MAX_LOCAL_MIRROR_PROJECTS = 6;
+
+function buildCompactClientProjectMirror(proj: ProductionProject): ProductionProject {
+  const trimRefs = (refs: ProductionProject['images'] = []) =>
+    refs.map((r) => {
+      if (!r || typeof r !== 'object') return r;
+      const raw = r as ProductionProject['images'][number] & { dataUrl?: string };
+      if (typeof raw.dataUrl === 'string' && raw.dataUrl.length > 48_000) {
+        const { dataUrl: _omit, ...rest } = raw;
+        return rest;
+      }
+      return r;
+    });
+  return {
+    ...proj,
+    images: trimRefs(proj.images),
+    videoAssets: trimRefs(proj.videoAssets),
+    audioAssets: trimRefs(proj.audioAssets),
+    fontAssets: trimRefs(proj.fontAssets || []),
+    subtitleAssets: trimRefs(proj.subtitleAssets || []),
+    versions: Array.isArray(proj.versions) ? proj.versions.slice(0, 20) : []
+  };
+}
+
+function saveProjectMirrorToLocalStorage(proj: ProductionProject): void {
+  try {
+    if (!proj?.projectId) return;
+    const compact = buildCompactClientProjectMirror(proj);
+    const serialized = JSON.stringify(compact);
+    if (serialized.length > 450_000) return;
+    window.localStorage?.setItem(`${PROJECT_MIRROR_PREFIX}${proj.projectId}`, serialized);
+    const rawIdx = window.localStorage?.getItem(PROJECT_MIRROR_INDEX_KEY);
+    const parsed = rawIdx ? (JSON.parse(rawIdx) as string[]) : [];
+    const nextIds = [
+      proj.projectId,
+      ...(Array.isArray(parsed) ? parsed.filter((id) => id && id !== proj.projectId) : [])
+    ];
+    const dropped = nextIds.splice(MAX_LOCAL_MIRROR_PROJECTS);
+    for (const oldId of dropped) {
+      window.localStorage?.removeItem(`${PROJECT_MIRROR_PREFIX}${oldId}`);
+    }
+    window.localStorage?.setItem(PROJECT_MIRROR_INDEX_KEY, JSON.stringify(nextIds));
+  } catch {
+    // Ignore localStorage quota or private-mode errors
+  }
+}
+
+function readProjectMirrorFromLocalStorage(projectId: string): ProductionProject | null {
+  try {
+    const raw = window.localStorage?.getItem(`${PROJECT_MIRROR_PREFIX}${projectId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ProductionProject;
+    return parsed && parsed.projectId === projectId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function listProjectMirrorsFromLocalStorage(): ProductionProject[] {
+  try {
+    const rawIdx = window.localStorage?.getItem(PROJECT_MIRROR_INDEX_KEY);
+    const ids = rawIdx ? (JSON.parse(rawIdx) as string[]) : [];
+    if (!Array.isArray(ids)) return [];
+    const out: ProductionProject[] = [];
+    for (const id of ids) {
+      const m = readProjectMirrorFromLocalStorage(id);
+      if (m) out.push(m);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function removeProjectMirrorFromLocalStorage(projectId: string): void {
+  try {
+    window.localStorage?.removeItem(`${PROJECT_MIRROR_PREFIX}${projectId}`);
+    const rawIdx = window.localStorage?.getItem(PROJECT_MIRROR_INDEX_KEY);
+    const ids = rawIdx ? (JSON.parse(rawIdx) as string[]) : [];
+    if (Array.isArray(ids)) {
+      window.localStorage?.setItem(
+        PROJECT_MIRROR_INDEX_KEY,
+        JSON.stringify(ids.filter((id) => id !== projectId))
+      );
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function isProjectNotFoundError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '').toUpperCase();
+  return code === 'PROJECT_NOT_FOUND' || msg.includes('production project not found');
+}
+
 async function downloadAuthenticatedFile(url: string, fallbackFilename: string): Promise<void> {
   await ensureSessionInitialized(false);
   const headers = new Headers({
@@ -328,7 +426,40 @@ export const ProductionStudioWorkspace: React.FC = () => {
         fetchApiJson<{ settings: ProductionStudioUserSettings }>('/api/production-studio/settings')
       ]);
       if (Array.isArray(tplRes?.templates)) setTemplates(tplRes.templates);
-      if (Array.isArray(projRes?.projects)) setProjects(projRes.projects);
+      let serverProjects = Array.isArray(projRes?.projects) ? projRes.projects : [];
+
+      // Auto-rehydrate any locally mirrored projects missing from server after an ephemeral container restart
+      const localMirrors = listProjectMirrorsFromLocalStorage();
+      const serverIds = new Set(serverProjects.map((p) => p.projectId));
+      const missingMirrors = localMirrors.filter((m) => m.projectId && !serverIds.has(m.projectId));
+      if (missingMirrors.length > 0) {
+        let restoredAny = false;
+        for (const mirror of missingMirrors.slice(0, 4)) {
+          try {
+            await fetchApiJson<{ project: ProductionProject; rehydrated: boolean }>(
+              '/api/production-studio/projects/rehydrate',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ project: mirror })
+              }
+            );
+            restoredAny = true;
+          } catch {
+            // Skip mirrors owned by another user or invalid snapshots
+          }
+        }
+        if (restoredAny) {
+          const refreshed = await fetchApiJson<{ projects: ProductionProjectSummary[] }>(
+            '/api/production-studio/projects'
+          ).catch(() => null);
+          if (Array.isArray(refreshed?.projects)) {
+            serverProjects = refreshed.projects;
+          }
+        }
+      }
+
+      setProjects(serverProjects);
       if (setRes?.settings) {
         setStudioSettings(setRes.settings);
         setNewAspectRatio(setRes.settings.defaultAspectRatio);
@@ -343,6 +474,13 @@ export const ProductionStudioWorkspace: React.FC = () => {
   useEffect(() => {
     void loadWorkspaceData();
   }, [loadWorkspaceData]);
+
+  // Keep a compact browser recovery mirror of the currently active project
+  useEffect(() => {
+    if (activeProject) {
+      saveProjectMirrorToLocalStorage(activeProject);
+    }
+  }, [activeProject]);
 
   // Preload authenticated image/SVG/video/audio/font/subtitle assets into blob: URLs whenever active project changes
   const activeProjectAllStorageAssets = useMemo(() => {
@@ -458,12 +596,36 @@ export const ProductionStudioWorkspace: React.FC = () => {
         syncDraftFromProject(res.project);
         setActiveSection(targetTab);
       } catch (err: any) {
+        if (isProjectNotFoundError(err)) {
+          const mirror =
+            (activeProject?.projectId === projectId ? activeProject : null) ||
+            readProjectMirrorFromLocalStorage(projectId);
+          if (mirror) {
+            try {
+              const recovered = await fetchApiJson<{ project: ProductionProject }>(
+                '/api/production-studio/projects/rehydrate',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ project: buildCompactClientProjectMirror(mirror) })
+                }
+              );
+              setActiveProject(recovered.project);
+              syncDraftFromProject(recovered.project);
+              setActiveSection(targetTab);
+              void loadWorkspaceData();
+              return;
+            } catch {
+              // Fall through to error toast
+            }
+          }
+        }
         showToast('error', err?.message || 'Failed to open project.');
       } finally {
         setLoadingProject(false);
       }
     },
-    [showToast, syncDraftFromProject]
+    [activeProject, loadWorkspaceData, showToast, syncDraftFromProject]
   );
 
   const handleCreateProject = async (e: React.FormEvent) => {
@@ -609,40 +771,64 @@ export const ProductionStudioWorkspace: React.FC = () => {
           0
         );
 
-        const res = await fetchApiJson<{ project: ProductionProject }>(
-          `/api/production-studio/projects/${encodeURIComponent(proj.projectId)}`,
-          {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              name: snap.draftName.trim() || proj.name,
-              description: snap.draftDescription.trim(),
-              sourceCode: {
-                entryMode: snap.draftEntryMode,
-                reactCode: snap.draftReactCode,
-                htmlCode: snap.draftHtmlCode,
-                cssCode: snap.draftCssCode,
-                jsCode: snap.draftJsCode
-              },
-              svgGraphics: updatedSvgs,
-              scenes: parsedScenes,
-              timeline: {
-                ...proj.timeline,
-                fps: proj.renderConfig.fps,
-                width: proj.renderConfig.width,
-                height: proj.renderConfig.height,
-                totalDurationMs:
-                  computedTotalDurationMs > 0
-                    ? computedTotalDurationMs
-                    : proj.timeline.totalDurationMs
-              },
-              subtitles: proj.subtitles,
-              renderConfig: proj.renderConfig,
-              createVersionSnapshot: createSnapshot,
-              versionMessage: snap.snapshotMessage.trim() || undefined
-            })
-          }
-        );
+        const saveBody = JSON.stringify({
+          name: snap.draftName.trim() || proj.name,
+          description: snap.draftDescription.trim(),
+          sourceCode: {
+            entryMode: snap.draftEntryMode,
+            reactCode: snap.draftReactCode,
+            htmlCode: snap.draftHtmlCode,
+            cssCode: snap.draftCssCode,
+            jsCode: snap.draftJsCode
+          },
+          svgGraphics: updatedSvgs,
+          scenes: parsedScenes,
+          timeline: {
+            ...proj.timeline,
+            fps: proj.renderConfig.fps,
+            width: proj.renderConfig.width,
+            height: proj.renderConfig.height,
+            totalDurationMs:
+              computedTotalDurationMs > 0
+                ? computedTotalDurationMs
+                : proj.timeline.totalDurationMs
+          },
+          subtitles: proj.subtitles,
+          renderConfig: proj.renderConfig,
+          createVersionSnapshot: createSnapshot,
+          versionMessage: snap.snapshotMessage.trim() || undefined
+        });
+
+        let res: { project: ProductionProject };
+        try {
+          res = await fetchApiJson<{ project: ProductionProject }>(
+            `/api/production-studio/projects/${encodeURIComponent(proj.projectId)}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: saveBody
+            }
+          );
+        } catch (saveErr: any) {
+          if (!isProjectNotFoundError(saveErr)) throw saveErr;
+          // Server restarted on ephemeral storage — rehydrate project with exact permanent Project ID and retry save seamlessly
+          await fetchApiJson<{ project: ProductionProject }>(
+            '/api/production-studio/projects/rehydrate',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ project: buildCompactClientProjectMirror(proj) })
+            }
+          );
+          res = await fetchApiJson<{ project: ProductionProject }>(
+            `/api/production-studio/projects/${encodeURIComponent(proj.projectId)}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: saveBody
+            }
+          );
+        }
         setActiveProject(res.project);
         syncDraftFromProject(res.project);
         if (createSnapshot) setSnapshotMessage('');
@@ -736,6 +922,7 @@ export const ProductionStudioWorkspace: React.FC = () => {
       await fetchApiJson(`/api/production-studio/projects/${encodeURIComponent(projectId)}`, {
         method: 'DELETE'
       });
+      removeProjectMirrorFromLocalStorage(projectId);
       if (activeProject?.projectId === projectId) {
         setActiveProject(null);
         syncDraftFromProject(null);

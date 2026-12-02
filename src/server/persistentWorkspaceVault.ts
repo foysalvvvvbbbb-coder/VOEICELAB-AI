@@ -151,6 +151,18 @@ export function saveEncryptedBlobToWorkspaceSeedSync(params: {
   return { encryptedBase64, sha256 };
 }
 
+export function removeEncryptedBlobFromWorkspaceSeedSync(slotKey: string): void {
+  try {
+    const seed = readSeedVaultFileSync();
+    if (!(slotKey in seed.blobs)) return;
+    delete seed.blobs[slotKey];
+    seed.updatedAt = new Date().toISOString();
+    writeSeedVaultFileSync(seed);
+  } catch {
+    // Best-effort workspace seed cleanup
+  }
+}
+
 /**
  * Loads and decrypts an AES-256-GCM encrypted state snapshot from the workspace seed vault file.
  */
@@ -252,7 +264,8 @@ export function decodeClientMirrorEncryptedToken<T = any>(params: {
 
 /**
  * Persists an AES-256-GCM encrypted workspace blob to Cloud Firestore (`/userVaults/{uid}/blobs/{blobId}`)
- * using the user's verified Firebase ID token.
+ * using the user's verified Firebase ID token and Firestore `documents:commit` with server REQUEST_TIME transforms
+ * so it strictly satisfies `firestore.rules` (`createdAt == request.time` / `updatedAt == request.time`).
  */
 export async function persistEncryptedVaultBlobToFirestore(params: {
   actor: CallerActorContext;
@@ -277,54 +290,106 @@ export async function persistEncryptedVaultBlobToFirestore(params: {
   const docUrl = `${target.docsBaseUrl}/userVaults/${encodeURIComponent(
     uid
   )}/blobs/${encodeURIComponent(cleanBlobId)}`;
+  const docName = `projects/${target.projectId}/databases/${target.databaseId}/documents/userVaults/${uid}/blobs/${cleanBlobId}`;
 
   try {
-    // Check if document exists to preserve createdAt
-    let existingCreatedAt: string | null = null;
+    let docExists = false;
     const getResp = await fetch(docUrl, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${bearerToken}`,
         Accept: 'application/json'
-      }
+      },
+      signal: AbortSignal.timeout(15_000)
     });
     if (getResp.ok) {
+      docExists = true;
       const existingDoc = (await getResp.json()) as any;
-      existingCreatedAt = existingDoc?.fields?.createdAt?.timestampValue || null;
       const existingSha = existingDoc?.fields?.payloadSha256?.stringValue || '';
       if (existingSha === sha256) {
         return true; // Unchanged
       }
     }
 
-    const nowIso = new Date().toISOString();
-    const body = {
-      fields: {
-        blobId: { stringValue: cleanBlobId },
-        ownerUid: { stringValue: uid },
-        vaultCategory: { stringValue: params.vaultCategory },
-        schemaVersion: { integerValue: '1' },
-        payloadSha256: { stringValue: sha256 },
-        encryptedPayload: { bytesValue: buffer.toString('base64') },
-        createdAt: { timestampValue: existingCreatedAt || nowIso },
-        updatedAt: { timestampValue: nowIso }
-      }
-    };
+    const commitUrl = `${target.docsBaseUrl}:commit`;
+    const write = docExists
+      ? {
+          update: {
+            name: docName,
+            fields: {
+              schemaVersion: { integerValue: '1' },
+              payloadSha256: { stringValue: sha256 },
+              encryptedPayload: { bytesValue: buffer.toString('base64') }
+            }
+          },
+          updateMask: {
+            fieldPaths: ['schemaVersion', 'payloadSha256', 'encryptedPayload', 'updatedAt']
+          },
+          currentDocument: { exists: true },
+          updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }]
+        }
+      : {
+          update: {
+            name: docName,
+            fields: {
+              blobId: { stringValue: cleanBlobId },
+              ownerUid: { stringValue: uid },
+              vaultCategory: { stringValue: params.vaultCategory },
+              schemaVersion: { integerValue: '1' },
+              payloadSha256: { stringValue: sha256 },
+              encryptedPayload: { bytesValue: buffer.toString('base64') }
+            }
+          },
+          currentDocument: { exists: false },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }
+          ]
+        };
 
-    const writeUrl = existingCreatedAt
-      ? `${docUrl}?updateMask.fieldPaths=schemaVersion&updateMask.fieldPaths=payloadSha256&updateMask.fieldPaths=encryptedPayload&updateMask.fieldPaths=updatedAt`
-      : docUrl;
-
-    const writeResp = await fetch(writeUrl, {
-      method: 'PATCH',
+    const commitResp = await fetch(commitUrl, {
+      method: 'POST',
       headers: {
         Authorization: `Bearer ${bearerToken}`,
         'Content-Type': 'application/json',
         Accept: 'application/json'
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify({ writes: [write] }),
+      signal: AbortSignal.timeout(20_000)
     });
-    return writeResp.ok;
+    return commitResp.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deletes an encrypted workspace blob from Cloud Firestore (`/userVaults/{uid}/blobs/{blobId}`).
+ */
+export async function deleteEncryptedVaultBlobFromFirestore(params: {
+  actor: CallerActorContext;
+  blobId: string;
+}): Promise<boolean> {
+  const uid = String(params.actor.uid || '').trim();
+  const bearerToken = String(params.actor.firebaseIdToken || '').trim();
+  const target = getFirebaseRestTarget();
+  if (!uid || !bearerToken || !target) return false;
+
+  const cleanBlobId = params.blobId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const docUrl = `${target.docsBaseUrl}/userVaults/${encodeURIComponent(
+    uid
+  )}/blobs/${encodeURIComponent(cleanBlobId)}`;
+
+  try {
+    const resp = await fetch(docUrl, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(15_000)
+    });
+    return resp.ok || resp.status === 404;
   } catch {
     return false;
   }
@@ -354,7 +419,8 @@ export async function fetchEncryptedVaultBlobFromFirestore<T = any>(params: {
       headers: {
         Authorization: `Bearer ${bearerToken}`,
         Accept: 'application/json'
-      }
+      },
+      signal: AbortSignal.timeout(15_000)
     });
     if (!resp.ok) return null;
     const doc = (await resp.json()) as any;

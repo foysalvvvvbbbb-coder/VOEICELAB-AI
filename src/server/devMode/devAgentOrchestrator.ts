@@ -9,7 +9,10 @@ import type {
 } from '../../types/productionDevMode.ts';
 import type { ProductionAiRevision, ProductionProject } from '../../types/productionStudio.ts';
 import type { CallerActorContext } from '../externalStudioStore.ts';
-import { getProductionProjectForActor } from '../productionStudioStore.ts';
+import {
+  ensureProductionProjectHydratedForActor,
+  getProductionProjectForActor
+} from '../productionStudioStore.ts';
 import {
   buildSelectiveProjectContext,
   DEFAULT_CONTEXT_OPTIONS,
@@ -171,6 +174,7 @@ export async function runAgentConversationTurn(params: {
     params.projectId !== undefined ? params.projectId : conv.projectId;
   let activeProject: ProductionProject | null = null;
   if (targetProjectId) {
+    await ensureProductionProjectHydratedForActor(params.actor, targetProjectId);
     activeProject = getProductionProjectForActor(params.actor, targetProjectId);
   }
 

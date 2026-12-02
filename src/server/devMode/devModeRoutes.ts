@@ -6,9 +6,11 @@ import path from 'path';
 import type { ProductionStudioMiddlewareDeps } from '../productionStudioRoutes.ts';
 import {
   acceptProjectRevisionForActor,
+  ensureProductionProjectHydratedForActor,
   getProductionProjectForActor,
   listProjectRevisionsForActor,
   ProductionStudioError,
+  rehydrateProductionProjectFromClientSnapshot,
   rejectProjectRevisionForActor
 } from '../productionStudioStore.ts';
 import {
@@ -428,7 +430,31 @@ export function createProductionDevModeRouter(
         typeof req.body?.projectId === 'string' && req.body.projectId.trim()
           ? req.body.projectId.trim()
           : null;
-      const project = projectId ? getProductionProjectForActor(actor, projectId) : null;
+      let project = null;
+      let projectMissing = false;
+      if (projectId) {
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        try {
+          project = getProductionProjectForActor(actor, projectId);
+        } catch (err) {
+          if (
+            err instanceof ProductionStudioError &&
+            err.code === 'PROJECT_NOT_FOUND' &&
+            req.body?.projectSnapshot &&
+            req.body.projectSnapshot.projectId === projectId
+          ) {
+            const recovered = await rehydrateProductionProjectFromClientSnapshot(
+              actor,
+              req.body.projectSnapshot
+            );
+            project = recovered.project;
+          } else if (err instanceof ProductionStudioError && err.code === 'PROJECT_NOT_FOUND') {
+            projectMissing = true;
+          } else {
+            throw err;
+          }
+        }
+      }
       const conversationId =
         typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
           ? req.body.conversationId.trim()
@@ -440,7 +466,7 @@ export function createProductionDevModeRouter(
       }
       const options = sanitizeContextOptions(req.body?.contextOptions || {});
       const { summary } = buildSelectiveProjectContext(project, options, prevSnapshot);
-      res.status(200).type('application/json').json({ summary });
+      res.status(200).type('application/json').json({ summary, projectMissing });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -501,6 +527,21 @@ export function createProductionDevModeRouter(
       try {
         const actor = await deps.resolveCallerActor(req);
         const body = req.body || {};
+
+        if (typeof body.projectId === 'string' && body.projectId.trim()) {
+          const pid = body.projectId.trim();
+          const exists = await ensureProductionProjectHydratedForActor(actor, pid);
+          if (
+            !exists &&
+            body.projectSnapshot &&
+            typeof body.projectSnapshot === 'object' &&
+            body.projectSnapshot.projectId === pid
+          ) {
+            await rehydrateProductionProjectFromClientSnapshot(actor, body.projectSnapshot).catch(
+              () => {}
+            );
+          }
+        }
 
         if (!wantsSse) {
           const outcome = await runAgentConversationTurn({

@@ -26,9 +26,11 @@ import {
   deleteProductionProject,
   deleteProjectAssetForActor,
   duplicateProductionProject,
+  ensureProductionProjectHydratedForActor,
   exportProductionProjectAsZip,
   getProductionProjectForActor,
   getProductionStudioSettings,
+  hydrateProductionProjectsForActor,
   importAiProjectForActor,
   importOrUpdateSceneForActor,
   importProductionProjectFromManifest,
@@ -43,6 +45,7 @@ import {
   PRODUCTION_PROJECT_TEMPLATES,
   ProductionStudioError,
   readProjectAssetForActor,
+  rehydrateProductionProjectFromClientSnapshot,
   rejectProjectRevisionForActor,
   renameProjectAssetForActor,
   restoreProductionProjectVersion,
@@ -236,6 +239,7 @@ export function createProductionStudioRouter(
   router.get('/projects', deps.requireAuthenticatedSession, async (req, res) => {
     try {
       const actor = await deps.resolveCallerActor(req);
+      await hydrateProductionProjectsForActor(actor);
       const projects = listProductionProjectsForActor(actor);
       res.status(200).type('application/json').json({ projects });
     } catch (err) {
@@ -307,6 +311,39 @@ export function createProductionStudioRouter(
       }
     }
   );
+
+  // 4B. Rehydrate an open project from browser mirror after an ephemeral server restart (preserves permanent Project ID)
+  router.post('/projects/rehydrate', deps.requireAuthenticatedSession, async (req, res) => {
+    try {
+      const actor = await deps.resolveCallerActor(req);
+      const snapshot = req.body?.project ?? req.body;
+      const out = await rehydrateProductionProjectFromClientSnapshot(actor, snapshot);
+      res.status(200).type('application/json').json(out);
+    } catch (err) {
+      sendRouterError(res, err);
+    }
+  });
+
+  // Automatically hydrate any :projectId from durable vault (workspace seed / Cloud Firestore) if ephemeral disk was wiped
+  router.param('projectId', (req, _res, next, rawProjectId) => {
+    const pid = String(rawProjectId || '').trim();
+    if (!pid) {
+      next();
+      return;
+    }
+    void deps
+      .resolveCallerActor(req)
+      .then((actor) => {
+        if (actor && (actor.uid || actor.sessionId)) {
+          return ensureProductionProjectHydratedForActor(actor, pid);
+        }
+        return false;
+      })
+      .catch(() => {})
+      .finally(() => {
+        next();
+      });
+  });
 
   // 5. Single Project Read, Save/Update, Duplicate, Restore, Export, Delete
   router.get('/projects/:projectId', deps.requireAuthenticatedSession, async (req, res) => {

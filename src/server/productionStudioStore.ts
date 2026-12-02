@@ -53,6 +53,15 @@ import {
 import { resolveAiProviderAdapter } from './productionAiAdapter.ts';
 import type { CallerActorContext } from './externalStudioStore.ts';
 import {
+  deleteEncryptedVaultBlobFromFirestore,
+  fetchEncryptedVaultBlobFromFirestore,
+  listEncryptedBlobsFromWorkspaceSeedSync,
+  loadEncryptedBlobFromWorkspaceSeedSync,
+  persistEncryptedVaultBlobToFirestore,
+  removeEncryptedBlobFromWorkspaceSeedSync,
+  saveEncryptedBlobToWorkspaceSeedSync
+} from './persistentWorkspaceVault.ts';
+import {
   getStorageAdapterForRead,
   resolveStorageAdapter,
   StorageAdapterUnavailableError
@@ -221,7 +230,7 @@ export function isActorAuthorizedForProject(
   if (project.ownerUid) {
     return Boolean(actor.uid && project.ownerUid === actor.uid);
   }
-  if (!actor.uid && actor.sessionId && project.ownerSessionId) {
+  if (actor.sessionId && project.ownerSessionId) {
     return project.ownerSessionId === actor.sessionId;
   }
   return false;
@@ -1051,7 +1060,160 @@ async function saveVersionSnapshotFile(
   };
 }
 
-async function upsertIndexRecord(project: ProductionProject): Promise<void> {
+const PROJECT_CLOUD_INDEX_BLOB_ID = 'prod_proj_index';
+const hydrationCooldownByActor = new Map<string, number>();
+
+function getProjectVaultSlotKey(projectId: string): string {
+  return `prod_proj_${projectId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+}
+
+function getProjectOwnerKey(project: Pick<ProductionProject, 'ownerUid' | 'ownerSessionId'>): string {
+  if (project.ownerUid) return `uid_${project.ownerUid}`;
+  if (project.ownerSessionId) return `sid_${project.ownerSessionId}`;
+  return 'anon';
+}
+
+function buildDurableProjectSnapshot(project: ProductionProject): ProductionProject {
+  // Keep full editable project structure (scenes, timeline, code, subtitles, renderConfig, versions metadata)
+  // while keeping asset metadata compact so compressed encrypted blobs stay well under Firestore 750 KB cap.
+  const trimDataUrls = (refs: ProductionAssetRef[] = []): ProductionAssetRef[] =>
+    refs.map((r) => {
+      if (!r || typeof r !== 'object') return r;
+      const raw = r as ProductionAssetRef & { dataUrl?: string };
+      if (typeof raw.dataUrl === 'string' && raw.dataUrl.length > 64_000) {
+        const { dataUrl: _omit, ...rest } = raw;
+        return rest;
+      }
+      return r;
+    });
+
+  return {
+    ...project,
+    images: trimDataUrls(project.images),
+    videoAssets: trimDataUrls(project.videoAssets),
+    audioAssets: trimDataUrls(project.audioAssets),
+    fontAssets: trimDataUrls(project.fontAssets || []),
+    subtitleAssets: trimDataUrls(project.subtitleAssets || []),
+    versions: Array.isArray(project.versions) ? project.versions.slice(0, MAX_VERSIONS_PER_PROJECT) : []
+  };
+}
+
+function listLocalProjectIdsForActor(actor: CallerActorContext): string[] {
+  const paths = getProductionStudioPaths();
+  if (!fs.existsSync(paths.projectsDir)) return [];
+  const ids: string[] = [];
+  for (const file of fs.readdirSync(paths.projectsDir)) {
+    if (!file.endsWith('.json') || file.endsWith('.tmp')) continue;
+    const full = resolveSafeChild(paths.projectsDir, file);
+    if (!full) continue;
+    const raw = readJsonSafe<ProductionProject | null>(full, null);
+    if (raw && raw.projectId && isActorAuthorizedForProject(raw, actor)) {
+      ids.push(raw.projectId);
+    }
+  }
+  return ids;
+}
+
+async function syncProjectDurableBackup(
+  project: ProductionProject,
+  actor?: CallerActorContext
+): Promise<void> {
+  const snapshot = buildDurableProjectSnapshot(project);
+  const slotKey = getProjectVaultSlotKey(project.projectId);
+  const ownerKey = getProjectOwnerKey(project);
+
+  // 1. Always save encrypted backup into workspace seed snapshot
+  try {
+    saveEncryptedBlobToWorkspaceSeedSync({
+      slotKey,
+      vaultCategory: 'production_projects',
+      ownerKey,
+      payload: snapshot
+    });
+  } catch {
+    // Best-effort workspace seed backup
+  }
+
+  // 2. Non-blocking Cloud Firestore backup when authenticated with Firebase ID token
+  if (actor?.uid && actor.firebaseIdToken) {
+    const projectIds = Array.from(
+      new Set([project.projectId, ...listLocalProjectIdsForActor(actor)])
+    ).slice(0, 120);
+    void persistEncryptedVaultBlobToFirestore({
+      actor,
+      blobId: slotKey,
+      vaultCategory: 'production_projects',
+      payload: snapshot
+    })
+      .then((ok) => {
+        if (!ok) return;
+        return persistEncryptedVaultBlobToFirestore({
+          actor,
+          blobId: PROJECT_CLOUD_INDEX_BLOB_ID,
+          vaultCategory: 'production_projects',
+          payload: {
+            schemaVersion: 1,
+            updatedAt: new Date().toISOString(),
+            projectIds
+          }
+        });
+      })
+      .catch(() => {
+        // Non-fatal cloud backup failure
+      });
+  }
+}
+
+async function removeProjectDurableBackup(
+  projectId: string,
+  actor?: CallerActorContext
+): Promise<void> {
+  const slotKey = getProjectVaultSlotKey(projectId);
+  removeEncryptedBlobFromWorkspaceSeedSync(slotKey);
+
+  if (actor?.uid && actor.firebaseIdToken) {
+    const remainingIds = listLocalProjectIdsForActor(actor).filter((id) => id !== projectId);
+    void deleteEncryptedVaultBlobFromFirestore({
+      actor,
+      blobId: slotKey
+    }).catch(() => {});
+    void persistEncryptedVaultBlobToFirestore({
+      actor,
+      blobId: PROJECT_CLOUD_INDEX_BLOB_ID,
+      vaultCategory: 'production_projects',
+      payload: {
+        schemaVersion: 1,
+        updatedAt: new Date().toISOString(),
+        projectIds: remainingIds.slice(0, 120)
+      }
+    }).catch(() => {});
+  }
+}
+
+async function restoreHydratedProjectToDisk(rawProject: ProductionProject): Promise<ProductionProject | null> {
+  if (!rawProject || typeof rawProject !== 'object') return null;
+  const pid = String(rawProject.projectId || '').trim();
+  if (!pid || !SAFE_ID_REGEX.test(pid)) return null;
+  const filePath = getProjectFilePath(pid);
+  if (!filePath) return null;
+
+  const { project } = ensureMigratedProjectSchema(rawProject, pid);
+  if (!project.projectId) return null;
+
+  if (fs.existsSync(filePath)) {
+    const existing = readJsonSafe<ProductionProject | null>(filePath, null);
+    if (existing) {
+      const existingUpdated = Date.parse(existing.updatedAt || '') || 0;
+      const incomingUpdated = Date.parse(project.updatedAt || '') || 0;
+      const existingVer = Number(existing.currentVersionNumber || 0);
+      const incomingVer = Number(project.currentVersionNumber || 0);
+      if (existingUpdated >= incomingUpdated && existingVer >= incomingVer) {
+        return existing;
+      }
+    }
+  }
+
+  await writeJsonAtomic(filePath, project);
   const paths = getProductionStudioPaths();
   const list = readJsonSafe<Array<Record<string, unknown>>>(paths.indexFile, []);
   const filtered = list.filter((item) => item?.projectId !== project.projectId);
@@ -1061,13 +1223,258 @@ async function upsertIndexRecord(project: ProductionProject): Promise<void> {
     ownerSessionId: project.ownerSessionId
   });
   await writeJsonAtomic(paths.indexFile, filtered);
+  return project;
 }
 
-async function removeIndexRecord(projectId: string): Promise<void> {
+/**
+ * Hydrates any missing Production Studio projects for the authenticated actor from:
+ * 1) Workspace seed encrypted vault
+ * 2) Cloud Firestore user vault (`/userVaults/{uid}/blobs/prod_proj_index` & `prod_proj_<id>`)
+ * Ensures projects seamlessly survive ephemeral container restarts (e.g. Render / Cloud Run).
+ */
+export async function hydrateProductionProjectsForActor(
+  actor: CallerActorContext,
+  options?: { force?: boolean }
+): Promise<{ restoredCount: number }> {
+  const actorKey = actor.uid ? `uid_${actor.uid}` : actor.sessionId ? `sid_${actor.sessionId}` : '';
+  if (!actorKey) return { restoredCount: 0 };
+
+  const now = Date.now();
+  const lastSync = hydrationCooldownByActor.get(actorKey) || 0;
+  if (!options?.force && now - lastSync < 15_000) {
+    return { restoredCount: 0 };
+  }
+  hydrationCooldownByActor.set(actorKey, now);
+
+  let restoredCount = 0;
+
+  // 1. Hydrate from workspace seed vault
+  try {
+    const seedEntries = listEncryptedBlobsFromWorkspaceSeedSync<ProductionProject>(
+      'production_projects'
+    );
+    for (const entry of seedEntries) {
+      const candidate = entry.payload;
+      if (!candidate || !candidate.projectId || !SAFE_ID_REGEX.test(candidate.projectId)) continue;
+      if (!isActorAuthorizedForProject(candidate, actor)) continue;
+      const targetPath = getProjectFilePath(candidate.projectId);
+      if (targetPath && !fs.existsSync(targetPath)) {
+        const restored = await restoreHydratedProjectToDisk(candidate);
+        if (restored) restoredCount += 1;
+      }
+    }
+  } catch {
+    // Non-fatal seed hydration error
+  }
+
+  // 2. Hydrate from Cloud Firestore user vault when authenticated
+  if (actor.uid && actor.firebaseIdToken) {
+    try {
+      const indexBlob = await fetchEncryptedVaultBlobFromFirestore<{
+        projectIds?: string[];
+      }>({
+        actor,
+        blobId: PROJECT_CLOUD_INDEX_BLOB_ID,
+        vaultCategory: 'production_projects'
+      });
+
+      const cloudIds = Array.isArray(indexBlob?.projectIds)
+        ? indexBlob.projectIds
+            .map((id) => String(id || '').trim())
+            .filter((id) => id && SAFE_ID_REGEX.test(id))
+            .slice(0, 60)
+        : [];
+
+      const missingIds = cloudIds.filter((pid) => {
+        const p = getProjectFilePath(pid);
+        return Boolean(p && !fs.existsSync(p));
+      });
+
+      // Fetch missing project blobs in small parallel batches
+      for (let i = 0; i < missingIds.length; i += 4) {
+        const batch = missingIds.slice(i, i + 4);
+        await Promise.all(
+          batch.map(async (pid) => {
+            const cloudProj = await fetchEncryptedVaultBlobFromFirestore<ProductionProject>({
+              actor,
+              blobId: getProjectVaultSlotKey(pid),
+              vaultCategory: 'production_projects'
+            });
+            if (cloudProj && cloudProj.projectId === pid && isActorAuthorizedForProject(cloudProj, actor)) {
+              const restored = await restoreHydratedProjectToDisk(cloudProj);
+              if (restored) restoredCount += 1;
+            }
+          })
+        );
+      }
+    } catch {
+      // Non-fatal Firestore hydration error
+    }
+  }
+
+  return { restoredCount };
+}
+
+/**
+ * Ensures a specific `projectId` exists on local disk by hydrating it on-demand from
+ * the workspace seed vault or Cloud Firestore user vault if the ephemeral disk was wiped.
+ */
+export async function ensureProductionProjectHydratedForActor(
+  actor: CallerActorContext,
+  projectId: string
+): Promise<boolean> {
+  const cleanId = String(projectId || '').trim();
+  if (!cleanId || !SAFE_ID_REGEX.test(cleanId)) return false;
+
+  const filePath = getProjectFilePath(cleanId);
+  if (filePath && fs.existsSync(filePath)) {
+    return true;
+  }
+
+  const slotKey = getProjectVaultSlotKey(cleanId);
+  const ownerKey = actor.uid ? `uid_${actor.uid}` : actor.sessionId ? `sid_${actor.sessionId}` : 'anon';
+
+  // 1. Check workspace seed vault
+  try {
+    const seedProj = loadEncryptedBlobFromWorkspaceSeedSync<ProductionProject>({
+      slotKey,
+      vaultCategory: 'production_projects',
+      ownerKey
+    });
+    if (seedProj && seedProj.projectId === cleanId && isActorAuthorizedForProject(seedProj, actor)) {
+      const restored = await restoreHydratedProjectToDisk(seedProj);
+      if (restored) return true;
+    }
+  } catch {
+    // Continue to Firestore check
+  }
+
+  // 2. Check Cloud Firestore user vault
+  if (actor.uid && actor.firebaseIdToken) {
+    try {
+      const cloudProj = await fetchEncryptedVaultBlobFromFirestore<ProductionProject>({
+        actor,
+        blobId: slotKey,
+        vaultCategory: 'production_projects'
+      });
+      if (cloudProj && cloudProj.projectId === cleanId && isActorAuthorizedForProject(cloudProj, actor)) {
+        const restored = await restoreHydratedProjectToDisk(cloudProj);
+        if (restored) return true;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Rehydrates an open project from a browser-cached snapshot after an ephemeral server restart,
+ * strictly preserving its permanent `projectId` and enforcing actor ownership boundaries.
+ */
+export async function rehydrateProductionProjectFromClientSnapshot(
+  actor: CallerActorContext,
+  rawCandidate: unknown
+): Promise<{ project: ProductionProject; rehydrated: boolean }> {
+  if (!actor.uid && !actor.sessionId) {
+    throw new ProductionStudioError(401, 'UNAUTHORIZED', 'Valid session required to restore project.');
+  }
+  if (!rawCandidate || typeof rawCandidate !== 'object') {
+    throw new ProductionStudioError(400, 'INVALID_PROJECT_SNAPSHOT', 'Valid project snapshot is required.');
+  }
+  const candidate = rawCandidate as Partial<ProductionProject>;
+  const projectId = String(candidate.projectId || '').trim();
+  if (!projectId || !SAFE_ID_REGEX.test(projectId) || !projectId.startsWith('ps_')) {
+    throw new ProductionStudioError(400, 'INVALID_PROJECT_ID', 'Invalid permanent project identifier.');
+  }
+
+  // First try hydrating from server-authoritative seed/cloud backup
+  await ensureProductionProjectHydratedForActor(actor, projectId);
+
+  return enqueueStoreMutation(async () => {
+    const filePath = getProjectFilePath(projectId)!;
+    if (fs.existsSync(filePath)) {
+      const existing = readJsonSafe<ProductionProject | null>(filePath, null);
+      if (existing) {
+        if (!isActorAuthorizedForProject(existing, actor)) {
+          throw new ProductionStudioError(
+            403,
+            'PROJECT_FORBIDDEN',
+            'Access denied: This project belongs to another user workspace.'
+          );
+        }
+        return { project: existing, rehydrated: false };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const cleanName = String(candidate.name || 'Recovered Video Project').trim().slice(0, 120) || 'Recovered Video Project';
+    const starter = buildStarterProjectPayload({
+      templateId: 'blank',
+      name: cleanName,
+      description: typeof candidate.description === 'string' ? candidate.description : ''
+    });
+
+    const baseRehydrated: ProductionProject = {
+      ...starter,
+      ...candidate,
+      projectId,
+      name: cleanName,
+      description: typeof candidate.description === 'string' ? candidate.description.slice(0, 500) : starter.description,
+      visibility: 'PRIVATE',
+      ownerUid: actor.uid,
+      ownerSessionId: actor.uid ? null : actor.sessionId,
+      ownerEmail: actor.email,
+      currentVersionNumber: Math.max(1, Number(candidate.currentVersionNumber) || 1),
+      versions: Array.isArray(candidate.versions) ? candidate.versions.slice(0, MAX_VERSIONS_PER_PROJECT) : [],
+      createdAt: typeof candidate.createdAt === 'string' && candidate.createdAt ? candidate.createdAt : nowIso,
+      updatedAt: typeof candidate.updatedAt === 'string' && candidate.updatedAt ? candidate.updatedAt : nowIso
+    };
+
+    const { project } = ensureMigratedProjectSchema(baseRehydrated, projectId);
+    if (!Array.isArray(project.versions) || project.versions.length === 0) {
+      const snap = await saveVersionSnapshotFile(
+        project,
+        project.currentVersionNumber || 1,
+        'Restored from workspace recovery mirror',
+        actor.email,
+        'initial'
+      );
+      project.versions = [snap];
+    }
+
+    await writeJsonAtomic(filePath, project);
+    await upsertIndexRecord(project, actor);
+    return { project, rehydrated: true };
+  });
+}
+
+async function upsertIndexRecord(
+  project: ProductionProject,
+  actor?: CallerActorContext
+): Promise<void> {
+  const paths = getProductionStudioPaths();
+  const list = readJsonSafe<Array<Record<string, unknown>>>(paths.indexFile, []);
+  const filtered = list.filter((item) => item?.projectId !== project.projectId);
+  filtered.unshift({
+    ...summarizeProject(project),
+    ownerUid: project.ownerUid,
+    ownerSessionId: project.ownerSessionId
+  });
+  await writeJsonAtomic(paths.indexFile, filtered);
+  await syncProjectDurableBackup(project, actor);
+}
+
+async function removeIndexRecord(
+  projectId: string,
+  actor?: CallerActorContext
+): Promise<void> {
   const paths = getProductionStudioPaths();
   const list = readJsonSafe<Array<Record<string, unknown>>>(paths.indexFile, []);
   const filtered = list.filter((item) => item?.projectId !== projectId);
   await writeJsonAtomic(paths.indexFile, filtered);
+  await removeProjectDurableBackup(projectId, actor);
 }
 
 export function listProductionProjectsForActor(actor: CallerActorContext): ProductionProjectSummary[] {
@@ -1189,7 +1596,7 @@ export async function createProductionProject(params: {
 
     const filePath = getProjectFilePath(projectId)!;
     await writeJsonAtomic(filePath, project);
-    await upsertIndexRecord(project);
+    await upsertIndexRecord(project, params.actor);
     return project;
   });
 }
@@ -1366,7 +1773,7 @@ export async function updateProductionProject(
 
     const filePath = getProjectFilePath(projectId)!;
     await writeJsonAtomic(filePath, nextProject);
-    await upsertIndexRecord(nextProject);
+    await upsertIndexRecord(nextProject, actor);
     return nextProject;
   });
 }
@@ -1406,7 +1813,7 @@ export async function duplicateProductionProject(
 
     const filePath = getProjectFilePath(copyId)!;
     await writeJsonAtomic(filePath, cloned);
-    await upsertIndexRecord(cloned);
+    await upsertIndexRecord(cloned, actor);
     return cloned;
   });
 }
@@ -1455,7 +1862,7 @@ export async function restoreProductionProjectVersion(
 
     const filePath = getProjectFilePath(projectId)!;
     await writeJsonAtomic(filePath, restored);
-    await upsertIndexRecord(restored);
+    await upsertIndexRecord(restored, actor);
     return restored;
   });
 }
@@ -1480,7 +1887,7 @@ export async function deleteProductionProject(
       await fs.promises.unlink(revPath).catch(() => {});
     }
     await getStorageAdapterForRead('local-fs').deleteProjectAssets(projectId).catch(() => {});
-    await removeIndexRecord(projectId);
+    await removeIndexRecord(projectId, actor);
   });
 }
 
@@ -3337,7 +3744,7 @@ export async function acceptProjectRevisionForActor(
 
     await writeJsonAtomic(getProjectFilePath(projectId)!, patched);
     await writeJsonAtomic(revPath, nextList);
-    await upsertIndexRecord(patched);
+    await upsertIndexRecord(patched, actor);
 
     return { project: patched, revision: resolvedRevision };
   });
@@ -3581,7 +3988,7 @@ export async function recordExportedVideoOnProjectForActor(
     }
 
     await writeJsonAtomic(getProjectFilePath(projectId)!, nextProject);
-    await upsertIndexRecord(nextProject);
+    await upsertIndexRecord(nextProject, actor);
     return nextProject;
   });
 }

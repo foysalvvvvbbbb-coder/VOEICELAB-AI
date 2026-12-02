@@ -252,28 +252,83 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
     ];
   }, [activeProvider]);
 
-  // Preview context size whenever contextPanelOpen or options change
+  const verifiedServerProjectRef = useRef<Set<string>>(new Set());
+
+  const buildCompactProjectSnapshot = useCallback((proj: ProductionProject | null) => {
+    if (!proj) return undefined;
+    const trimRefs = (refs: ProductionProject['images'] = []) =>
+      refs.map((r) => {
+        if (!r || typeof r !== 'object') return r;
+        const raw = r as ProductionProject['images'][number] & { dataUrl?: string };
+        if (typeof raw.dataUrl === 'string' && raw.dataUrl.length > 48_000) {
+          const { dataUrl: _omit, ...rest } = raw;
+          return rest;
+        }
+        return r;
+      });
+    return {
+      ...proj,
+      images: trimRefs(proj.images),
+      videoAssets: trimRefs(proj.videoAssets),
+      audioAssets: trimRefs(proj.audioAssets),
+      fontAssets: trimRefs(proj.fontAssets || []),
+      subtitleAssets: trimRefs(proj.subtitleAssets || []),
+      versions: Array.isArray(proj.versions) ? proj.versions.slice(0, 20) : []
+    };
+  }, []);
+
+  // Preview context size whenever contextPanelOpen or options change (and auto-rehydrate if server restarted)
   useEffect(() => {
     let cancelled = false;
-    fetchApiJson<{ summary: DevAgentContextSummary }>(
-      '/api/production-studio/dev/context-preview',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          projectId: activeProject?.projectId || null,
-          contextOptions
-        })
+    const runPreview = async () => {
+      try {
+        const res = await fetchApiJson<{ summary: DevAgentContextSummary; projectMissing?: boolean }>(
+          '/api/production-studio/dev/context-preview',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              projectId: activeProject?.projectId || null,
+              contextOptions
+            })
+          }
+        );
+        if (cancelled) return;
+        if (res.projectMissing && activeProject) {
+          // Server lost ephemeral disk after restart — silently rehydrate activeProject and recompute context
+          const recovered = await fetchApiJson<{ summary: DevAgentContextSummary; projectMissing?: boolean }>(
+            '/api/production-studio/dev/context-preview',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                projectId: activeProject.projectId,
+                projectSnapshot: buildCompactProjectSnapshot(activeProject),
+                contextOptions
+              })
+            }
+          ).catch(() => null);
+          if (!cancelled && recovered) {
+            if (!recovered.projectMissing) {
+              verifiedServerProjectRef.current.add(activeProject.projectId);
+            }
+            setContextSummary(recovered.summary);
+          }
+          return;
+        }
+        if (activeProject?.projectId && !res.projectMissing) {
+          verifiedServerProjectRef.current.add(activeProject.projectId);
+        }
+        setContextSummary(res.summary);
+      } catch {
+        // Non-fatal preview error
       }
-    )
-      .then((res) => {
-        if (!cancelled) setContextSummary(res.summary);
-      })
-      .catch(() => {});
+    };
+    void runPreview();
     return () => {
       cancelled = true;
     };
-  }, [activeProject?.projectId, activeProject?.currentVersionNumber, contextOptions]);
+  }, [activeProject, contextOptions, buildCompactProjectSnapshot]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -616,6 +671,9 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
       const url = resolveApiUrl(
         `/api/production-studio/dev/conversations/${encodeURIComponent(conv.conversationId)}/messages?stream=1`
       );
+      const needsSnapshotFallback = Boolean(
+        activeProject?.projectId && !verifiedServerProjectRef.current.has(activeProject.projectId)
+      );
       const resp = await fetch(url, {
         method: 'POST',
         headers,
@@ -627,6 +685,9 @@ export const DevAgentWorkspacePanel: React.FC<DevAgentWorkspacePanelProps> = ({
             'Please inspect and analyze the uploaded file(s) and provide a complete diagnosis.',
           uploadIds: uploadIdsToSend.length > 0 ? uploadIdsToSend : undefined,
           projectId: activeProject?.projectId || null,
+          projectSnapshot: needsSnapshotFallback
+            ? buildCompactProjectSnapshot(activeProject)
+            : undefined,
           providerId: activeProvider.providerId,
           modelId: selectedModelId,
           taskType,
