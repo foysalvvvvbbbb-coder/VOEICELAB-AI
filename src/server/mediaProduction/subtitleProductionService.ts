@@ -308,9 +308,14 @@ export async function generateProjectSubtitles(
           a.name.toLowerCase().includes('voiceover')
       ) || project.audioAssets[0];
 
+  const validSceneIds = new Set(orderedScenes.map((s) => s.sceneId));
   const expectedNarrationText =
-    (project.script || []).map((s) => s.narrationText).filter(Boolean).join(' ') ||
-    orderedScenes.map((s) => s.notes || s.title).join(' ');
+    (project.script || [])
+      .filter((s) => validSceneIds.has(s.sceneId))
+      .map((s) => s.narrationText)
+      .filter(Boolean)
+      .join(' ')
+      .trim();
 
   // Preserve backup version snapshot before modifying existing subtitles
   let preservedOriginalBackupVersion: number | undefined;
@@ -437,10 +442,12 @@ export async function generateProjectSubtitles(
         const sc = orderedScenes[i];
         const scDur = Math.max(1000, sc.durationMs || 4000);
         const scriptSeg = (project.script || []).find((s) => s.sceneId === sc.sceneId);
-        const textLayer = sc.layers.find((l) => l.type === 'text' && l.props?.text);
-        const originalText = String(
-          scriptSeg?.narrationText || sc.notes || textLayer?.props?.text || sc.title
-        ).trim();
+        // Authoritative subtitle integrity: Only use genuine narration transcript, NEVER English stage notes or directions
+        const originalText = String(scriptSeg?.narrationText || '').trim();
+        if (!originalText) {
+          sceneCursorMs += scDur;
+          continue;
+        }
 
         const rawStart =
           scaleFactor === 1 ? sceneCursorMs + 100 : Math.round(speechStartMs + sceneCursorMs * scaleFactor);

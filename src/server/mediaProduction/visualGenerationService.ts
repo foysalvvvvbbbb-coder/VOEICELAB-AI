@@ -83,7 +83,7 @@ function findConfiguredOpenAiImageProvider(actor: CallerActorContext): {
       baseUrl: String(process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
       apiKey: envKey,
       customHeaders: {},
-      defaultModel: String(process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1')
+      defaultModel: String(process.env.OPENAI_IMAGE_MODEL || 'dall-e-3')
     };
   }
 
@@ -102,7 +102,7 @@ function findConfiguredOpenAiImageProvider(actor: CallerActorContext): {
       const imageModel =
         [...candidate.discoveredModels, ...candidate.manualModels].find((m) =>
           /image|dall-e|flux|sdxl|imagen/i.test(m.id)
-        )?.id || 'gpt-image-1';
+        )?.id || 'dall-e-3';
       return {
         source: 'dev-provider',
         providerId: candidate.providerId,
@@ -169,15 +169,28 @@ const geminiImageProviderAdapter: VisualGenerationProviderAdapter = {
       ? `${request.prompt.trim()}\nStyle direction: ${request.styleHint.trim()}`
       : request.prompt.trim();
 
-    const response = await ai.models.generateContent({
-      model: requestedModel,
-      contents: styledPrompt,
-      config: {
-        imageConfig: {
-          aspectRatio: request.aspectRatio || '16:9'
+    let response: any;
+    try {
+      response = await ai.models.generateContent({
+        model: requestedModel,
+        contents: styledPrompt,
+        config: {
+          imageConfig: {
+            aspectRatio: request.aspectRatio || '16:9'
+          }
         }
+      });
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      if (/429|quota|RESOURCE_EXHAUSTED|rate.limit/i.test(msg)) {
+        throw new ProductionStudioError(
+          429,
+          'VISUAL_PROVIDER_QUOTA_EXCEEDED',
+          `Gemini image provider quota exceeded (model: ${requestedModel}): ${msg}`
+        );
       }
-    });
+      throw err;
+    }
 
     const parts = response.candidates?.[0]?.content?.parts || [];
     for (const part of parts) {
@@ -225,12 +238,12 @@ const openAiCompatibleImageProviderAdapter: VisualGenerationProviderAdapter = {
       displayName: cfg ? cfg.providerName : 'OpenAI-Compatible Image Generation API',
       configured: Boolean(cfg),
       status: cfg ? 'available' : 'unconfigured',
-      models: cfg ? [cfg.defaultModel] : ['gpt-image-1', 'dall-e-3'],
+      models: cfg ? [cfg.defaultModel, 'dall-e-3', 'dall-e-2'] : ['dall-e-3', 'dall-e-2'],
       configurationRequired:
         'Set server-side OPENAI_API_KEY (optional OPENAI_BASE_URL / OPENAI_IMAGE_MODEL) OR connect an OpenAI-compatible provider with an image model in Developer Mode.',
       notes: cfg
         ? `Ready via ${cfg.providerName} (${cfg.defaultModel}).`
-        : 'No OpenAI-compatible image generation key or image model is configured.'
+        : 'No OpenAI-compatible image generation key or image model is configured on the server.'
     };
   },
   async generateImage(
@@ -250,17 +263,32 @@ const openAiCompatibleImageProviderAdapter: VisualGenerationProviderAdapter = {
     // Strict SSRF validation before any outbound provider call
     await validateOutboundEndpointUrl(endpoint);
 
-    const size =
-      request.aspectRatio === '9:16'
+    const modelToUse = request.modelId || cfg.defaultModel;
+    const isDallE3 = /dall-e-3/i.test(modelToUse);
+
+    const size = isDallE3
+      ? request.aspectRatio === '9:16'
         ? '1024x1792'
         : request.aspectRatio === '1:1'
         ? '1024x1024'
-        : '1792x1024';
+        : '1792x1024'
+      : '1024x1024';
 
-    const modelToUse = request.modelId || cfg.defaultModel;
     const styledPrompt = request.styleHint
       ? `${request.prompt.trim()}. Style: ${request.styleHint.trim()}`
       : request.prompt.trim();
+
+    const requestPayload: Record<string, unknown> = {
+      model: modelToUse,
+      prompt: styledPrompt,
+      n: 1,
+      size,
+      response_format: 'b64_json'
+    };
+
+    if (isDallE3) {
+      requestPayload.quality = 'standard';
+    }
 
     const resp = await fetch(endpoint, {
       method: 'POST',
@@ -269,17 +297,18 @@ const openAiCompatibleImageProviderAdapter: VisualGenerationProviderAdapter = {
         Authorization: `Bearer ${cfg.apiKey}`,
         ...cfg.customHeaders
       },
-      body: JSON.stringify({
-        model: modelToUse,
-        prompt: styledPrompt,
-        n: 1,
-        size,
-        response_format: 'b64_json'
-      })
+      body: JSON.stringify(requestPayload)
     });
 
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
+      if (resp.status === 429 || /quota|rate.limit/i.test(errText)) {
+        throw new ProductionStudioError(
+          429,
+          'VISUAL_PROVIDER_QUOTA_EXCEEDED',
+          `Image provider "${cfg.providerName}" quota exceeded: ${errText.slice(0, 260)}`
+        );
+      }
       throw new ProductionStudioError(
         502,
         'VISUAL_PROVIDER_HTTP_ERROR',
@@ -288,18 +317,33 @@ const openAiCompatibleImageProviderAdapter: VisualGenerationProviderAdapter = {
     }
 
     const json = (await resp.json()) as {
-      data?: Array<{ b64_json?: string; revised_prompt?: string }>;
+      data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string }>;
     };
     const first = json?.data?.[0];
-    if (!first?.b64_json) {
+    let buffer: Buffer;
+
+    if (first?.b64_json) {
+      buffer = Buffer.from(first.b64_json, 'base64');
+    } else if (first?.url) {
+      await validateOutboundEndpointUrl(first.url);
+      const imgResp = await fetch(first.url);
+      if (!imgResp.ok) {
+        throw new ProductionStudioError(
+          502,
+          'VISUAL_GENERATION_DOWNLOAD_FAILED',
+          `Failed downloading image from provider URL: HTTP ${imgResp.status}`
+        );
+      }
+      const arrBuf = await imgResp.arrayBuffer();
+      buffer = Buffer.from(arrBuf);
+    } else {
       throw new ProductionStudioError(
         502,
         'VISUAL_GENERATION_NO_IMAGE_RETURNED',
-        `Image provider "${cfg.providerName}" returned no base64 image payload.`
+        `Image provider "${cfg.providerName}" returned no image payload.`
       );
     }
 
-    const buffer = Buffer.from(first.b64_json, 'base64');
     if (buffer.length < 512) {
       throw new ProductionStudioError(
         502,
@@ -339,9 +383,9 @@ export function discoverVisualGenerationProviders(actor: CallerActorContext): {
     requiredConfiguration: active
       ? []
       : [
-          'Option A (Recommended): Configure a valid server-side GEMINI_API_KEY with Gemini image generation access (gemini-3.1-flash-lite-image / gemini-nano-banana-2.1).',
-          'Option B: Configure server-side OPENAI_API_KEY (or connect an OpenAI-compatible provider with an image model in Developer Mode).',
-          'Alternative (Available Now Without External API Key): Use assets.browse_library + assets.use_library_asset or media.attach_asset to attach original Starter Library / user-uploaded visual assets.'
+          'Option A (Recommended): Configure a valid server-side GEMINI_API_KEY with image model quota (gemini-3.1-flash-lite-image / gemini-nano-banana-2.1).',
+          'Option B: Configure server-side OPENAI_API_KEY (optional OPENAI_BASE_URL, default dall-e-3) or connect an OpenAI-compatible provider with image generation in Developer Mode.',
+          'Alternative (Available Now Without External API Key): Attach verified Starter Library or project visual assets via media.attach_asset / assets.use_library_asset.'
         ]
   };
 }
@@ -356,6 +400,8 @@ export interface GenerateVisualAssetOutcome {
   providerId?: string;
   providerName?: string;
   modelUsed?: string;
+  fallbackUsed?: boolean;
+  fallbackNote?: string;
   asset?: ProductionAssetRef;
   attachedSceneId?: string | null;
   attachedLayerId?: string | null;
@@ -433,7 +479,10 @@ export async function generateVisualAssetForProject(
     };
   }
 
-  let produced: VisualGenerationProviderResult;
+  let produced: VisualGenerationProviderResult | null = null;
+  let fallbackUsed = false;
+  let fallbackNote: string | undefined;
+
   try {
     produced = await selectedAdapter.generateImage(actor, {
       prompt: cleanPrompt,
@@ -442,23 +491,49 @@ export async function generateVisualAssetForProject(
       preferredProviderId: params.preferredProviderId,
       modelId: params.modelId
     });
-  } catch (err: any) {
-    const rawMsg = err?.message || String(err);
-    const isQuota = /429|quota|RESOURCE_EXHAUSTED|rate.limit/i.test(rawMsg);
-    return {
-      jobId,
-      projectId: params.projectId,
-      generated: false,
-      configured: true,
-      code: isQuota ? 'VISUAL_PROVIDER_QUOTA_EXCEEDED' : 'VISUAL_GENERATION_FAILED',
-      message: isQuota
-        ? `Visual provider "${selectedAdapter.displayName}" reported quota limit exceeded. To generate realistic visuals, ensure your Gemini API key has image model quota enabled, or configure an alternative OpenAI-compatible image provider in Developer Mode. (You can also use assets.browse_library to attach high-quality Starter Library visuals).`
-        : `Visual generation failed on provider "${selectedAdapter.displayName}": ${rawMsg.slice(0, 300)}`,
-      providerId: selectedAdapter.providerId,
-      providerName: selectedAdapter.displayName,
-      requiredConfiguration: discovery.requiredConfiguration,
-      availableProviders: discovery.providers
-    };
+  } catch (primaryErr: any) {
+    const rawMsg = primaryErr?.message || String(primaryErr);
+    const isQuota =
+      primaryErr?.code === 'VISUAL_PROVIDER_QUOTA_EXCEEDED' ||
+      primaryErr?.statusCode === 429 ||
+      /429|quota|RESOURCE_EXHAUSTED|rate.limit/i.test(rawMsg);
+
+    // If quota exceeded, attempt authorized fallback to other configured & active provider
+    if (isQuota) {
+      const fallbackAdapter = VISUAL_GENERATION_ADAPTERS.find(
+        (a) => a.providerId !== selectedAdapter!.providerId && a.inspectStatus(actor).configured
+      );
+      if (fallbackAdapter) {
+        try {
+          produced = await fallbackAdapter.generateImage(actor, {
+            prompt: cleanPrompt,
+            aspectRatio: params.aspectRatio || '16:9',
+            styleHint: params.styleHint
+          });
+          fallbackUsed = true;
+          fallbackNote = `Primary provider "${selectedAdapter.displayName}" reported quota exceeded; seamlessly completed via authorized fallback "${fallbackAdapter.displayName}".`;
+        } catch (fallbackErr: any) {
+          // Fallback also failed
+        }
+      }
+    }
+
+    if (!produced) {
+      return {
+        jobId,
+        projectId: params.projectId,
+        generated: false,
+        configured: true,
+        code: isQuota ? 'VISUAL_PROVIDER_QUOTA_EXCEEDED' : 'VISUAL_GENERATION_FAILED',
+        message: isQuota
+          ? `Visual provider "${selectedAdapter.displayName}" reported quota limit exceeded (429 RESOURCE_EXHAUSTED). To generate AI visuals, ensure your Gemini API key has image model quota enabled, or configure an alternative OpenAI-compatible image provider (OPENAI_API_KEY). You can also attach high-quality Starter Library visuals using media.attach_asset.`
+          : `Visual generation failed on provider "${selectedAdapter.displayName}": ${rawMsg.slice(0, 300)}`,
+        providerId: selectedAdapter.providerId,
+        providerName: selectedAdapter.displayName,
+        requiredConfiguration: discovery.requiredConfiguration,
+        availableProviders: discovery.providers
+      };
+    }
   }
 
   const ext =
@@ -502,10 +577,14 @@ export async function generateVisualAssetForProject(
     projectId: params.projectId,
     generated: true,
     configured: true,
-    message: `Generated real visual asset "${saved.asset.name}" via ${produced.providerName} (${produced.modelUsed})${attachedSceneId ? ` and attached to scene "${attachedSceneId}"` : ''}.`,
+    message: fallbackNote
+      ? `${fallbackNote} Generated real visual asset "${saved.asset.name}" via ${produced.providerName} (${produced.modelUsed})${attachedSceneId ? ` and attached to scene "${attachedSceneId}"` : ''}.`
+      : `Generated real visual asset "${saved.asset.name}" via ${produced.providerName} (${produced.modelUsed})${attachedSceneId ? ` and attached to scene "${attachedSceneId}"` : ''}.`,
     providerId: produced.providerId,
     providerName: produced.providerName,
     modelUsed: produced.modelUsed,
+    fallbackUsed,
+    fallbackNote,
     asset: saved.asset,
     attachedSceneId,
     attachedLayerId,

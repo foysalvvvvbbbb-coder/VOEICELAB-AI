@@ -403,7 +403,7 @@ export function getCompleteProjectTimeline(
       notes: scene.notes || '',
       transitionIn: scene.transitionIn,
       transitionOut: scene.transitionOut,
-      narrationText: scriptBySceneId.get(scene.sceneId) || scene.notes || '',
+      narrationText: scriptBySceneId.get(scene.sceneId) || '',
       layersCount: (scene.layers || []).length,
       layers: (scene.layers || []).map((l) => ({
         layerId: l.layerId,
@@ -1205,12 +1205,8 @@ export async function updateTimelineSubtitlesDirect(
     let cueIndex = 1;
 
     for (const sc of timelineSnapshot.scenes) {
-      const textSource = String(
-        sc.narrationText ||
-          sc.layers.find((l) => l.type === 'text' && l.textPreview)?.textPreview ||
-          sc.title ||
-          ''
-      ).trim();
+      // Authoritative: Only generate from genuine narrationText; NEVER fallback to scene notes or titles
+      const textSource = String(sc.narrationText || '').trim();
       if (!textSource) continue;
 
       // Prefer attached narration clip window so subtitles match spoken voice timing precisely!
@@ -1896,10 +1892,27 @@ export async function validateProjectBeforeRender(
     });
   }
 
+  // 5B. Scene & Script Reference Integrity (Zero Orphan Entries)
+  const validSceneIds = new Set(timeline.scenes.map((s) => s.sceneId));
+  const orphanScriptSegments = (project.script || []).filter((s) => !validSceneIds.has(s.sceneId));
+  const hasOrphanLegacyScenes = orphanScriptSegments.length > 0;
+  checks.push({
+    checkId: 'scene_references_clean',
+    label: 'Scene & Script Reference Integrity (Zero Orphan Entries)',
+    passed: !hasOrphanLegacyScenes,
+    severity: 'blocking',
+    detail: hasOrphanLegacyScenes
+      ? `Found ${orphanScriptSegments.length} orphan script entry(ies) referencing deleted scenes: ${orphanScriptSegments.map((s) => `${s.segmentId} (${s.sceneId})`).join(', ')}. Run project data migration / cleanup to resolve.`
+      : `All ${(project.script || []).length} script segment(s) map directly to active project scenes.`
+  });
+
   // 6. Subtitle sync check
-  const narrationText =
-    (project.script || []).map((s) => s.narrationText).join(' ').trim() ||
-    (project.scenes || []).map((s) => s.notes || s.title).join(' ').trim();
+  const narrationText = (project.script || [])
+    .filter((s) => validSceneIds.has(s.sceneId))
+    .map((s) => s.narrationText)
+    .filter(Boolean)
+    .join(' ')
+    .trim();
   const subReport = validateSubtitlesAgainstNarration({
     cues: timeline.subtitles.items,
     expectedNarrationText: narrationText,

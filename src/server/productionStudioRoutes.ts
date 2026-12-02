@@ -81,6 +81,7 @@ import {
   listProductionProjectsForActor,
   listProjectAssetsForActor,
   listProjectRevisionsForActor,
+  migrateAndCleanProjectLegacySceneReferences,
   patchProjectLayerForActor,
   PRODUCTION_PROJECT_TEMPLATES,
   ProductionStudioError,
@@ -1769,6 +1770,23 @@ export function createProductionStudioRouter(
           requireNarrationOnEveryScene: body.requireNarrationOnEveryScene !== false,
           requireVisualAssetOnEveryScene: Boolean(body.requireVisualAssetOnEveryScene)
         });
+        res.status(200).type('application/json').json(result);
+      } catch (err) {
+        sendRouterError(res, err);
+      }
+    }
+  );
+
+  // 9. project.cleanup_legacy_scenes
+  router.post(
+    '/projects/:projectId/migration/cleanup-legacy-scenes',
+    deps.requireAuthenticatedSession,
+    async (req, res) => {
+      try {
+        const actor = await deps.resolveCallerActor(req);
+        const projectId = String(req.params.projectId || '').trim();
+        await ensureProductionProjectHydratedForActor(actor, projectId);
+        const result = await migrateAndCleanProjectLegacySceneReferences(actor, projectId);
         res.status(200).type('application/json').json(result);
       } catch (err) {
         sendRouterError(res, err);

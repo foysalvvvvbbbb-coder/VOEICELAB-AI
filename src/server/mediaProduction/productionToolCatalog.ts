@@ -858,6 +858,38 @@ export async function discoverProductionToolRegistryForActor(
       usageCount: getProductionToolUsageCount('prod.project.validate_before_render')
     },
     {
+      toolId: 'prod.project.cleanup_legacy_scenes',
+      agentToolName: 'project_cleanup_legacy_scenes',
+      name: 'Legacy Scene References Cleanup (project.cleanup_legacy_scenes)',
+      module: 'scenes-graphics-animation',
+      description:
+        'Safely migrate and remove legacy deleted scene entries (e.g. "scene_intro") from script, storyboard, and timeline clips without altering active scenes, narrations, subtitles, or Backups v1–v14.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string', description: 'Target Project ID' }
+        }
+      },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          jobId: { type: 'string' },
+          projectId: { type: 'string' },
+          removedScriptEntries: { type: 'array' },
+          preservedScenes: { type: 'array' },
+          migrated: { type: 'boolean' }
+        }
+      },
+      requiredPermission: 'modify_timeline',
+      permissionTier: 'level2-modify-execute',
+      providerDependencies: [],
+      supportedFileTypes: ['application/json'],
+      availabilityStatus: 'available',
+      availabilityReason: 'Active project data migration and cleanup pipeline ready.',
+      errorHandling: 'Creates automated backup snapshot before applying; preserves active scenes and backups.',
+      usageCount: getProductionToolUsageCount('prod.project.cleanup_legacy_scenes')
+    },
+    {
       toolId: 'prod.sensitive.credentials_and_shared_delete',
       agentToolName: 'sensitive_operation_boundary',
       name: 'Sensitive Security Boundary (Credentials, Shared Asset Deletion, External Publish)',

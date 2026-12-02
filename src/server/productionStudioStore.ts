@@ -369,6 +369,13 @@ export function ensureMigratedProjectSchema(
     project.exportedVideos = [];
     migrated = true;
   }
+  if (!Array.isArray(project.images)) { project.images = []; migrated = true; }
+  if (!Array.isArray(project.videoAssets)) { project.videoAssets = []; migrated = true; }
+  if (!Array.isArray(project.audioAssets)) { project.audioAssets = []; migrated = true; }
+  if (!Array.isArray(project.svgGraphics)) { project.svgGraphics = []; migrated = true; }
+  if (!Array.isArray(project.fontAssets)) { project.fontAssets = []; migrated = true; }
+  if (!Array.isArray(project.subtitleAssets)) { project.subtitleAssets = []; migrated = true; }
+  if (!Array.isArray(project.versions)) { project.versions = []; migrated = true; }
   return { project, migrated };
 }
 
@@ -881,26 +888,26 @@ export function onFrame({ frame, fps, durationInFrames }) {
 
 function summarizeProject(p: ProductionProject): ProductionProjectSummary {
   const assetCount =
-    p.images.length +
-    p.videoAssets.length +
-    p.audioAssets.length +
+    (p.images?.length || 0) +
+    (p.videoAssets?.length || 0) +
+    (p.audioAssets?.length || 0) +
     (p.fontAssets?.length || 0) +
     (p.subtitleAssets?.length || 0) +
-    p.svgGraphics.length;
+    (p.svgGraphics?.length || 0);
   return {
     projectId: p.projectId,
     name: p.name,
     description: p.description,
     tags: p.tags,
-    entryMode: p.sourceCode.entryMode,
-    aspectRatio: p.renderConfig.aspectRatio,
-    fps: p.renderConfig.fps,
-    totalDurationMs: p.timeline.totalDurationMs,
-    sceneCount: p.scenes.length,
+    entryMode: p.sourceCode?.entryMode || 'react',
+    aspectRatio: p.renderConfig?.aspectRatio || '16:9',
+    fps: p.renderConfig?.fps || 30,
+    totalDurationMs: p.timeline?.totalDurationMs || 0,
+    sceneCount: (p.scenes || []).length,
     assetCount,
     currentVersionNumber: p.currentVersionNumber,
-    targetExecutor: p.renderConfig.targetExecutor,
-    importedVia: p.aiMetadata.importedVia,
+    targetExecutor: p.renderConfig?.targetExecutor,
+    importedVia: p.aiMetadata?.importedVia,
     createdAt: p.createdAt,
     updatedAt: p.updatedAt
   };
@@ -1063,11 +1070,11 @@ async function saveVersionSnapshotFile(
 const PROJECT_CLOUD_INDEX_BLOB_ID = 'prod_proj_index';
 const hydrationCooldownByActor = new Map<string, number>();
 
-function getProjectVaultSlotKey(projectId: string): string {
+export function getProjectVaultSlotKey(projectId: string): string {
   return `prod_proj_${projectId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
 }
 
-function getProjectOwnerKey(project: Pick<ProductionProject, 'ownerUid' | 'ownerSessionId'>): string {
+export function getProjectOwnerKey(project: Pick<ProductionProject, 'ownerUid' | 'ownerSessionId'>): string {
   if (project.ownerUid) return `uid_${project.ownerUid}`;
   if (project.ownerSessionId) return `sid_${project.ownerSessionId}`;
   return 'anon';
@@ -3991,5 +3998,131 @@ export async function recordExportedVideoOnProjectForActor(
     await upsertIndexRecord(nextProject, actor);
     return nextProject;
   });
+}
+
+/**
+ * Safe Project Data Migration:
+ * Removes legacy deleted scenes (such as "scene_intro") from script, storyboard, and timeline clips
+ * while strictly preserving all active scenes, attached narrations, subtitles, visual assets, and Backups v1–v14.
+ * Takes a version snapshot before applying so changes are 100% reversible.
+ */
+export async function migrateAndCleanProjectLegacySceneReferences(
+  actor: CallerActorContext,
+  projectId: string
+): Promise<{
+  jobId: string;
+  projectId: string;
+  backupVersionNumber: number;
+  newVersionNumber: number;
+  removedScriptEntries: Array<{ segmentId: string; sceneId: string; title: string }>;
+  removedStoryboardEntries: Array<{ frameId: string; sceneId: string; title: string }>;
+  removedVideoClips: Array<{ clipId: string; sceneId?: string; label?: string }>;
+  preservedScenes: Array<{ sceneId: string; title: string; durationMs: number }>;
+  totalDurationMs: number;
+  migrated: boolean;
+  project: ProductionProject;
+}> {
+  const jobId = `mig_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  const existing = getProductionProjectForActor(actor, projectId);
+
+  const validSceneIds = new Set((existing.scenes || []).map((s) => s.sceneId).filter(Boolean));
+  const removedScriptEntries: Array<{ segmentId: string; sceneId: string; title: string }> = [];
+  const removedStoryboardEntries: Array<{ frameId: string; sceneId: string; title: string }> = [];
+  const removedVideoClips: Array<{ clipId: string; sceneId?: string; label?: string }> = [];
+
+  const cleanScript = (existing.script || []).filter((s) => {
+    if (!validSceneIds.has(s.sceneId)) {
+      removedScriptEntries.push({ segmentId: s.segmentId, sceneId: s.sceneId, title: s.title || '' });
+      return false;
+    }
+    return true;
+  });
+
+  let cursor = 0;
+  cleanScript.forEach((s, idx) => {
+    s.order = idx;
+    s.startMs = cursor;
+    cursor += Math.max(500, s.durationMs || 1000);
+  });
+
+  const cleanStoryboard = (existing.storyboard || []).filter((sb) => {
+    if (!validSceneIds.has(sb.sceneId)) {
+      removedStoryboardEntries.push({ frameId: sb.frameId, sceneId: sb.sceneId, title: sb.title });
+      return false;
+    }
+    return true;
+  });
+  cleanStoryboard.forEach((sb, idx) => {
+    sb.order = idx;
+  });
+
+  const cleanTimeline: ProductionTimeline = {
+    ...existing.timeline,
+    tracks: (existing.timeline?.tracks || []).map((tr) => {
+      if (tr.kind === 'video' && Array.isArray(tr.clips)) {
+        const keptClips = tr.clips.filter((c) => {
+          if (c.sceneId && !validSceneIds.has(c.sceneId)) {
+            removedVideoClips.push({ clipId: c.clipId, sceneId: c.sceneId, label: c.label });
+            return false;
+          }
+          return true;
+        });
+        return { ...tr, clips: keptClips };
+      }
+      return tr;
+    })
+  };
+
+  const hasAnyCleanups =
+    removedScriptEntries.length > 0 ||
+    removedStoryboardEntries.length > 0 ||
+    removedVideoClips.length > 0;
+
+  if (!hasAnyCleanups) {
+    return {
+      jobId,
+      projectId: existing.projectId,
+      backupVersionNumber: existing.currentVersionNumber,
+      newVersionNumber: existing.currentVersionNumber,
+      removedScriptEntries: [],
+      removedStoryboardEntries: [],
+      removedVideoClips: [],
+      preservedScenes: existing.scenes.map((s) => ({
+        sceneId: s.sceneId,
+        title: s.title || '',
+        durationMs: s.durationMs
+      })),
+      totalDurationMs: existing.timeline.totalDurationMs,
+      migrated: false,
+      project: existing
+    };
+  }
+
+  const updated = await updateProductionProject(actor, existing.projectId, {
+    script: cleanScript,
+    storyboard: cleanStoryboard,
+    timeline: cleanTimeline,
+    createVersionSnapshot: true,
+    versionCategory: 'ai-revision',
+    versionMessage: `Cleaned legacy orphaned scene references (${removedScriptEntries.map((e) => e.sceneId).join(', ')})`
+  });
+
+  return {
+    jobId,
+    projectId: updated.projectId,
+    backupVersionNumber: existing.currentVersionNumber,
+    newVersionNumber: updated.currentVersionNumber,
+    removedScriptEntries,
+    removedStoryboardEntries,
+    removedVideoClips,
+    preservedScenes: updated.scenes.map((s) => ({
+      sceneId: s.sceneId,
+      title: s.title || '',
+      durationMs: s.durationMs
+    })),
+    totalDurationMs: updated.timeline.totalDurationMs,
+    migrated: true,
+    project: updated
+  };
 }
 

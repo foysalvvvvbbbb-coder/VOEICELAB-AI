@@ -78,6 +78,7 @@ import {
   getProductionProjectForActor,
   importVoiceLabTtsAudioIntoProject,
   listProjectAssetsForActor,
+  migrateAndCleanProjectLegacySceneReferences,
   updateProductionProject
 } from '../productionStudioStore.ts';
 import {
@@ -3340,6 +3341,36 @@ const CORE_STUDIO_TOOLS: RegisteredToolSpec[] = [
         requireNarrationOnEveryScene: args.requireNarrationOnEveryScene !== false,
         requireVisualAssetOnEveryScene: Boolean(args.requireVisualAssetOnEveryScene)
       });
+      return { result: report as unknown as Record<string, unknown> };
+    }
+  },
+  {
+    name: 'project_cleanup_legacy_scenes',
+    canonicalName: 'project.cleanup_legacy_scenes',
+    aliases: ['project.cleanup_legacy_scenes'],
+    permissionTool: 'modify_timeline',
+    requiresProject: true,
+    definition: {
+      name: 'project_cleanup_legacy_scenes',
+      description:
+        '[Capability: project.cleanup_legacy_scenes] Safely migrate and remove legacy deleted scene entries (e.g. "scene_intro") from script, storyboard, and timeline clips without altering active scenes, narrations, subtitles, or Backups v1–v14.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: {
+            type: 'string',
+            description: 'The Project ID to clean up. Defaults to current active project.'
+          }
+        }
+      }
+    },
+    handler: async (args, ctx) => {
+      recordProductionToolUsage('prod.project.cleanup_legacy_scenes');
+      const pid = String(args.projectId || ctx.projectId || '').trim();
+      if (!pid) {
+        throw new DevModeStoreError(400, 'PROJECT_REQUIRED', 'projectId is required.');
+      }
+      const report = await migrateAndCleanProjectLegacySceneReferences(ctx.actor, pid);
       return { result: report as unknown as Record<string, unknown> };
     }
   }
