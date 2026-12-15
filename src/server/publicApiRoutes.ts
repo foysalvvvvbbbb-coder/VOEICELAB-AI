@@ -42,6 +42,7 @@ export interface PublicApiDeps {
     language: string;
     ownerUid: string | null;
     isOwnerKey: boolean;
+    appMode?: boolean; // speed fix 2026-12-15: light mastering for built-in app voice
   }) => Promise<{ mp3Path: string; durationSec?: number; voiceId: string; language: string }>;
 }
 
@@ -369,7 +370,8 @@ export function createPublicApiRouter(
           voiceId: '', // force server default Bangla voice
           language: 'bn',
           ownerUid: null,
-          isOwnerKey: false
+          isOwnerKey: false,
+          appMode: true // speed fix 2026-12-15
         });
         res.setHeader('Content-Type', 'audio/mpeg');
         res.setHeader('X-VoiceLab-Voice-Id', result.voiceId);
