@@ -67,6 +67,7 @@ import {
   runBengaliPronunciationBenchmarkEvaluation
 } from './src/server/bengaliPronunciationQa.ts';
 import { createExternalStudioRouter } from './src/server/externalStudioRoutes.ts';
+import { createPublicApiRouter } from './src/server/publicApiRoutes.ts';
 import { createProductionStudioRouter } from './src/server/productionStudioRoutes.ts';
 
 const execFileAsync = promisify(execFile);
@@ -8387,6 +8388,141 @@ async function startServer() {
           firebaseIdToken: fbIdentity
             ? extractBearerTokenFromAuthHeader(req.headers.authorization)
             : null
+        };
+      }
+    })
+  );
+
+  // VoiceLab AI Public API v1: owner keys (unlimited) + user keys (monthly char limit)
+  app.use(
+    '/api/v1',
+    createPublicApiRouter({
+      requireAuthenticatedSession,
+      resolveCaller: async (req) => {
+        const fbIdentity = await extractVerifiedFirebaseIdentity(req);
+        const sess = (req as any).voicelabSession as VerifiedSessionState | undefined;
+        return {
+          uid: fbIdentity?.uid || null,
+          email: fbIdentity?.email || null,
+          isOwner: fbIdentity?.role === 'owner',
+          sessionId: sess?.valid && sess.sessionId ? sess.sessionId : null
+        };
+      },
+      listVoicesForOwnerUid: (ownerUid) => {
+        loadSavedVoicesFromVaultDisk();
+        const defaultVoiceId = resolveEffectiveDefaultCharacterVoiceId();
+        const cloned = Array.from(savedVoicesRegistry.values())
+          .filter(
+            (rec) =>
+              rec.consentConfirmed &&
+              hasVaultConditioningAudio(rec) &&
+              (isPublicCharacterVoiceRecord(rec) || (ownerUid && rec.ownerUid === ownerUid))
+          )
+          .map((rec) => ({
+            voiceId: rec.voiceId,
+            name: rec.name,
+            language: rec.language,
+            languageName: rec.languageName,
+            isDefault: rec.voiceId === defaultVoiceId
+          }));
+        const builtin = resolveRuntimeGeminiApiKey()
+          ? BUILTIN_STUDIO_TTS_VOICES.map((v) => ({
+              voiceId: v.voiceId,
+              name: v.name,
+              language: v.language,
+              languageName: v.languageName,
+              isDefault: false
+            }))
+          : [];
+        return [...cloned, ...builtin];
+      },
+      synthesize: async ({ text, voiceId, language, ownerUid }) => {
+        loadSavedVoicesFromVaultDisk();
+        const lang = (['bn', 'hi', 'en'].includes(language) ? language : 'bn') as CloningLanguageCode;
+        let targetVoiceId = voiceId;
+        if (!targetVoiceId) {
+          if (lang === 'bn') {
+            targetVoiceId = resolveEffectiveDefaultCharacterVoiceId();
+          } else {
+            const cloned = Array.from(savedVoicesRegistry.values()).find(
+              (v) =>
+                v.language === lang &&
+                v.consentConfirmed &&
+                hasVaultConditioningAudio(v) &&
+                (isPublicCharacterVoiceRecord(v) || (ownerUid && v.ownerUid === ownerUid))
+            );
+            targetVoiceId =
+              cloned?.voiceId ||
+              BUILTIN_STUDIO_TTS_VOICES.find((v) => v.language === lang)?.voiceId ||
+              '';
+          }
+        }
+        const builtin = BUILTIN_STUDIO_TTS_VOICES.find((v) => v.voiceId === targetVoiceId);
+        const jobId = `api_tts_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        if (builtin) {
+          const result = await executeStudioNeuralTtsSynthesis({
+            jobId,
+            voiceId: builtin.voiceId,
+            voiceName: builtin.name,
+            prebuiltPersonaName: builtin.prebuiltPersonaName,
+            language: builtin.language,
+            text,
+            audioQuality: 'studio',
+            outputDir: GENERATED_DIR
+          });
+          return {
+            mp3Path: path.join(GENERATED_DIR, path.basename(result.mp3Url)),
+            durationSec: result.outputDurationSec,
+            voiceId: builtin.voiceId,
+            language: builtin.language
+          };
+        }
+        const rec = savedVoicesRegistry.get(targetVoiceId);
+        if (!rec) {
+          throw Object.assign(new Error('Voice not found. Call GET /api/v1/voices for available voiceId values.'), {
+            statusCode: 404,
+            code: 'VOICE_NOT_FOUND'
+          });
+        }
+        if (!isPublicCharacterVoiceRecord(rec) && rec.ownerUid !== ownerUid) {
+          throw Object.assign(new Error('This voice is private to another user.'), {
+            statusCode: 403,
+            code: 'VOICE_FORBIDDEN'
+          });
+        }
+        if (rec.language !== lang) {
+          throw Object.assign(
+            new Error(`Voice "${rec.name}" is ${rec.language.toUpperCase()}; send language="${rec.language}".`),
+            { statusCode: 400, code: 'VOICE_LANGUAGE_MISMATCH' }
+          );
+        }
+        const vaultPaths = resolveVaultVoicePaths(rec.ownerUid, rec.voiceId);
+        if (!vaultPaths || !fs.existsSync(vaultPaths.refWavPath) || !fs.existsSync(vaultPaths.promptWavPath)) {
+          throw Object.assign(new Error('Voice conditioning audio is missing on the server.'), {
+            statusCode: 422,
+            code: 'VOICE_AUDIO_MISSING'
+          });
+        }
+        const result = await executeSameLanguageVoiceCloning({
+          jobId,
+          referenceFilePath: vaultPaths.refWavPath,
+          preConditionedPromptPath: vaultPaths.promptWavPath,
+          savedVoiceId: rec.voiceId,
+          referenceAnalysis: rec.referenceAnalysis,
+          language: lang,
+          text,
+          referenceTranscript: rec.referenceTranscript || undefined,
+          audioQuality: 'studio',
+          preservePitchContour: true,
+          preserveSpectralTimbre: true,
+          outputDir: GENERATED_DIR,
+          enableCloudVerification: false
+        });
+        return {
+          mp3Path: path.join(GENERATED_DIR, path.basename(result.mp3Url)),
+          durationSec: result.outputDurationSec,
+          voiceId: rec.voiceId,
+          language: lang
         };
       }
     })
