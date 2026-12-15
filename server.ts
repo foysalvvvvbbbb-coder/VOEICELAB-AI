@@ -1191,6 +1191,14 @@ async function startServer() {
           (parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1')
         ) {
           isAllowedOrigin = true;
+        } else if (
+          normalizedOrigin === 'https://foysalahamad102-devappq.github.io' &&
+          (req.path.startsWith('/api/app/') ||
+            req.path === '/api/v1/tts' ||
+            req.path === '/api/v1/voices')
+        ) {
+          // Rongin Motion app (built-in keyless voice + own-key voice)
+          isAllowedOrigin = true;
         }
       } catch {
         isAllowedOrigin = false;
@@ -1202,7 +1210,7 @@ async function startServer() {
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Accept, Authorization, X-Requested-With, X-VoiceLab-Session, X-VoiceLab-Operation-Id'
+          'Content-Type, Accept, Authorization, X-Requested-With, X-VoiceLab-Session, X-VoiceLab-Operation-Id, X-Api-Key'
         );
         res.setHeader('Access-Control-Expose-Headers', 'X-VoiceLab-Session-Token');
         res.setHeader('Vary', 'Origin');
@@ -8394,9 +8402,7 @@ async function startServer() {
   );
 
   // VoiceLab AI Public API v1: owner keys (unlimited) + user keys (monthly char limit)
-  app.use(
-    '/api/v1',
-    createPublicApiRouter({
+  const publicApiDeps = {
       requireAuthenticatedSession,
       resolveCaller: async (req) => {
         const fbIdentity = await extractVerifiedFirebaseIdentity(req);
@@ -8525,8 +8531,10 @@ async function startServer() {
           language: lang
         };
       }
-    })
-  );
+      };
+  app.use('/api/v1', createPublicApiRouter(publicApiDeps));
+  // Rongin Motion built-in voice: keyless, default Bangla voice, rate-limited
+  app.use('/api/app', createPublicApiRouter(publicApiDeps, { appMode: true }));
 
   // Strict JSON 404 barrier for any unmatched /api/* route so Vite/SPA fallback never returns index.html
   app.all('/api/*', (req, res) => {
