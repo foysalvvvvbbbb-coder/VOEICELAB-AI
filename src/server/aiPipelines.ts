@@ -1585,6 +1585,42 @@ function mapTagsToChatterboxExaggeration(activeTags: string[]): number {
 const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpaceSpec[]> = {
   bn: [
     {
+      id: 'bengali-f5-gpu',
+      shortLabel: 'Bengali F5-TTS GPU',
+      baseUrl: 'https://dipok23-bengali-f5-tts-demo.hf.space',
+      endpointPath: '/gradio_api/call/generate',
+      modelCheckpoint: 'F5-TTS Bengali Zero-Shot Flow-Matching (Built-in GPU)',
+      sseTimeoutMs: 45_000,
+      isZeroGpuShared: true,
+      handlesNativeSpeed: true,
+      requiresRefTranscript: true,
+      buildPayload: (remoteRefPath, refTranscript, spokenText, activeTags, baseSpeakingSpeed) => [
+        { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
+        refTranscript,
+        spokenText,
+        mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed),
+        32
+      ]
+    },
+
+    {
+      id: 'indicf5-gpu',
+      shortLabel: 'IndicF5 GPU',
+      baseUrl: 'https://ai4bharat-indicf5.hf.space',
+      endpointPath: '/gradio_api/call/synthesize_speech',
+      modelCheckpoint: 'ai4bharat/IndicF5 (Zero-Shot Flow-Matching DiT · Built-in GPU)',
+      sseTimeoutMs: 55_000,
+      isZeroGpuShared: true,
+      handlesNativeSpeed: false,
+      requiresRefTranscript: true,
+      buildPayload: (remoteRefPath, refTranscript, spokenText) => [
+        spokenText,
+        { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
+        refTranscript
+      ]
+    },
+
+    {
       id: 'cosyvoice3-bn-cpu',
       shortLabel: 'CosyVoice3 Bengali (Native BD)',
       baseUrl: 'https://kawshikbuet17-bengali-cosyvoice3-tts-demo.hf.space',
@@ -1602,40 +1638,6 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
         mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed)
       ]
     },
-    {
-      id: 'indicf5-gpu',
-      shortLabel: 'IndicF5 GPU',
-      baseUrl: 'https://ai4bharat-indicf5.hf.space',
-      endpointPath: '/gradio_api/call/synthesize_speech',
-      modelCheckpoint: 'ai4bharat/IndicF5 (Zero-Shot Flow-Matching DiT · Built-in GPU)',
-      sseTimeoutMs: 55_000,
-      isZeroGpuShared: true,
-      handlesNativeSpeed: false,
-      requiresRefTranscript: true,
-      buildPayload: (remoteRefPath, refTranscript, spokenText) => [
-        spokenText,
-        { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
-        refTranscript
-      ]
-    },
-    {
-      id: 'bengali-f5-gpu',
-      shortLabel: 'Bengali F5-TTS GPU',
-      baseUrl: 'https://dipok23-bengali-f5-tts-demo.hf.space',
-      endpointPath: '/gradio_api/call/generate',
-      modelCheckpoint: 'F5-TTS Bengali Zero-Shot Flow-Matching (Built-in GPU)',
-      sseTimeoutMs: 45_000,
-      isZeroGpuShared: true,
-      handlesNativeSpeed: true,
-      requiresRefTranscript: true,
-      buildPayload: (remoteRefPath, refTranscript, spokenText, activeTags, baseSpeakingSpeed) => [
-        { path: remoteRefPath, meta: { _type: 'gradio.FileData' } },
-        refTranscript,
-        spokenText,
-        mapTagsToSpeechSpeed(activeTags, baseSpeakingSpeed),
-        32
-      ]
-    }
   ],
   hi: [
     {
