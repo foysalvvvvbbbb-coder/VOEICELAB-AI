@@ -1390,6 +1390,8 @@ interface BuiltinZeroShotSpaceSpec {
 const ZERO_GPU_QUOTA_COOLDOWN_MS = 3 * 60 * 1000;
 const ZERO_GPU_TRANSIENT_COOLDOWN_MS = 90 * 1000;
 const zeroGpuBackendCooldownUntil = new Map<string, number>();
+// Speed fix 2026-12-15: remember last backend that succeeded per language, try it first.
+const lastSuccessfulBackendId = new Map<string, string>();
 const SPACE_COOLDOWNS_FILE = path.join(
   resolveVoiceLabStoragePaths().rootDir,
   'space_cooldowns.json'
@@ -1590,7 +1592,7 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       baseUrl: 'https://dipok23-bengali-f5-tts-demo.hf.space',
       endpointPath: '/gradio_api/call/generate',
       modelCheckpoint: 'F5-TTS Bengali Zero-Shot Flow-Matching (Built-in GPU)',
-      sseTimeoutMs: 45_000,
+      sseTimeoutMs: 20_000, // speed fix 2026-12-15: was 45_000, queue wait cut
       isZeroGpuShared: true,
       handlesNativeSpeed: true,
       requiresRefTranscript: true,
@@ -1609,7 +1611,7 @@ const BUILTIN_ZERO_SHOT_BACKENDS: Record<CloningLanguageCode, BuiltinZeroShotSpa
       baseUrl: 'https://ai4bharat-indicf5.hf.space',
       endpointPath: '/gradio_api/call/synthesize_speech',
       modelCheckpoint: 'ai4bharat/IndicF5 (Zero-Shot Flow-Matching DiT · Built-in GPU)',
-      sseTimeoutMs: 55_000,
+      sseTimeoutMs: 20_000, // speed fix 2026-12-15: was 55_000, queue wait cut
       isZeroGpuShared: true,
       handlesNativeSpeed: false,
       requiresRefTranscript: true,
@@ -2188,7 +2190,12 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
     if (!s.isZeroGpuShared) return true;
     return !isZeroGpuBackendInCooldown(s.id);
   });
-  const specs = activeSpecs.length > 0 ? activeSpecs : allSpecs;
+  const baseSpecs = activeSpecs.length > 0 ? activeSpecs : allSpecs;
+  // Speed fix 2026-12-15: last successful backend first (old line kept above as baseSpecs)
+  const lastOkId = lastSuccessfulBackendId.get(language);
+  const specs = lastOkId
+    ? [...baseSpecs].sort((a, b) => (a.id === lastOkId ? -1 : b.id === lastOkId ? 1 : 0))
+    : baseSpecs;
 
   const chunkCacheDir = path.join(outputDir, 'chunk_cache');
   await fs.promises.mkdir(chunkCacheDir, { recursive: true });
@@ -3014,6 +3021,7 @@ async function synthesizeViaZeroShotGradioCloudSpace(options: {
         }
       }
 
+      lastSuccessfulBackendId.set(language, spec.id); // speed fix 2026-12-15
       return {
         modelCheckpoint: spec.modelCheckpoint,
         meanEcapaCosineSimilarity: null,
