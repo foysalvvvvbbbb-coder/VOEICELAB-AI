@@ -8403,6 +8403,7 @@ async function startServer() {
 
   // VoiceLab AI Public API v1: owner keys (unlimited) + user keys (monthly char limit)
   const publicApiDeps = {
+      signingSecret: SESSION_SECRET,
       requireAuthenticatedSession,
       resolveCaller: async (req) => {
         const fbIdentity = await extractVerifiedFirebaseIdentity(req);

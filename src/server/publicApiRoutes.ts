@@ -1,6 +1,13 @@
 // VoiceLab AI Public API (v1)
 // - Owner keys (unlimited) + user keys (monthly character limit)
-// - Keys are stored ONLY as SHA-256 hashes; the plain key is shown once at creation.
+// - New keys are STATELESS signed tokens (HMAC-SHA256 over an embedded payload,
+//   keyed by a subkey of the server session secret). They verify without any
+//   database, so they survive restarts/redeploys on ephemeral hosting where
+//   the old public_api_keys.json store was wiped. The plain key is shown once.
+// - Legacy file-stored keys (SHA-256 hashes in public_api_keys.json) still work
+//   until the next restart wipes that file. The file now only holds usage
+//   counters / revocation shadows for signed keys, so usage counts and
+//   revocations reset on restart; the keys themselves do not die.
 // - Auth for API calls: header `x-api-key: vl_live_...` (or Authorization: Bearer vl_live_...)
 import crypto from 'crypto';
 import express from 'express';
@@ -24,6 +31,8 @@ export interface PublicApiVoice {
 }
 
 export interface PublicApiDeps {
+  // Stable server secret used to sign/verify stateless API keys.
+  signingSecret: string;
   requireAuthenticatedSession: express.RequestHandler;
   resolveCaller: (req: express.Request) => Promise<PublicApiCaller>;
   listVoicesForOwnerUid: (ownerUid: string | null) => PublicApiVoice[];
@@ -83,6 +92,64 @@ function hashKey(plain: string): string {
   return crypto.createHash('sha256').update(plain, 'utf8').digest('hex');
 }
 
+// ---- Stateless signed keys (v2) ----
+// Format: vl_live_<base64url(payloadJson)>.<base64url(hmacSha256)>
+interface SignedKeyPayload {
+  v: 2;
+  kid: string;
+  uid: string | null;
+  email: string | null;
+  scope: 'owner' | 'user';
+  limit: number; // monthly chars, 0 = unlimited
+  label: string;
+  iat: string;
+}
+
+function signingSubkey(secret: string): Buffer {
+  return Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      Buffer.from(secret, 'utf8'),
+      Buffer.from('voicelab-api-key-salt', 'utf8'),
+      Buffer.from('voicelab-api-key-signing-v2', 'utf8'),
+      32
+    )
+  );
+}
+
+function signPayload(secret: string, payloadB64: string): string {
+  return crypto
+    .createHmac('sha256', signingSubkey(secret))
+    .update(payloadB64, 'utf8')
+    .digest('base64url');
+}
+
+function mintSignedKey(secret: string, payload: SignedKeyPayload): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  return `vl_live_${payloadB64}.${signPayload(secret, payloadB64)}`;
+}
+
+function verifySignedKey(secret: string, plain: string): SignedKeyPayload | null {
+  if (!plain.startsWith('vl_live_')) return null;
+  const rest = plain.slice('vl_live_'.length);
+  const dot = rest.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const payloadB64 = rest.slice(0, dot);
+  const sig = rest.slice(dot + 1);
+  const expected = signPayload(secret, payloadB64);
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (payload?.v !== 2 || typeof payload.kid !== 'string') return null;
+    if (payload.scope !== 'owner' && payload.scope !== 'user') return null;
+    return payload as SignedKeyPayload;
+  } catch {
+    return null;
+  }
+}
+
 function currentMonth(): string {
   return new Date().toISOString().slice(0, 7); // YYYY-MM (UTC)
 }
@@ -115,8 +182,31 @@ function extractApiKey(req: express.Request): string {
   return '';
 }
 
-function findKeyRecord(plain: string): ApiKeyRecord | null {
+function findKeyRecord(secret: string, plain: string): ApiKeyRecord | null {
   if (!plain.startsWith('vl_')) return null;
+  // Signed v2 key: verifies statelessly; file store only carries its
+  // usage counter / revocation shadow (both reset on restart).
+  const payload = verifySignedKey(secret, plain);
+  if (payload) {
+    const shadow = loadKeys().find((k) => k.keyId === payload.kid);
+    if (shadow?.revoked) return null;
+    return {
+      keyId: payload.kid,
+      keyHash: '',
+      prefix: plain.slice(0, 12),
+      label: payload.label,
+      ownerUid: payload.uid,
+      ownerEmail: payload.email,
+      scope: payload.scope,
+      monthlyCharLimit: shadow ? shadow.monthlyCharLimit : payload.limit,
+      usageByMonth: shadow?.usageByMonth || {},
+      totalRequests: shadow?.totalRequests || 0,
+      revoked: false,
+      createdAt: payload.iat,
+      lastUsedAt: shadow?.lastUsedAt || null
+    };
+  }
+  // Legacy file-stored key.
   const hash = hashKey(plain);
   const rec = loadKeys().find((k) => k.keyHash === hash);
   return rec && !rec.revoked ? rec : null;
@@ -144,10 +234,20 @@ export function createPublicApiRouter(
         ? Math.floor(requestedLimit)
         : 0
       : DEFAULT_USER_MONTHLY_LIMIT;
-    const plain = `vl_live_${crypto.randomBytes(24).toString('hex')}`;
+    const keyId = `key_${crypto.randomBytes(6).toString('hex')}`;
+    const plain = mintSignedKey(deps.signingSecret, {
+      v: 2,
+      kid: keyId,
+      uid: caller.uid,
+      email: caller.email,
+      scope: caller.isOwner ? 'owner' : 'user',
+      limit: monthlyCharLimit,
+      label,
+      iat: new Date().toISOString()
+    });
     const rec: ApiKeyRecord = {
-      keyId: `key_${crypto.randomBytes(6).toString('hex')}`,
-      keyHash: hashKey(plain),
+      keyId,
+      keyHash: '',
       prefix: plain.slice(0, 12),
       label,
       ownerUid: caller.uid,
@@ -217,7 +317,7 @@ export function createPublicApiRouter(
 
   // ---- Public API calls (x-api-key) ----
   router.get('/voices', (req, res) => {
-    const rec = findKeyRecord(extractApiKey(req));
+    const rec = findKeyRecord(deps.signingSecret, extractApiKey(req));
     if (!rec) {
       res.status(401).json({ error: 'Invalid or revoked API key.', code: 'INVALID_API_KEY' });
       return;
@@ -226,7 +326,7 @@ export function createPublicApiRouter(
   });
 
   router.get('/usage', (req, res) => {
-    const rec = findKeyRecord(extractApiKey(req));
+    const rec = findKeyRecord(deps.signingSecret, extractApiKey(req));
     if (!rec) {
       res.status(401).json({ error: 'Invalid or revoked API key.', code: 'INVALID_API_KEY' });
       return;
@@ -284,7 +384,7 @@ export function createPublicApiRouter(
       return;
     }
     const plain = extractApiKey(req);
-    const rec = findKeyRecord(plain);
+    const rec = findKeyRecord(deps.signingSecret, plain);
     if (!rec) {
       res.status(401).json({ error: 'Invalid or revoked API key.', code: 'INVALID_API_KEY' });
       return;
@@ -322,13 +422,17 @@ export function createPublicApiRouter(
       });
       // Record usage only after successful synthesis
       const keys = loadKeys();
-      const fresh = keys.find((k) => k.keyId === rec.keyId);
-      if (fresh) {
-        fresh.usageByMonth[month] = (fresh.usageByMonth[month] || 0) + text.length;
-        fresh.totalRequests += 1;
-        fresh.lastUsedAt = new Date().toISOString();
-        saveKeys(keys);
+      let fresh = keys.find((k) => k.keyId === rec.keyId);
+      if (!fresh) {
+        // Signed key whose shadow was wiped by a restart: recreate it so
+        // usage/revocation tracking resumes from here.
+        fresh = { ...rec, usageByMonth: { ...rec.usageByMonth } };
+        keys.push(fresh);
       }
+      fresh.usageByMonth[month] = (fresh.usageByMonth[month] || 0) + text.length;
+      fresh.totalRequests += 1;
+      fresh.lastUsedAt = new Date().toISOString();
+      saveKeys(keys);
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('X-VoiceLab-Voice-Id', result.voiceId);
       res.setHeader('X-VoiceLab-Language', result.language);
