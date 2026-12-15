@@ -8443,7 +8443,7 @@ async function startServer() {
           : [];
         return [...cloned, ...builtin];
       },
-      synthesize: async ({ text, voiceId, language, ownerUid }) => {
+      synthesize: async ({ text, voiceId, language, ownerUid, appMode }: any) => { // speed fix 2026-12-15: appMode light mastering
         loadSavedVoicesFromVaultDisk();
         const lang = (['bn', 'hi', 'en'].includes(language) ? language : 'bn') as CloningLanguageCode;
         let targetVoiceId = voiceId;
@@ -8474,7 +8474,7 @@ async function startServer() {
             prebuiltPersonaName: builtin.prebuiltPersonaName,
             language: builtin.language,
             text,
-            audioQuality: 'studio',
+            audioQuality: appMode ? 'standard' : 'studio', // speed fix: 24kHz light for app, studio for site
             outputDir: GENERATED_DIR
           });
           return {
@@ -8519,7 +8519,7 @@ async function startServer() {
           language: lang,
           text,
           referenceTranscript: rec.referenceTranscript || undefined,
-          audioQuality: 'studio',
+          audioQuality: appMode ? 'standard' : 'studio', // speed fix: 24kHz light for app, studio for site
           preservePitchContour: true,
           preserveSpectralTimbre: true,
           outputDir: GENERATED_DIR,
