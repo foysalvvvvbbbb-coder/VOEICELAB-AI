@@ -53,6 +53,7 @@ interface ApiKeyRecord {
 }
 
 const DEFAULT_USER_MONTHLY_LIMIT = 10000;
+const appTtsHits = new Map<string, number[]>();
 const MAX_TEXT_CHARS = 5000;
 
 function storeFile(): string {
@@ -121,7 +122,12 @@ function findKeyRecord(plain: string): ApiKeyRecord | null {
   return rec && !rec.revoked ? rec : null;
 }
 
-export function createPublicApiRouter(deps: PublicApiDeps): express.Router {
+// export function createPublicApiRouter(deps: PublicApiDeps): express.Router {
+export function createPublicApiRouter(
+  deps: PublicApiDeps,
+  opts?: { appMode?: boolean }
+): express.Router {
+  const appMode = Boolean(opts?.appMode);
   const router = express.Router();
 
   // ---- Key management (logged-in app users; owner sees/manages all) ----
@@ -229,6 +235,54 @@ export function createPublicApiRouter(deps: PublicApiDeps): express.Router {
   });
 
   router.post('/tts', async (req, res) => {
+    // Built-in app mode (/api/app/tts): no key, default Bangla voice only,
+    // short text, per-IP rate limit, env kill-switch. Key never leaves server.
+    if (appMode) {
+      if (String(process.env.APP_TTS_ENABLED || 'true').toLowerCase() === 'false') {
+        res.status(503).json({ error: 'Built-in voice is temporarily off.', code: 'APP_TTS_OFF' });
+        return;
+      }
+      const appText = String(req.body?.text || '').trim();
+      if (!appText) {
+        res.status(400).json({ error: 'Field "text" is required.', code: 'EMPTY_TEXT' });
+        return;
+      }
+      const appMax = Math.max(50, Number(process.env.APP_TTS_MAX_CHARS || 500) || 500);
+      if (appText.length > appMax) {
+        res.status(400).json({ error: `Text exceeds ${appMax} characters per request.`, code: 'TEXT_TOO_LONG' });
+        return;
+      }
+      const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+      const now = Date.now();
+      const hits = (appTtsHits.get(ip) || []).filter((t) => now - t < 24 * 60 * 60 * 1000);
+      const perMin = Math.max(1, Number(process.env.APP_TTS_PER_MIN || 10) || 10);
+      const perDay = Math.max(1, Number(process.env.APP_TTS_PER_DAY || 200) || 200);
+      if (hits.filter((t) => now - t < 60 * 1000).length >= perMin || hits.length >= perDay) {
+        res.status(429).json({ error: 'Built-in voice limit reached, try again later.', code: 'APP_TTS_LIMIT' });
+        return;
+      }
+      hits.push(now);
+      appTtsHits.set(ip, hits);
+      try {
+        const result = await deps.synthesize({
+          text: appText,
+          voiceId: '', // force server default Bangla voice
+          language: 'bn',
+          ownerUid: null,
+          isOwnerKey: false
+        });
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('X-VoiceLab-Voice-Id', result.voiceId);
+        res.setHeader('X-VoiceLab-Language', result.language);
+        fs.createReadStream(result.mp3Path).pipe(res);
+      } catch (err: any) {
+        res.status(err?.statusCode || 422).json({
+          error: err?.message || 'TTS synthesis failed.',
+          code: err?.code || 'TTS_FAILED'
+        });
+      }
+      return;
+    }
     const plain = extractApiKey(req);
     const rec = findKeyRecord(plain);
     if (!rec) {
