@@ -476,6 +476,20 @@ export function createPublicApiRouter(
         content: String(m?.content || '').trim()
       }))
       .filter((m: any) => m.content.length > 0);
+  const imageBase64 = String(req.body?.imageBase64 || '').trim().replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, '');
+  const imageMime = String(req.body?.imageMime || '').trim().toLowerCase();
+  if (imageBase64 || imageMime) {
+    const allowedImageMimes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/heic', 'image/heif'];
+    if (!imageBase64 || !allowedImageMimes.includes(imageMime) || !/^[A-Za-z0-9+/]+={0,2}$/.test(imageBase64)) {
+      res.status(400).json({ error: 'Field "imageBase64" must be valid base64 and "imageMime" must be a supported image type.', code: 'INVALID_IMAGE' });
+      return;
+    }
+    if (imageBase64.length > 8000000) {
+      res.status(413).json({ error: 'Image is too large.', code: 'IMAGE_TOO_LARGE' });
+      return;
+    }
+    if (messages.length === 0) messages.push({ role: 'user', content: 'Describe this image.' });
+  }
     if (messages.length === 0) {
       res.status(400).json({ error: 'Field "messages" with at least one message is required.', code: 'EMPTY_MESSAGES' });
       return;
@@ -495,6 +509,13 @@ export function createPublicApiRouter(
     }
     hits.push(now);
     appChatHits.set(ip, hits);
+  const contents: Array<{ role: string; parts: any[] }> = messages.map((m: any) => ({ role: m.role, parts: [{ text: m.content }] }));
+  if (imageBase64) {
+    const imagePart = { inlineData: { mimeType: imageMime, data: imageBase64 } };
+    const lastUser = [...contents].reverse().find((c) => c.role === 'user');
+    if (lastUser) lastUser.parts.push(imagePart);
+    else contents.push({ role: 'user', parts: [imagePart] });
+  }
     const models = [String(process.env.GEMINI_CHAT_MODEL || '').trim(), 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'].filter((m, i, a) => m && a.indexOf(m) === i);
     try {
       let upstream: any = null; let data: any = null;
@@ -506,7 +527,7 @@ export function createPublicApiRouter(
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify({
             ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-            contents: messages.map((m: any) => ({ role: m.role, parts: [{ text: m.content }] })),
+            contents,
             generationConfig: { maxOutputTokens: 1024, temperature: 0.8 }
           })
         }
