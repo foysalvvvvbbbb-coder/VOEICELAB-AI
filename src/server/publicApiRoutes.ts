@@ -495,9 +495,11 @@ export function createPublicApiRouter(
     }
     hits.push(now);
     appChatHits.set(ip, hits);
-    const model = String(process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash-lite').trim();
+    const models = [String(process.env.GEMINI_CHAT_MODEL || '').trim(), 'gemini-2.5-flash-lite', 'gemini-2.0-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'].filter((m, i, a) => m && a.indexOf(m) === i);
     try {
-      const upstream = await fetch(
+      let upstream: any = null; let data: any = null;
+      for (const model of models) {
+      upstream = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
         {
           method: 'POST',
@@ -509,7 +511,9 @@ export function createPublicApiRouter(
           })
         }
       );
-      const data: any = await upstream.json().catch(() => null);
+      data = await upstream.json().catch(() => null);
+      if (upstream.ok) break;
+      }
       if (!upstream.ok) {
         res.status(upstream.status === 429 ? 429 : 502).json({
           error: upstream.status === 429 ? 'Free chat limit reached, try again later.' : 'Free chat failed.',
