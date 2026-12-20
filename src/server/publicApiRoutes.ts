@@ -514,7 +514,7 @@ export function createPublicApiRouter(
       data = await upstream.json().catch(() => null);
       if (upstream.ok) break;
       }
-      if (!upstream.ok) {
+      if (!upstream.ok) { console.error('app chat upstream', upstream.status, JSON.stringify(data).slice(0,500));
         res.status(upstream.status === 429 ? 429 : 502).json({
           error: upstream.status === 429 ? 'Free chat limit reached, try again later.' : 'Free chat failed.',
           code: upstream.status === 429 ? 'APP_CHAT_LIMIT' : 'APP_CHAT_FAILED'
