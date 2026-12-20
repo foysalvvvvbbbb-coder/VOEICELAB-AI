@@ -495,7 +495,7 @@ export function createPublicApiRouter(
     }
     hits.push(now);
     appChatHits.set(ip, hits);
-    const models = [String(process.env.GEMINI_CHAT_MODEL || '').trim(), 'gemini-2.5-flash-lite', 'gemini-2.0-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'].filter((m, i, a) => m && a.indexOf(m) === i);
+    const models = [String(process.env.GEMINI_CHAT_MODEL || '').trim(), 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'].filter((m, i, a) => m && a.indexOf(m) === i);
     try {
       let upstream: any = null; let data: any = null;
       for (const model of models) {
