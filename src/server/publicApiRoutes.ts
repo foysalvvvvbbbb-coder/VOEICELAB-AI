@@ -64,6 +64,7 @@ interface ApiKeyRecord {
 
 const DEFAULT_USER_MONTHLY_LIMIT = 10000;
 const appTtsHits = new Map<string, number[]>();
+const appChatHits = new Map<string, number[]>(); // free chat per-IP hits
 const MAX_TEXT_CHARS = 5000;
 
 function storeFile(): string {
@@ -445,6 +446,88 @@ export function createPublicApiRouter(
         error: err?.message || 'TTS synthesis failed.',
         code: err?.code || 'TTS_FAILED'
       });
+    }
+  });
+
+  // Built-in app free chat (/api/app/chat): no key from the app, Gemini key
+  // stays on the server (GEMINI_API_KEY env), per-IP rate limit, env
+  // kill-switch. Added for Nexora free chat; /api/app/tts untouched.
+  router.post('/chat', async (req, res) => {
+    if (!appMode) {
+      res.status(404).json({ error: 'Not found.', code: 'NOT_FOUND' });
+      return;
+    }
+    if (String(process.env.APP_CHAT_ENABLED || 'true').toLowerCase() === 'false') {
+      res.status(503).json({ error: 'free chat not configured' });
+      return;
+    }
+    const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+    if (!apiKey) {
+      res.status(503).json({ error: 'free chat not configured' });
+      return;
+    }
+    const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const system = String(req.body?.system || '').trim().slice(0, 4000);
+    const maxChars = Math.max(100, Number(process.env.APP_CHAT_MAX_CHARS || 4000) || 4000);
+    const messages = rawMessages
+      .slice(-20)
+      .map((m: any) => ({
+        role: m?.role === 'assistant' || m?.role === 'model' ? 'model' : 'user',
+        content: String(m?.content || '').trim()
+      }))
+      .filter((m: any) => m.content.length > 0);
+    if (messages.length === 0) {
+      res.status(400).json({ error: 'Field "messages" with at least one message is required.', code: 'EMPTY_MESSAGES' });
+      return;
+    }
+    if (messages.some((m: any) => m.content.length > maxChars)) {
+      res.status(400).json({ error: `Message exceeds ${maxChars} characters.`, code: 'MESSAGE_TOO_LONG' });
+      return;
+    }
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const now = Date.now();
+    const hits = (appChatHits.get(ip) || []).filter((t) => now - t < 24 * 60 * 60 * 1000);
+    const perMin = Math.max(1, Number(process.env.APP_CHAT_PER_MIN || 30) || 30);
+    const perDay = Math.max(1, Number(process.env.APP_CHAT_PER_DAY || 500) || 500);
+    if (hits.filter((t) => now - t < 60 * 1000).length >= perMin || hits.length >= perDay) {
+      res.status(429).json({ error: 'Free chat limit reached, try again later.', code: 'APP_CHAT_LIMIT' });
+      return;
+    }
+    hits.push(now);
+    appChatHits.set(ip, hits);
+    const model = String(process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash-lite').trim();
+    try {
+      const upstream = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify({
+            ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+            contents: messages.map((m: any) => ({ role: m.role, parts: [{ text: m.content }] })),
+            generationConfig: { maxOutputTokens: 1024, temperature: 0.8 }
+          })
+        }
+      );
+      const data: any = await upstream.json().catch(() => null);
+      if (!upstream.ok) {
+        res.status(upstream.status === 429 ? 429 : 502).json({
+          error: upstream.status === 429 ? 'Free chat limit reached, try again later.' : 'Free chat failed.',
+          code: upstream.status === 429 ? 'APP_CHAT_LIMIT' : 'APP_CHAT_FAILED'
+        });
+        return;
+      }
+      const reply = (data?.candidates?.[0]?.content?.parts || [])
+        .map((part: any) => String(part?.text || ''))
+        .join('')
+        .trim();
+      if (!reply) {
+        res.status(502).json({ error: 'Free chat failed.', code: 'APP_CHAT_FAILED' });
+        return;
+      }
+      res.json({ reply });
+    } catch {
+      res.status(502).json({ error: 'Free chat failed.', code: 'APP_CHAT_FAILED' });
     }
   });
 
